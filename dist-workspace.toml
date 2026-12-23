@@ -1,0 +1,17 @@
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+installers = ["shell", "homebrew"]
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+tap = "Chaitanya045/homebrew-tap"
+publish-jobs = ["homebrew"]
+formula = "pace"
+install-path = "CARGO_HOME"
+install-updater = false

@@ -9,21 +9,24 @@
       "fast_commit_ms": 600,
       "walking_hold_ms": 1500
     },
-    "stt": { "mode": "cloud", "provider": "deepgram", "model": "nova-3" },
-    "tts": { "mode": "cloud", "provider": "openai", "model": "tts-1", "voice": "alloy" },
+    "stt": {
+      "mode": "cloud",
+      "provider": "deepgram",
+      "model": "nova-3",
+      "language": "en-IN",
+      "hotwords_enabled": true
+    },
+    "tts": { "mode": "cloud", "provider": "deepgram", "model": "aura-2-thalia-en" },
     "pocket_language": "english_18m_refl_2026-10",
     "t3_voice_url": "http://127.0.0.1:3773"
   },
   "brain": { "mode": "cloud", "provider": "groq", "model": "openai/gpt-oss-20b" },
-  "transport": { "mode": "sip" },
-  "sip": {
-    "bind_addr": "127.0.0.1:5060",
-    "advertise_ip": "127.0.0.1",
-    "username": "pace",
-    "realm": "pace.local",
-    "password_env": "PACE_SIP_PASSWORD",
-    "allowed_cidrs": ["100.64.0.0/10", "127.0.0.1/32"],
-    "allowed_callers": ["pace"]
+  "transport": { "mode": "discord" },
+  "discord": {
+    "bot_token_env": "DISCORD_BOT_TOKEN",
+    "allowed_user_ids": [],
+    "auto_join": true,
+    "auto_leave_when_empty": true
   },
   "coalesce_ms": 2500
 }

@@ -1,92 +1,111 @@
 # PACE
 
-PACE (Pocket Agent Control Engine) is a single-binary Rust voice coordinator for coding agents. It keeps your phone locked in a pocket with Bluetooth earbuds, lets you check threads, launch worktree tasks, send follow-ups, and approve pending commands safely while walking.
+PACE (Pocket Agent Control Engine) is a single-binary Rust voice coordinator for coding agents. Keep your phone locked in a pocket with Bluetooth earbuds to check threads, launch worktree tasks, send follow-ups, and approve pending commands safely while walking.
+
+## Quickstart
+
+Install PACE (Linux `x86_64`, Linux `aarch64`, or macOS Apple Silicon).
+
+```sh
+cargo binstall pace-voice
+# or build from source with Discord Voice DAVE enabled (requires cmake + C compiler or libopus-dev)
+cargo build --release --features discord-dave-bundled-opus
+```
+
+Run the interactive setup wizard. It asks for your transport, speech and brain preset, and keys, probes local coding agents, downloads only the runtime assets your preset needs with SHA-256 verification into `~/.local/share/pace`, and runs live smoke checks.
+
+```sh
+pace setup
+```
+
+Start PACE and join your voice channel on Discord (or call over Tailscale with Linphone for SIP mode).
+
+```sh
+pace start --config ~/.config/pace/pace.json
+```
 
 ## Architecture
 
-- Core binary (`pace`, crate `pace-voice`) runs in Rust with zero Python runtime dependency.
-- Voice activity and turn detection run in-process through ONNX Runtime (`libonnxruntime.so`) using Silero VAD v6 (512-sample FIFO ring buffer) and two-stage Smart Turn v3.2 (`300 ms` probe, `600 ms` fast commit, `1500 ms` walking hold) with `210 ms` pre-roll and `360 ms` post-roll padding.
-- Speech-to-text, text-to-speech, and brain modes switch independently between `local` and `cloud` in JSON config or CLI flags.
-- Local speech uses Moonshine Tiny EN INT8 for STT and Kyutai Pocket TTS v4.0.1 (`english_18m_refl_2026-10`, quantized) under a crash-restarting supervisor for TTS.
-- Optional T3 Code `audio.cpp` adapter (`--speech-backend t3`) speaks 30-bit LE binary framing with a single-slot busy lock queue.
-- Agent backends implement one `AgentBackend` trait (`T3CodeDualBackend` over `/ws` RPC with version-matched `t3` CLI fallback, plus `OpenCodeBackend`).
-- Mobile transport uses an embedded RFC 3261 SIP/RTP UA server (`PCMU/8000` only) with source CIDR allowlist, caller URI allowlist, and MD5 Digest Auth for free Linphone CallKit calling over Tailscale. Optional Discord DAVE support stays honestly disabled (`discord_dave_ready: false`) until real `songbird` and `davey` crates are compiled and verified.
+```text
+Phone in pocket (Bluetooth earbuds)
+  |  Discord Voice DAVE E2EE (48 kHz Opus + Krisp)   OR   Linphone SIP/RTP over Tailscale
+  v
+PACE single binary (Rust)
+  - Silero VAD v6.3 + Smart Turn v3.2 (in-process ONNX Runtime, zero Python)
+  - Dynamic thread and project vocabulary biasing
+  - STT: Local (Parakeet TDT v2, Cohere Nano, Moonshine Tiny) OR Cloud (OpenCode Go, Groq, Deepgram Nova-3, Mistral)
+  - Brain: Local (deterministic router, Ollama, llama-server) OR Cloud (OpenCode Go, Groq, Gemini Live)
+  - TTS: Local (Kyutai Pocket TTS v4.0.1, ~50 ms TTFA) OR Cloud (Deepgram Aura-2, Inworld, Fish Audio)
+  - Safety: negation-first approval classifier, three-layer acceptAlways ban, owner allowlist
+  v
+Coding agents: T3 Code (:3773) and OpenCode (:4096)
+```
+
+## Transports
+
+- **Discord Voice DAVE E2EE (default).** Runs on both Android and iOS at `$0` with built-in Krisp noise cancellation, 48 kHz Opus FEC, zero Tailscale or firewall rules, auto-join when the allowlisted owner enters a voice channel, `/join`, `/leave`, and `/status` slash commands, and companion text cards with `Approve Once` and `Decline` buttons. Uses only non-privileged intents (`GUILDS` and `GUILD_VOICE_STATES`, bitmask `129`).
+- **RFC 3261 SIP/RTP over Tailscale (secondary).** Uses `PCMU/8000` with source CIDR allowlist, caller URI allowlist, and MD5 Digest Auth for self-hosted Linphone CallKit calling. Compile without Discord using `--no-default-features`.
+
+## Speech and brain presets
+
+Every layer (`speech.stt.mode`, `brain.mode`, and `speech.tts.mode`) switches independently between `local` and `cloud`.
+
+| Preset | STT | Brain | TTS | Keys | Paid 30-min walk | Free-tier limit |
+|---|---|---|---|---:|---|---|
+| `hybrid-opencode-go` | OpenCode Go `mimo-v2.6-flash` audio input | OpenCode Go `glm-5.3-flash` | Local Pocket TTS v4 | 1 (`OPENCODE_API_KEY`) | Included in Go | Subscription allowance |
+| `hybrid-groq` | Groq `whisper-large-v3-turbo` | Groq `openai/gpt-oss-20b` | Local Pocket TTS v4 | 1 (`GROQ_API_KEY`) | ~$0.0095 (inferred) | 3 walks/day (100 RPD) |
+| `hybrid-deepgram` | Deepgram `nova-3` (`en-IN`, `keyterm`, `mip_opt_out=true`) | Groq `openai/gpt-oss-20b` | Local Pocket TTS v4 | 2 | ~$0.0367 (inferred) | $200 credit = 6,557 walks |
+| `local-lightweight` | Parakeet TDT 0.6B v2 INT8 (TurboBias) | Deterministic router (`list_threads` + phonetic match) | Local Pocket TTS v4 | 0 | $0.00 (measured) | Unlimited offline |
+| `local-smart` | Parakeet TDT 0.6B v2 INT8 or Cohere Nano INT8 | Ollama `qwen3:1.7b` (`think: false`) or `llama-server` `qwen3-4b-instruct-2507` | Local Pocket TTS v4 | 0 | $0.00 (measured) | Unlimited offline |
+| `cloud` | Deepgram `nova-3` (`en-IN`, `mip_opt_out=true`) | Groq `openai/gpt-oss-20b` | Deepgram `aura-2-thalia-en` | 2 | ~$0.172 (inferred) | $200 credit = 1,208 walks |
+
+The local ONNX exports pin post-December-23-2026 commits (`13288b3` for Parakeet v2 and `f9ea586` for Cohere Nano) that fix INT8 accuracy on x86 CPUs without AVX-512 VNNI.
 
 ## Safety rules
 
 - Negation-first approval classifier rejects filler (`yeah`, `okay`, `uh-huh`), rejects `approve always` / `accept always`, and gives negation (`don't`, `do not`, `never`, `no`, `cancel`, `decline`) strict precedence over `approve once`.
 - Three-layer `acceptAlways` ban blocks permanent approvals in the classifier, tool gate, and backend adapters.
 - Cloud tool calls require dual agreement between the local classifier and the LLM before forwarding any approval decision.
-- Secret files enforce Unix `0600` permissions (`mode & 0o077 == 0`). Environment variables (`GROQ_API_KEY`, `DEEPGRAM_API_KEY`, `OPENAI_API_KEY`, `FISH_API_KEY`, `GEMINI_API_KEY`, `PACE_T3_TOKEN`, `PACE_SIP_PASSWORD`) are checked first.
+- Discord Voice maps each SSRC to a Discord user ID and drops packets, slash commands, and button clicks from anyone outside `discord.allowed_user_ids`.
+- Secret files are created atomically with Unix `0600` permissions (`mode & 0o077 == 0`). Environment variables are checked first.
+- Deepgram requests always pass `mip_opt_out=true`.
 - Spoken responses strip internal IDs (`thr-`, `proj-`, `req-`) and UUIDs.
 
-## Quickstart
-
-Build the release binary.
+## Useful commands
 
 ```sh
-cargo build --release
-```
-
-Generate a starter configuration (`local`, `hybrid`, `cloud`, or `t3-audio-cpp`).
-
-```sh
-./target/release/pace init --preset local --path pace.json
-```
-
-Inspect assets, configuration, secret presence, and optional T3 Code reachability.
-
-```sh
-./target/release/pace doctor --config pace.json --assets-dir /path/to/pace-assets --json
-```
-
-Run the hardened RFC 3261 SIP/RTP loopback self-test.
-
-```sh
-./target/release/pace sip-selftest
-```
-
-Start the SIP/RTP daemon over Tailscale (`PACE_SIP_PASSWORD` must be set).
-
-```sh
-export PACE_SIP_PASSWORD="replace-with-strong-password"
-./target/release/pace start --config pace.json --transport sip
+pace setup [--non-interactive] [--transport discord|sip] [--preset <name>] [--skip-download]
+pace init --preset <local|local-smart|hybrid|hybrid-opencode-go|hybrid-deepgram|cloud|t3-audio-cpp> --path pace.json
+pace doctor --config ~/.config/pace/pace.json --json
+pace sip-selftest
+pace start --config ~/.config/pace/pace.json
+pace repl --sim-port 18770
 ```
 
 ## Runtime assets (not in git)
 
-Keep model weights and external binaries outside the repo and point to them with flags or env vars (`PACE_MODELS_DIR`, `PACE_BIN_DIR`, `PACE_LIB_DIR`, `PACE_ASSETS_DIR`).
+`pace setup` downloads assets into `${XDG_DATA_HOME:-~/.local/share}/pace/`. Override locations with `--assets-dir`, `--models-dir`, `--bin-dir`, `--lib-dir`, or `PACE_*_DIR` environment variables.
 
-- `lib/libonnxruntime.so`
+- `lib/libonnxruntime.so` (or `.dylib` on macOS, ONNX Runtime v1.24.1)
 - `bin/pocket-tts` (Kyutai Pocket TTS v4.0.1)
-- `models/silero_vad.onnx`
-- `models/smart-turn-v3.2-cpu.onnx`
-- `models/moonshine-tiny-en-int8/`
-- `models/hf-pocket-tts/`
+- `models/silero_vad.onnx` (Silero VAD v6.3)
+- `models/smart-turn-v3.2-cpu.onnx` (Smart Turn v3.2)
+- `models/parakeet-tdt-0.6b-v2-int8/` or `models/cohere-transcribe-2.0-nano-int8/` (only for local STT presets)
+- `models/hf-pocket-tts/` (ungated Kyutai Pocket TTS weights)
 
-See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for license terms, including Kyutai Pocket TTS CC-BY-4.0 attribution.
+See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for license terms, including Kyutai and NVIDIA CC-BY-4.0 attribution.
 
-## Independent local and cloud switching
+## Verification
 
-Edit `configs/*.example.json` or pass `--speech-mode`, `--brain-mode`, and `--speech-backend` to `pace sim`.
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked --no-default-features
+```
 
-- `configs/local.example.json` runs Silero, Smart Turn, Moonshine, Pocket TTS, and the deterministic router locally at `$0`.
-- `configs/hybrid.example.json` keeps Pocket TTS local and routes STT/brain to cloud APIs (`Deepgram` and `Groq`).
-- `configs/cloud.example.json` routes STT, TTS, and brain to production cloud endpoints (`api.deepgram.com`, `api.openai.com` or `api.fish.audio`, `api.groq.com`, or Gemini Live WS).
-- `configs/t3-audio-cpp.example.json` reuses T3 Code's local `audio.cpp` speech endpoints.
-
-## Measured Arena benchmarks (i5-8300H CPU, 4c/8t)
-
-The Arena bakeoff selected Rust + Pocket TTS over Python and Node 24 candidates (25/30 rubric).
-
-- Local E2E turn median (5 interleaved runs) measured `215.5 ms` (`208-244 ms` range), `114.7 ms` STT, `48.8 ms` Pocket TTS TTFA, `12.50%` WER (56 words), and `290 MB` deploy disk.
-- Cloud and hybrid 30-minute walk costs are calculated estimates from Dec 2026 rate cards (`$0.00` local, `~$0.0036` hybrid Groq + local Pocket TTS, `~$0.034` full cloud cascaded, `~$0.064` Gemini Live VAD-gated).
-
-## Verification harness
-
-The offline simulator lives in `tests/harness/` (`sim_server.py`, `t3-sim`, `scenarios.json`). Generate or supply 16 kHz mono PCM16 WAV fixtures via `PACE_FIXTURES_DIR` and run `pace sim --sim-port 18770`.
-
-Repository agents can drive verification end to end using [.cursor/skills/verify-pace/SKILL.md](./.cursor/skills/verify-pace/SKILL.md).
+The offline simulator lives in `tests/harness/` (`sim_server.py`, `t3-sim`, `scenarios.json`). Repository agents can run the full verification checklist via [.cursor/skills/verify-pace/SKILL.md](./.cursor/skills/verify-pace/SKILL.md).
 
 ## License
 

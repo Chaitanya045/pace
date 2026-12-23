@@ -1,3 +1,4 @@
+mod assets;
 mod audio;
 mod backend;
 mod brain;
@@ -5,6 +6,7 @@ mod cli;
 mod config;
 mod registry;
 mod repl;
+mod setup;
 mod sim;
 mod speech;
 mod transport;
@@ -49,11 +51,16 @@ fn run_init(path: &Path, preset: &str, force: bool) -> Result<()> {
         );
     }
     let body = match preset {
-        "local" => include_str!("../configs/local.example.json"),
-        "hybrid" => include_str!("../configs/hybrid.example.json"),
+        "local" | "local-lightweight" => include_str!("../configs/local.example.json"),
+        "local-smart" => include_str!("../configs/local-smart.example.json"),
+        "hybrid" | "hybrid-groq" => include_str!("../configs/hybrid.example.json"),
+        "hybrid-opencode-go" => include_str!("../configs/hybrid-opencode-go.example.json"),
+        "hybrid-deepgram" => include_str!("../configs/hybrid-deepgram.example.json"),
         "cloud" => include_str!("../configs/cloud.example.json"),
         "t3-audio-cpp" => include_str!("../configs/t3-audio-cpp.example.json"),
-        other => bail!("Unknown preset '{other}': expected local|hybrid|cloud|t3-audio-cpp"),
+        other => bail!(
+            "Unknown preset '{other}': expected local|local-smart|hybrid|hybrid-opencode-go|hybrid-deepgram|cloud|t3-audio-cpp"
+        ),
     };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -118,10 +125,16 @@ async fn run_doctor(
     let sip_pw_ok =
         resolve_secret(&cfg.sip.password_env, cfg.sip.password.as_deref(), &secrets).is_some();
 
+    #[cfg(target_arch = "x86_64")]
+    let avx2_ok = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2_ok = true;
+
     let report = json!({
         "project": "pace",
         "version": env!("CARGO_PKG_VERSION"),
         "config_valid": true,
+        "cpu_avx2": avx2_ok,
         "speech_mode": cfg.effective_speech_mode(),
         "speech_backend_label": cfg.speech_backend_label(),
         "brain_backend_label": cfg.brain_backend_label(),
@@ -506,6 +519,24 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     match cli.command {
+        Commands::Setup {
+            non_interactive,
+            transport,
+            preset,
+            skip_download,
+            config,
+            assets_dir,
+        } => {
+            setup::run_setup(setup::SetupArgs {
+                non_interactive,
+                transport: transport.as_deref(),
+                preset: preset.as_deref(),
+                skip_download,
+                config_path: config.as_deref(),
+                assets_dir: assets_dir.as_deref(),
+            })
+            .await
+        }
         Commands::Init {
             path,
             preset,

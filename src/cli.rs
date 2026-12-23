@@ -14,6 +14,21 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Interactive 5-step onboarding wizard (Discord/SIP, Local/Hybrid/Cloud, asset downloads).
+    Setup {
+        #[arg(long, default_value_t = false)]
+        non_interactive: bool,
+        #[arg(long)]
+        transport: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long, default_value_t = false)]
+        skip_download: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+    },
     /// Write a starter PACE configuration file.
     Init {
         #[arg(long, default_value = "pace.json")]
@@ -40,7 +55,7 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Start the live voice coordinator daemon (SIP/RTP over Tailscale).
+    /// Start the live voice coordinator daemon (Discord Voice DAVE or SIP/RTP over Tailscale).
     Start {
         #[arg(long)]
         config: Option<PathBuf>,

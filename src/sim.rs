@@ -50,7 +50,13 @@ impl AssetPaths {
         let base = assets_dir
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("PACE_ASSETS_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."));
+            .unwrap_or_else(|| {
+                if Path::new("models/silero_vad.onnx").is_file() {
+                    PathBuf::from(".")
+                } else {
+                    crate::assets::default_data_dir()
+                }
+            });
         let models = models_dir
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("PACE_MODELS_DIR").map(PathBuf::from))

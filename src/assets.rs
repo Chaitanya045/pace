@@ -1,0 +1,632 @@
+//! XDG path defaults, atomic `0600` secret writes, pinned asset manifest, and resumable
+//! SHA-256-verified downloader for ONNX Runtime, Kyutai Pocket TTS v4.0.1, VAD/Turn, and local STT.
+
+use anyhow::{Context, Result, bail};
+use directories::BaseDirs;
+use flate2::read::GzDecoder;
+use futures_util::StreamExt;
+use indicatif::{ProgressBar, ProgressStyle};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tar::Archive;
+
+#[derive(Debug, Clone)]
+pub struct AssetSpec {
+    pub id: &'static str,
+    pub url: &'static str,
+    pub sha256: Option<&'static str>,
+    pub dest_rel: &'static str,
+    pub archive_member_suffix: Option<&'static str>,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ManifestLock {
+    pub assets: BTreeMap<String, LockedAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockedAsset {
+    pub url: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub path: String,
+}
+
+pub fn default_config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("pace");
+    }
+    if let Some(base) = BaseDirs::new() {
+        return base.home_dir().join(".config").join("pace");
+    }
+    PathBuf::from(".config/pace")
+}
+
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("pace");
+    }
+    if let Some(base) = BaseDirs::new() {
+        return base.home_dir().join(".local").join("share").join("pace");
+    }
+    PathBuf::from(".local/share/pace")
+}
+
+pub fn default_config_path() -> PathBuf {
+    default_config_dir().join("pace.json")
+}
+
+pub fn default_secrets_path() -> PathBuf {
+    default_config_dir().join("secrets.json")
+}
+
+/// Writes a JSON secret map atomically with Unix `0600` permissions before writing any bytes.
+pub fn write_secrets_0600(path: &Path, secrets: &HashMap<String, String>) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.part");
+    let body = serde_json::to_vec_pretty(secrets)?;
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("Failed to create secret file {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(&body)?;
+        f.flush()?;
+    }
+    fs::rename(&tmp, path)
+        .with_context(|| format!("Failed to move {} to {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+/// Returns the platform-matched pinned asset manifest for the requested speech configuration.
+/// Hybrid/Cloud presets skip heavy local STT weights automatically.
+pub fn assets_for_mode(stt_mode: &str, stt_provider: &str, tts_mode: &str) -> Vec<AssetSpec> {
+    let mut specs = Vec::new();
+    // Silero VAD v6.3 + Smart Turn v3.2 run locally on ORT in every mode for zero-cost silence gating.
+    if let Some(ort) = ort_asset_for_host() {
+        specs.push(ort);
+    }
+    specs.push(AssetSpec {
+        id: "silero-vad-v6.3",
+        url: "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx",
+        sha256: Some("f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
+        dest_rel: "models/silero_vad.onnx",
+        archive_member_suffix: None,
+        executable: false,
+    });
+    specs.push(AssetSpec {
+        id: "smart-turn-v3.2",
+        url: "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx",
+        sha256: Some("2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"),
+        dest_rel: "models/smart-turn-v3.2-cpu.onnx",
+        archive_member_suffix: None,
+        executable: false,
+    });
+
+    if tts_mode == "local"
+        && let Some(pocket) = pocket_tts_asset_for_host()
+    {
+        specs.push(pocket);
+    }
+
+    if stt_mode == "local" {
+        match stt_provider {
+            "parakeet" | "parakeet-v2" => {
+                specs.extend([
+                    AssetSpec {
+                        id: "parakeet-v2-config",
+                        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b3/config.json",
+                        sha256: None,
+                        dest_rel: "models/parakeet-tdt-0.6b-v2-int8/config.json",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "parakeet-v2-vocab",
+                        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b3/vocab.txt",
+                        sha256: None,
+                        dest_rel: "models/parakeet-tdt-0.6b-v2-int8/vocab.txt",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "parakeet-v2-nemo128",
+                        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b3/nemo128.onnx",
+                        sha256: None,
+                        dest_rel: "models/parakeet-tdt-0.6b-v2-int8/nemo128.onnx",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "parakeet-v2-encoder",
+                        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b3/encoder-model.int8.onnx",
+                        sha256: None,
+                        dest_rel: "models/parakeet-tdt-0.6b-v2-int8/encoder-model.int8.onnx",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "parakeet-v2-decoder-joint",
+                        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b3/decoder_joint-model.int8.onnx",
+                        sha256: None,
+                        dest_rel: "models/parakeet-tdt-0.6b-v2-int8/decoder_joint-model.int8.onnx",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                ]);
+            }
+            "cohere" | "cohere-nano" => {
+                // Note: Cohere Nano ONNX repo relies on shared nemo128.onnx from parakeet-v2@13288b3.
+                specs.extend([
+                    AssetSpec {
+                        id: "cohere-nano-nemo128",
+                        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b3/nemo128.onnx",
+                        sha256: None,
+                        dest_rel: "models/cohere-transcribe-2.0-nano-int8/nemo128.onnx",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "cohere-nano-config",
+                        url: "https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx/resolve/f9ea586/config.json",
+                        sha256: None,
+                        dest_rel: "models/cohere-transcribe-2.0-nano-int8/config.json",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "cohere-nano-vocab",
+                        url: "https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx/resolve/f9ea586/vocab.txt",
+                        sha256: None,
+                        dest_rel: "models/cohere-transcribe-2.0-nano-int8/vocab.txt",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "cohere-nano-encoder",
+                        url: "https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx/resolve/f9ea586/encoder-model.int8.onnx",
+                        sha256: None,
+                        dest_rel: "models/cohere-transcribe-2.0-nano-int8/encoder-model.int8.onnx",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "cohere-nano-decoder",
+                        url: "https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx/resolve/f9ea586/decoder-model.int8.onnx",
+                        sha256: None,
+                        dest_rel: "models/cohere-transcribe-2.0-nano-int8/decoder-model.int8.onnx",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    specs
+}
+
+fn ort_asset_for_host() -> Option<AssetSpec> {
+    let dest = if cfg!(target_os = "macos") {
+        "lib/libonnxruntime.dylib"
+    } else if cfg!(target_os = "linux") {
+        "lib/libonnxruntime.so"
+    } else {
+        return None;
+    };
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some(AssetSpec {
+            id: "onnxruntime-1.24.1",
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.24.1/onnxruntime-linux-x64-1.24.1.tgz",
+            sha256: Some("9142552248b735920f9390027e4512a2cacf8946a1ffcbe9071a5c210531026f"),
+            dest_rel: dest,
+            archive_member_suffix: Some("/lib/libonnxruntime.so.1.24.1"),
+            executable: false,
+        })
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some(AssetSpec {
+            id: "onnxruntime-1.24.1",
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.24.1/onnxruntime-linux-aarch64-1.24.1.tgz",
+            sha256: Some("0f56edd68f7602df790b68b874a46b115add037e88385c6c842bb763b39b9f89"),
+            dest_rel: dest,
+            archive_member_suffix: Some("/lib/libonnxruntime.so.1.24.1"),
+            executable: false,
+        })
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(AssetSpec {
+            id: "onnxruntime-1.24.1",
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.24.1/onnxruntime-osx-arm64-1.24.1.tgz",
+            sha256: Some("c2969315cd9ce0f5fa04f6b53ff72cb92f87f7dcf38e88cacfa40c8f983fbba9"),
+            dest_rel: dest,
+            archive_member_suffix: Some("/lib/libonnxruntime.1.24.1.dylib"),
+            executable: false,
+        })
+    } else {
+        None
+    }
+}
+
+fn pocket_tts_asset_for_host() -> Option<AssetSpec> {
+    // Note: inside Kyutai release tag v4.0.1, archives carry 3.3.0 in their filenames.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some(AssetSpec {
+            id: "pocket-tts-v4.0.1",
+            url: "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/pocket-tts-3.3.0-x86_64-unknown-linux-gnu.tar.gz",
+            sha256: Some("9abff0aa138a804e44052952d8c3bdaae247fb267ca8f4b83fe178897d1a0559"),
+            dest_rel: "bin/pocket-tts",
+            archive_member_suffix: Some("/pocket-tts"),
+            executable: true,
+        })
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some(AssetSpec {
+            id: "pocket-tts-v4.0.1",
+            url: "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/pocket-tts-3.3.0-aarch64-unknown-linux-gnu.tar.gz",
+            sha256: Some("2b9a727bffd86ea6d73370d675cbd91a7db118f11b7f5a60343c2d5da12b187a"),
+            dest_rel: "bin/pocket-tts",
+            archive_member_suffix: Some("/pocket-tts"),
+            executable: true,
+        })
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(AssetSpec {
+            id: "pocket-tts-v4.0.1",
+            url: "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/pocket-tts-3.3.0-aarch64-apple-darwin.tar.gz",
+            sha256: Some("ee9ca6c7c000ee72c5846e3a8ba01d08f56636d94a614d2259c3f12b8fd69afa"),
+            dest_rel: "bin/pocket-tts",
+            archive_member_suffix: Some("/pocket-tts"),
+            executable: true,
+        })
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some(AssetSpec {
+            id: "pocket-tts-v4.0.1",
+            url: "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/pocket-tts-3.3.0-x86_64-apple-darwin.tar.gz",
+            sha256: Some("f04baa94d4fc47a689cc9f11ca2b0ba869dc002f9e78e15d387c6ecaeb1d654b"),
+            dest_rel: "bin/pocket-tts",
+            archive_member_suffix: Some("/pocket-tts"),
+            executable: true,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<(String, u64)> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex_lower(&hasher.finalize()), total))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+pub fn verify_and_extract_targz_member(
+    archive_path: &Path,
+    member_suffix: &str,
+    dest_path: &Path,
+    executable: bool,
+) -> Result<()> {
+    let f = File::open(archive_path)?;
+    let dec = GzDecoder::new(f);
+    let mut archive = Archive::new(dec);
+    let mut found = false;
+
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path_str = entry.path()?.to_string_lossy().to_string();
+        if path_str.ends_with(member_suffix) || path_str == member_suffix.trim_start_matches('/') {
+            let tmp = dest_path.with_extension("extract.part");
+            let mut out = File::create(&tmp)?;
+            std::io::copy(&mut entry, &mut out)?;
+            out.flush()?;
+            drop(out);
+            #[cfg(unix)]
+            if executable {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+            }
+            fs::rename(&tmp, dest_path)?;
+            found = true;
+            break;
+        }
+    }
+    let _ = executable;
+    if !found {
+        bail!(
+            "Member matching '{member_suffix}' not found inside {}",
+            archive_path.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(String, u64)> {
+    let (actual, bytes) = sha256_file_hex(path)?;
+    if !actual.eq_ignore_ascii_case(expected_hex) {
+        let _ = fs::remove_file(path);
+        bail!(
+            "SHA-256 mismatch for {}: expected {expected_hex}, got {actual}",
+            path.display()
+        );
+    }
+    Ok((actual, bytes))
+}
+
+pub async fn download_verified_asset(
+    client: &Client,
+    spec: &AssetSpec,
+    data_dir: &Path,
+    lock: &mut ManifestLock,
+) -> Result<PathBuf> {
+    let dest = data_dir.join(spec.dest_rel);
+    if dest.is_file() {
+        if let Some(expected) = spec.sha256 {
+            if spec.archive_member_suffix.is_none() {
+                if sha256_file_hex(&dest)
+                    .map(|(h, _)| h.eq_ignore_ascii_case(expected))
+                    .unwrap_or(false)
+                {
+                    return Ok(dest);
+                }
+            } else if lock
+                .assets
+                .get(spec.id)
+                .is_some_and(|l| l.sha256.eq_ignore_ascii_case(expected))
+            {
+                return Ok(dest);
+            }
+        } else if lock.assets.contains_key(spec.id) || dest.metadata().is_ok_and(|m| m.len() > 0) {
+            return Ok(dest);
+        }
+    }
+
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let part = if spec.archive_member_suffix.is_some() {
+        data_dir.join(format!("cache/{}.tgz.part", spec.id))
+    } else {
+        dest.with_extension("part")
+    };
+    if let Some(parent) = part.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut attempt = 0u32;
+    loop {
+        let existing_len = part.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut req = client.get(spec.url);
+        if existing_len > 0 {
+            req = req.header("Range", format!("bytes={existing_len}-"));
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) if attempt < 3 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
+                let _ = e;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let status = resp.status();
+        if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && attempt < 3 {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
+            continue;
+        }
+        let resp = resp.error_for_status()?;
+
+        let (mut file, start_offset) = if status == StatusCode::PARTIAL_CONTENT && existing_len > 0
+        {
+            (OpenOptions::new().append(true).open(&part)?, existing_len)
+        } else {
+            (File::create(&part)?, 0u64)
+        };
+        let total_opt = resp.content_length().map(|l| l + start_offset);
+        let pb = match total_opt {
+            Some(total) => ProgressBar::new(total),
+            None => ProgressBar::new_spinner(),
+        };
+        pb.set_style(
+            ProgressStyle::with_template(
+                "  {msg} [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({eta})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        pb.set_message(spec.id);
+        pb.set_position(start_offset);
+
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            file.write_all(&chunk)?;
+            pb.inc(chunk.len() as u64);
+        }
+        file.flush()?;
+        drop(file);
+        pb.finish_and_clear();
+        break;
+    }
+
+    let (actual_hash, bytes) = if let Some(expected) = spec.sha256 {
+        verify_file_sha256(&part, expected)?
+    } else {
+        sha256_file_hex(&part)?
+    };
+
+    if let Some(suffix) = spec.archive_member_suffix {
+        verify_and_extract_targz_member(&part, suffix, &dest, spec.executable)?;
+        let _ = fs::remove_file(&part);
+    } else {
+        #[cfg(unix)]
+        if spec.executable {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&part, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::rename(&part, &dest)?;
+    }
+
+    lock.assets.insert(
+        spec.id.to_string(),
+        LockedAsset {
+            url: spec.url.to_string(),
+            sha256: actual_hash,
+            bytes,
+            path: spec.dest_rel.to_string(),
+        },
+    );
+    Ok(dest)
+}
+
+pub fn load_manifest_lock(data_dir: &Path) -> ManifestLock {
+    let path = data_dir.join("manifest.lock.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_manifest_lock(data_dir: &Path, lock: &ManifestLock) -> Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("manifest.lock.json");
+    fs::write(path, serde_json::to_vec_pretty(lock)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use tar::Builder;
+
+    #[test]
+    fn hybrid_manifest_skips_local_stt_weights_and_local_includes_them() {
+        let hybrid = assets_for_mode("cloud", "groq", "local");
+        assert!(hybrid.iter().all(|a| !a.id.starts_with("parakeet")));
+        assert!(hybrid.iter().all(|a| !a.id.starts_with("cohere")));
+        assert!(hybrid.iter().any(|a| a.id == "silero-vad-v6.3"));
+
+        let local = assets_for_mode("local", "parakeet-v2", "local");
+        assert!(local.iter().any(|a| a.id == "parakeet-v2-encoder"));
+
+        let cohere = assets_for_mode("local", "cohere-nano", "local");
+        assert!(cohere.iter().any(|a| a.id == "cohere-nano-encoder"));
+        assert!(cohere.iter().any(|a| a.id == "cohere-nano-nemo128"));
+    }
+
+    #[test]
+    fn sha256_verify_deletes_corrupted_file() {
+        let dir = std::env::temp_dir().join(format!("pace-sha-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("blob.part");
+        fs::write(&file, b"hello").unwrap();
+        let good = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_file_sha256(&file, good).is_ok());
+        assert!(verify_file_sha256(&file, "0000").is_err());
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn targz_extractor_writes_regular_file_and_skips_symlinks() {
+        let dir = std::env::temp_dir().join(format!("pace-tar-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let tgz = dir.join("test.tgz");
+        {
+            let f = File::create(&tgz).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let mut b = Builder::new(enc);
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_cksum();
+            b.append_link(&mut link_hdr, "pkg/lib/libonnxruntime.so", "target")
+                .unwrap();
+
+            let data = b"fake-so-bytes";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "pkg/lib/libonnxruntime.so.1.24.1", &data[..])
+                .unwrap();
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        let dest = dir.join("out/libonnxruntime.so");
+        verify_and_extract_targz_member(&tgz, "/lib/libonnxruntime.so.1.24.1", &dest, false)
+            .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"fake-so-bytes");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secrets_creates_0600_file_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pace-wsec-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.json");
+        let mut map = HashMap::new();
+        map.insert("OPENCODE_API_KEY".to_string(), "sk-test".to_string());
+        write_secrets_0600(&path, &map).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

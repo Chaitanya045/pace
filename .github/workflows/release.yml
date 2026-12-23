@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-14
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cmake (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config build-essential
+      - name: Install cmake (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build bundled release binary
+        run: cargo build --locked --release --features discord-dave-bundled-opus --target ${{ matrix.target }}
+      - name: Package archive and SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="pace-${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/pace" "$STAGE/pace"
+          cp LICENSE README.md THIRD_PARTY_NOTICES.md "$STAGE/"
+          tar -cJf "${STAGE}.tar.xz" "$STAGE"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${STAGE}.tar.xz" > "${STAGE}.tar.xz.sha256"
+          else
+            shasum -a 256 "${STAGE}.tar.xz" > "${STAGE}.tar.xz.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pace-${{ matrix.target }}
+          path: |
+            pace-${{ matrix.target }}.tar.xz
+            pace-${{ matrix.target }}.tar.xz.sha256
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.xz
+            artifacts/*.tar.xz.sha256
+          generate_release_notes: true
