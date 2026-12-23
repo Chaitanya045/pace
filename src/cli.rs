@@ -1,0 +1,105 @@
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "pace",
+    version,
+    about = "PACE (Pocket Agent Control Engine): hands-free walking voice coordinator for coding agents"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Write a starter PACE configuration file.
+    Init {
+        #[arg(long, default_value = "pace.json")]
+        path: PathBuf,
+        #[arg(long, default_value = "local")]
+        preset: String,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Read-only diagnostics for assets, config, secrets, transports, and backend reachability.
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        #[arg(long)]
+        lib_dir: Option<PathBuf>,
+        #[arg(long)]
+        t3_url: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Start the live voice coordinator daemon (SIP/RTP over Tailscale).
+    Start {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        transport: Option<String>,
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        #[arg(long)]
+        lib_dir: Option<PathBuf>,
+    },
+    /// Interactive text REPL against a running T3 Code backend or simulator.
+    Repl {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        sim_port: Option<u16>,
+        #[arg(long)]
+        cloud_base_url: Option<String>,
+    },
+    /// Run the self-contained simulator verification suite (S1-S5, OpenCode, SIP).
+    Sim {
+        #[arg(long, default_value_t = 18770)]
+        sim_port: u16,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        speech_mode: Option<String>,
+        #[arg(long)]
+        brain_mode: Option<String>,
+        #[arg(long)]
+        speech_backend: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        cloud_base_url: Option<String>,
+        #[arg(long)]
+        coalesce_ms: Option<u64>,
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        #[arg(long)]
+        lib_dir: Option<PathBuf>,
+        #[arg(long)]
+        fixtures_dir: Option<PathBuf>,
+        #[arg(long)]
+        scenarios_file: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Run the hardened RFC 3261 SIP/RTP loopback self-test.
+    SipSelftest {
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
+}

@@ -1,0 +1,316 @@
+use anyhow::{Context, Result, bail};
+use rustfft::{FftPlanner, num_complex::Complex};
+use std::f32::consts::PI;
+use std::path::Path;
+
+pub const SAMPLE_RATE: u32 = 16_000;
+pub const FRAME_MS: usize = 30;
+pub const FRAME_SAMPLES: usize = 480;
+
+pub struct WavAudio {
+    pub samples_i16: Vec<i16>,
+    pub sample_rate: u32,
+}
+
+impl WavAudio {
+    pub fn load_pcm16(path: &Path) -> Result<Self> {
+        let data = std::fs::read(path)
+            .with_context(|| format!("Failed to read WAV file {}", path.display()))?;
+        Self::from_wav_bytes(&data)
+    }
+
+    pub fn from_wav_bytes(data: &[u8]) -> Result<Self> {
+        if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+            bail!("Invalid WAV header");
+        }
+        let mut pos = 12usize;
+        let mut sample_rate = 16_000u32;
+        let mut channels = 1u16;
+        let mut bits_per_sample = 16u16;
+        let mut pcm_bytes: Option<&[u8]> = None;
+
+        while pos + 8 <= data.len() {
+            let chunk_id = &data[pos..pos + 4];
+            let chunk_size =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            let body_start = pos + 8;
+            let body_end = (body_start + chunk_size).min(data.len());
+            if chunk_id == b"fmt " && body_end - body_start >= 16 {
+                channels = u16::from_le_bytes([data[body_start + 2], data[body_start + 3]]);
+                sample_rate = u32::from_le_bytes([
+                    data[body_start + 4],
+                    data[body_start + 5],
+                    data[body_start + 6],
+                    data[body_start + 7],
+                ]);
+                bits_per_sample =
+                    u16::from_le_bytes([data[body_start + 14], data[body_start + 15]]);
+            } else if chunk_id == b"data" {
+                pcm_bytes = Some(&data[body_start..body_end]);
+                break;
+            }
+            pos = body_start + chunk_size + (chunk_size % 2);
+        }
+
+        let raw = pcm_bytes.context("No data chunk in WAV")?;
+        if bits_per_sample != 16 {
+            bail!("Expected 16-bit PCM WAV, got {} bits", bits_per_sample);
+        }
+        let ch_count = (channels as usize).max(1);
+        let mut samples = Vec::with_capacity(raw.len() / 2 / ch_count);
+        if channels <= 1 {
+            for ch in raw.chunks_exact(2) {
+                samples.push(i16::from_le_bytes([ch[0], ch[1]]));
+            }
+        } else {
+            let step = ch_count * 2;
+            for frame in raw.chunks_exact(step) {
+                let mut sum: i32 = 0;
+                for c in 0..ch_count {
+                    sum += i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]) as i32;
+                }
+                samples.push((sum / ch_count as i32) as i16);
+            }
+        }
+
+        Ok(Self {
+            sample_rate,
+            samples_i16: samples,
+        })
+    }
+
+    pub fn frames_30ms(&self) -> Vec<Vec<i16>> {
+        let mut out = Vec::new();
+        for chunk in self.samples_i16.chunks(FRAME_SAMPLES) {
+            if chunk.len() == FRAME_SAMPLES {
+                out.push(chunk.to_vec());
+            } else if !chunk.is_empty() {
+                let mut padded = vec![0i16; FRAME_SAMPLES];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                out.push(padded);
+            }
+        }
+        out
+    }
+}
+
+pub fn pcm16_to_f32(samples: &[i16]) -> Vec<f32> {
+    samples.iter().map(|&s| s as f32 / 32768.0).collect()
+}
+
+pub fn pcm16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// Linear resampler converting 8 kHz PCM16 (PCMU) to 16 kHz PCM16 (Silero/Moonshine).
+pub fn resample_8k_to_16k(samples: &[i16]) -> Vec<i16> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for w in samples.windows(2) {
+        out.push(w[0]);
+        out.push(((w[0] as i32 + w[1] as i32) / 2) as i16);
+    }
+    let last = *samples.last().unwrap_or(&0);
+    out.push(last);
+    out.push(last);
+    out
+}
+
+pub fn resample_24k_to_8k(samples: &[i16]) -> Vec<i16> {
+    let mut out = Vec::with_capacity(samples.len() / 3);
+    for chunk in samples.chunks_exact(3) {
+        let sum = chunk[0] as i32 + chunk[1] as i32 + chunk[2] as i32;
+        out.push((sum / 3) as i16);
+    }
+    out
+}
+
+pub fn resample_16k_to_8k(samples: &[i16]) -> Vec<i16> {
+    let mut out = Vec::with_capacity(samples.len() / 2);
+    for chunk in samples.chunks_exact(2) {
+        out.push(((chunk[0] as i32 + chunk[1] as i32) / 2) as i16);
+    }
+    out
+}
+
+/// Whisper-compatible 80-mel Slaney log-spectrogram extractor for Smart Turn v3.2 (`[1, 80, 800]`).
+pub struct WhisperMelExtractor {
+    mel_filters: Vec<Vec<f32>>,
+    hann: Vec<f32>,
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+}
+
+impl WhisperMelExtractor {
+    pub fn new() -> Self {
+        const N_FFT: usize = 400;
+        const N_MELS: usize = 80;
+        const N_FREQS: usize = N_FFT / 2 + 1;
+        const SR: f64 = 16_000.0;
+
+        let hz_to_mel = |freq: f64| -> f64 {
+            let min_log_hz = 1000.0;
+            let min_log_mel = 15.0;
+            let logstep = 27.0 / (6.4_f64).ln();
+            if freq >= min_log_hz {
+                min_log_mel + (freq / min_log_hz).ln() * logstep
+            } else {
+                3.0 * freq / 200.0
+            }
+        };
+        let mel_to_hz = |mel: f64| -> f64 {
+            let min_log_hz = 1000.0;
+            let min_log_mel = 15.0;
+            let logstep = (6.4_f64).ln() / 27.0;
+            if mel >= min_log_mel {
+                min_log_hz * (logstep * (mel - min_log_mel)).exp()
+            } else {
+                200.0 * mel / 3.0
+            }
+        };
+
+        let mel_min = hz_to_mel(0.0);
+        let mel_max = hz_to_mel(SR / 2.0);
+        let f_pts: Vec<f64> = (0..=N_MELS + 1)
+            .map(|i| {
+                let m = mel_min + (mel_max - mel_min) * (i as f64) / ((N_MELS + 1) as f64);
+                mel_to_hz(m)
+            })
+            .collect();
+
+        let fft_freqs: Vec<f64> = (0..N_FREQS)
+            .map(|k| (SR / 2.0) * (k as f64) / ((N_FREQS - 1) as f64))
+            .collect();
+
+        let mut mel_filters = vec![vec![0.0f32; N_FREQS]; N_MELS];
+        for m in 0..N_MELS {
+            let (left, center, right) = (f_pts[m], f_pts[m + 1], f_pts[m + 2]);
+            let enorm = 2.0 / (right - left);
+            for (k, &f) in fft_freqs.iter().enumerate() {
+                if f > left && f < center {
+                    mel_filters[m][k] = (((f - left) / (center - left)) * enorm) as f32;
+                } else if f >= center && f < right {
+                    mel_filters[m][k] = (((right - f) / (right - center)) * enorm) as f32;
+                }
+            }
+        }
+
+        let hann: Vec<f32> = (0..N_FFT)
+            .map(|i| 0.5 * (1.0 - (2.0 * PI * (i as f32) / (N_FFT as f32)).cos()))
+            .collect();
+
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(N_FFT);
+
+        Self {
+            mel_filters,
+            hann,
+            fft,
+        }
+    }
+
+    pub fn extract_8s(&self, audio: &[f32]) -> Vec<f32> {
+        const TARGET_LEN: usize = 8 * 16_000;
+        const N_FFT: usize = 400;
+        const HOP: usize = 160;
+        const N_FRAMES: usize = 800;
+        const N_MELS: usize = 80;
+        const N_FREQS: usize = N_FFT / 2 + 1;
+
+        let mut buf = vec![0.0f32; TARGET_LEN];
+        if audio.len() >= TARGET_LEN {
+            buf.copy_from_slice(&audio[audio.len() - TARGET_LEN..]);
+        } else {
+            let offset = TARGET_LEN - audio.len();
+            buf[offset..].copy_from_slice(audio);
+        }
+
+        let pad = N_FFT / 2;
+        let mut padded = vec![0.0f32; TARGET_LEN + 2 * pad];
+        for i in 0..pad {
+            padded[pad - 1 - i] = buf[i + 1];
+            padded[pad + TARGET_LEN + i] = buf[TARGET_LEN - 2 - i];
+        }
+        padded[pad..pad + TARGET_LEN].copy_from_slice(&buf);
+
+        let mut mel_out = vec![0.0f32; N_MELS * N_FRAMES];
+        let mut fft_buf = vec![Complex::new(0.0f32, 0.0f32); N_FFT];
+        let mut mag = vec![0.0f32; N_FREQS];
+        let mut max_log = f32::NEG_INFINITY;
+
+        for t in 0..N_FRAMES {
+            let start = t * HOP;
+            for i in 0..N_FFT {
+                fft_buf[i] = Complex::new(padded[start + i] * self.hann[i], 0.0);
+            }
+            self.fft.process(&mut fft_buf);
+            for k in 0..N_FREQS {
+                mag[k] = fft_buf[k].norm_sqr();
+            }
+            for m in 0..N_MELS {
+                let mut sum = 0.0f32;
+                let filt = &self.mel_filters[m];
+                for k in 0..N_FREQS {
+                    sum += filt[k] * mag[k];
+                }
+                let lv = sum.max(1e-10).log10();
+                if lv > max_log {
+                    max_log = lv;
+                }
+                mel_out[m * N_FRAMES + t] = lv;
+            }
+        }
+
+        let floor = max_log - 8.0;
+        for v in &mut mel_out {
+            *v = (v.max(floor) + 4.0) / 4.0;
+        }
+        mel_out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resamplers_preserve_expected_lengths() {
+        let s8 = vec![100i16, 200, 300, 400];
+        let s16 = resample_8k_to_16k(&s8);
+        assert_eq!(s16.len(), 8);
+        assert_eq!(s16[0], 100);
+        assert_eq!(s16[1], 150);
+
+        let s24 = vec![300i16; 9];
+        assert_eq!(resample_24k_to_8k(&s24), vec![300i16; 3]);
+        assert_eq!(resample_16k_to_8k(&[100, 200, 300, 400]), vec![150, 350]);
+    }
+}
