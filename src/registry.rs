@@ -214,7 +214,7 @@ impl SessionRegistry {
         if self.burst_buffer.is_empty() {
             return None;
         }
-        let items: Vec<CompletedBurstItem> = self.burst_buffer.drain(..).collect();
+        let items = std::mem::take(&mut self.burst_buffer);
         self.burst_started_at = None;
 
         if items.len() == 1 {

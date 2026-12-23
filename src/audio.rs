@@ -60,8 +60,8 @@ impl WavAudio {
         let ch_count = (channels as usize).max(1);
         let mut samples = Vec::with_capacity(raw.len() / 2 / ch_count);
         if channels <= 1 {
-            for ch in raw.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([ch[0], ch[1]]));
+            for ch in raw.as_chunks::<2>().0 {
+                samples.push(i16::from_le_bytes(*ch));
             }
         } else {
             let step = ch_count * 2;
@@ -147,7 +147,7 @@ pub fn resample_8k_to_16k(samples: &[i16]) -> Vec<i16> {
 
 pub fn resample_24k_to_8k(samples: &[i16]) -> Vec<i16> {
     let mut out = Vec::with_capacity(samples.len() / 3);
-    for chunk in samples.chunks_exact(3) {
+    for chunk in samples.as_chunks::<3>().0 {
         let sum = chunk[0] as i32 + chunk[1] as i32 + chunk[2] as i32;
         out.push((sum / 3) as i16);
     }
@@ -156,7 +156,7 @@ pub fn resample_24k_to_8k(samples: &[i16]) -> Vec<i16> {
 
 pub fn resample_16k_to_8k(samples: &[i16]) -> Vec<i16> {
     let mut out = Vec::with_capacity(samples.len() / 2);
-    for chunk in samples.chunks_exact(2) {
+    for chunk in samples.as_chunks::<2>().0 {
         out.push(((chunk[0] as i32 + chunk[1] as i32) / 2) as i16);
     }
     out
