@@ -10,15 +10,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libopus-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --check
-      - name: Clippy
+      - name: Clippy (default features with discord-dave)
         run: cargo clippy --all-targets -- -D warnings
-      - name: Test
+      - name: Clippy (no default features)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+      - name: Test (default features)
         run: cargo test
+      - name: Test (no default features)
+        run: cargo test --no-default-features
       - name: Build release
         run: cargo build --release
