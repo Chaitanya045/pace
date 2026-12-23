@@ -1,4 +1,6 @@
-use crate::audio::{WavAudio, resample_8k_to_16k, resample_16k_to_8k, resample_24k_to_8k};
+use crate::audio::{
+    WavAudio, resample_8k_to_16k_streaming, resample_16k_to_8k, resample_24k_to_8k,
+};
 use crate::config::{Ipv4Cidr, SipConfig};
 use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
@@ -94,9 +96,9 @@ pub fn ulaw_to_linear(u: u8) -> i16 {
     if sign { -(t as i16) } else { t as i16 }
 }
 
-pub fn pcmu_8k_to_pcm16_16k(payload: &[u8]) -> Vec<i16> {
+pub fn pcmu_8k_to_pcm16_16k_streaming(payload: &[u8], prev_sample: &mut Option<i16>) -> Vec<i16> {
     let s8: Vec<i16> = payload.iter().map(|&b| ulaw_to_linear(b)).collect();
-    resample_8k_to_16k(&s8)
+    resample_8k_to_16k_streaming(&s8, prev_sample)
 }
 
 pub fn pcm16_24k_to_pcmu_8k(samples_24k: &[i16]) -> Vec<u8> {
@@ -510,40 +512,58 @@ async fn serve_sip_daemon_with_sockets(
         let mut seq: u16 = 0;
         let mut ts: u32 = 0;
         let ssrc: u32 = 0x5041_4345;
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cur: Option<(Vec<u8>, usize, CancellationToken, usize)> = None;
         loop {
-            let item = tokio::select! {
+            tokio::select! {
                 biased;
-                _ = sd_tx.cancelled() => break,
-                next = out_rx.recv() => next,
-            };
-            let Some((pcmu_bytes, cancel)) = item else {
-                break;
-            };
-            let mut sent_pkts = 0usize;
-            let mut ticker = tokio::time::interval(Duration::from_millis(20));
-            for chunk in pcmu_bytes.chunks(160) {
-                tokio::select! {
-                    biased;
-                    _ = sd_tx.cancelled() => return,
-                    _ = cancel.cancelled() => {
-                        log_sip(verbose, &format!("RTP TX cancelled after {sent_pkts} pkts (barge-in)"));
-                        break;
+                _ = sd_tx.cancelled() => return,
+                next = out_rx.recv() => {
+                    match next {
+                        Some((pcmu_bytes, cancel)) => {
+                            if let Some((_, _, _, sent_pkts)) = cur.take()
+                                && sent_pkts > 0
+                            {
+                                log_sip(verbose, &format!("RTP TX sent {sent_pkts} pkts (preempted)"));
+                            }
+                            cur = Some((pcmu_bytes, 0, cancel, 0));
+                        }
+                        None => return,
                     }
-                    _ = ticker.tick() => {}
                 }
-                let Some(peer) = dialog_tx.read().await.as_ref().map(|d| d.peer_rtp_addr) else {
-                    break;
-                };
-                let mut payload = [0xFFu8; 160];
-                payload[..chunk.len()].copy_from_slice(chunk);
-                let pkt = build_rtp_packet(RtpCodec::Pcmu, seq, ts, ssrc, &payload);
-                let _ = rtp_tx_sock.send_to(&pkt, peer).await;
-                seq = seq.wrapping_add(1);
-                ts = ts.wrapping_add(160);
-                sent_pkts += 1;
-            }
-            if sent_pkts > 0 {
-                log_sip(verbose, &format!("RTP TX sent {sent_pkts} pkts"));
+                _ = ticker.tick() => {
+                    let peer_opt = dialog_tx.read().await.as_ref().map(|d| d.peer_rtp_addr);
+                    let Some(peer) = peer_opt else {
+                        cur = None;
+                        continue;
+                    };
+                    let mut payload = [0xFFu8; 160];
+                    if let Some((buf, offset, cancel, sent_pkts)) = cur.as_mut() {
+                        if cancel.is_cancelled() {
+                            let sent = *sent_pkts;
+                            cur = None;
+                            log_sip(verbose, &format!("RTP TX cancelled after {sent} pkts (barge-in)"));
+                        } else {
+                            let end = (*offset + 160).min(buf.len());
+                            let len = end - *offset;
+                            payload[..len].copy_from_slice(&buf[*offset..end]);
+                            *offset = end;
+                            *sent_pkts += 1;
+                            if *offset >= buf.len() {
+                                let sent = *sent_pkts;
+                                cur = None;
+                                log_sip(verbose, &format!("RTP TX sent {sent} pkts"));
+                            }
+                        }
+                    }
+                    // Emit either active TTS audio or 20 ms u-law comfort silence so Linphone
+                    // never hits its 30 s nortp_timeout during quiet listening periods.
+                    let pkt = build_rtp_packet(RtpCodec::Pcmu, seq, ts, ssrc, &payload);
+                    let _ = rtp_tx_sock.send_to(&pkt, peer).await;
+                    seq = seq.wrapping_add(1);
+                    ts = ts.wrapping_add(160);
+                }
             }
         }
     });
@@ -555,6 +575,13 @@ async fn serve_sip_daemon_with_sockets(
             res = sip_sock.recv_from(&mut buf) => res?,
         };
         let msg = String::from_utf8_lossy(&buf[..n]).to_string();
+        if msg.trim().is_empty() {
+            // RFC 5626 UDP keepalive (\r\n\r\n) from Linphone: answer with \r\n for allowed CIDRs.
+            if is_ip_allowed(src.ip(), &cidrs) {
+                let _ = sip_sock.send_to(b"\r\n", src).await;
+            }
+            continue;
+        }
         let first_line = msg.lines().next().unwrap_or("");
         let method = first_line.split_whitespace().next().unwrap_or("");
         let via = decorate_via(&parse_header(&msg, "Via"), src);
@@ -721,6 +748,7 @@ async fn serve_sip_daemon_with_sockets(
                 tokio::spawn(async move {
                     let mut rbuf = vec![0u8; 1500];
                     let mut rx_pkts = 0u64;
+                    let mut prev_sample: Option<i16> = None;
                     loop {
                         let res = tokio::select! {
                             biased;
@@ -761,7 +789,10 @@ async fn serve_sip_daemon_with_sockets(
                                     ),
                                 );
                             }
-                            if tx.send(pcmu_8k_to_pcm16_16k(payload)).is_err() {
+                            if tx
+                                .send(pcmu_8k_to_pcm16_16k_streaming(payload, &mut prev_sample))
+                                .is_err()
+                            {
                                 break;
                             }
                         }

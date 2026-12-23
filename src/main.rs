@@ -389,6 +389,20 @@ async fn run_start(
                         biased;
                         _ = sd_loop.cancelled() => break,
                         Some(()) = call_started_rx.recv() => {
+                            // Clear stale audio/VAD buffers from any previous call.
+                            pcm_fifo.clear();
+                            pre_roll.clear();
+                            captured.clear();
+                            speech_started = false;
+                            in_speech = false;
+                            silence_ms = 0;
+                            last_speech_end = 0;
+                            probed = false;
+                            rechecked = false;
+                            hold_open = false;
+                            extra_hold_ms = 0;
+                            vad.reset();
+
                             let greeting = "PACE connected. Ready when you are.";
                             if verbose {
                                 eprintln!("[pace] call connected; synthesizing greeting");
@@ -503,24 +517,52 @@ async fn run_start(
                                                 }
                                             }
                                             let end = (last_speech_end + 12 * FRAME_SAMPLES).min(captured.len());
-                                            let utt = captured[..end].to_vec();
+                                            let utt_raw = captured[..end].to_vec();
                                             captured.clear();
                                             speech_started = false;
                                             in_speech = false;
                                             vad.reset();
+                                            let dur_ms = utt_raw.len() / 16;
+                                            let (utt, rms, peak) = audio::normalize_pcm16_for_stt(&utt_raw);
                                             if verbose {
-                                                eprintln!("[pace] VAD speech end ({} ms audio)", utt.len() / 16);
+                                                eprintln!(
+                                                    "[pace] VAD speech end ({dur_ms} ms audio, rms={rms:.4}, peak={peak})"
+                                                );
+                                                if Path::new("/tmp/pace-live-test").is_dir() {
+                                                    let wav = audio::encode_wav_pcm16(&utt, audio::SAMPLE_RATE);
+                                                    let _ = std::fs::write("/tmp/pace-live-test/last_utt.wav", wav);
+                                                }
                                             }
 
                                             let uses_gem = matches!(stt, LiveStt::GeminiLiveBypass);
+                                            let t_stt = std::time::Instant::now();
                                             let transcript_opt = if uses_gem {
                                                 Some(String::new())
                                             } else {
                                                 match stt.transcribe(&utt).await {
-                                                    Ok(t) if !t.trim().is_empty() => Some(t),
+                                                    Ok(t) if !t.trim().is_empty() => {
+                                                        if verbose {
+                                                            eprintln!("[pace] STT done in {:.1} ms", t_stt.elapsed().as_secs_f64() * 1000.0);
+                                                        }
+                                                        Some(t)
+                                                    }
                                                     Ok(_) => {
                                                         if verbose {
-                                                            eprintln!("[pace] STT empty transcript");
+                                                            eprintln!(
+                                                                "[pace] STT empty transcript ({:.1} ms, dur={dur_ms} ms, peak={peak})",
+                                                                t_stt.elapsed().as_secs_f64() * 1000.0
+                                                            );
+                                                        }
+                                                        if dur_ms >= 800 && peak >= 300 {
+                                                            let tok = sd_loop.child_token();
+                                                            if let Ok(wav) = tts.synthesize_wav("Sorry, I didn't catch that.", tok.clone()).await
+                                                                && let Ok(pcmu) = sip_rtp::wav_bytes_to_pcmu_8k(&wav)
+                                                            {
+                                                                if let Some(prev) = active_playback.replace(tok.clone()) {
+                                                                    prev.cancel();
+                                                                }
+                                                                let _ = out_tx.send((pcmu, tok));
+                                                            }
                                                         }
                                                         None
                                                     }

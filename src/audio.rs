@@ -129,7 +129,7 @@ pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-/// Linear resampler converting 8 kHz PCM16 (PCMU) to 16 kHz PCM16 (Silero/Moonshine).
+#[cfg(test)]
 pub fn resample_8k_to_16k(samples: &[i16]) -> Vec<i16> {
     if samples.is_empty() {
         return Vec::new();
@@ -143,6 +143,55 @@ pub fn resample_8k_to_16k(samples: &[i16]) -> Vec<i16> {
     out.push(last);
     out.push(last);
     out
+}
+
+/// Stateful 8 kHz -> 16 kHz linear upsampler across consecutive 20 ms RTP packets
+/// so packet boundaries never introduce 50 Hz discontinuities.
+pub fn resample_8k_to_16k_streaming(samples: &[i16], prev_sample: &mut Option<i16>) -> Vec<i16> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let prev = prev_sample.unwrap_or(s);
+        let mid = ((prev as i32 + s as i32) / 2) as i16;
+        out.push(mid);
+        out.push(s);
+        *prev_sample = Some(s);
+    }
+    out
+}
+
+/// Removes DC offset and applies gentle peak gain (target 22_000, max 8.0x when peak >= 120).
+/// Returns `(normalized_samples, rms_norm_0_to_1, raw_peak)`.
+pub fn normalize_pcm16_for_stt(samples: &[i16]) -> (Vec<i16>, f32, i16) {
+    if samples.is_empty() {
+        return (Vec::new(), 0.0, 0);
+    }
+    let mean = samples.iter().map(|&s| s as f64).sum::<f64>() / samples.len() as f64;
+    let mut peak = 0i32;
+    let mut sum_sq = 0.0f64;
+    let mut centered = Vec::with_capacity(samples.len());
+    for &s in samples {
+        let c = (s as f64 - mean).clamp(-32767.0, 32767.0);
+        let ai = c.abs() as i32;
+        if ai > peak {
+            peak = ai;
+        }
+        sum_sq += c * c;
+        centered.push(c);
+    }
+    let rms_norm = ((sum_sq / samples.len() as f64).sqrt() / 32768.0) as f32;
+    let gain = if peak >= 120 {
+        (22_000.0 / peak as f64).clamp(1.0, 8.0)
+    } else {
+        1.0
+    };
+    let out = centered
+        .into_iter()
+        .map(|c| (c * gain).round().clamp(-32767.0, 32767.0) as i16)
+        .collect();
+    (out, rms_norm, peak.min(32767) as i16)
 }
 
 pub fn resample_24k_to_8k(samples: &[i16]) -> Vec<i16> {
@@ -312,5 +361,20 @@ mod tests {
         let s24 = vec![300i16; 9];
         assert_eq!(resample_24k_to_8k(&s24), vec![300i16; 3]);
         assert_eq!(resample_16k_to_8k(&[100, 200, 300, 400]), vec![150, 350]);
+
+        let mut prev = None;
+        let a = resample_8k_to_16k_streaming(&[0, 100], &mut prev);
+        let b = resample_8k_to_16k_streaming(&[200, 300], &mut prev);
+        assert_eq!(a, vec![0, 0, 50, 100]);
+        assert_eq!(b, vec![150, 200, 250, 300]);
+
+        let (norm, rms, peak) = normalize_pcm16_for_stt(&[1000, -1000, 1000, -1000]);
+        assert_eq!(peak, 1000);
+        assert!(rms > 0.02);
+        assert_eq!(norm.iter().map(|s| s.abs()).max().unwrap_or(0), 8000);
+
+        let (sil, _sil_rms, sil_peak) = normalize_pcm16_for_stt(&[20, -20, 20, -20]);
+        assert_eq!(sil_peak, 20);
+        assert_eq!(sil, vec![20, -20, 20, -20]);
     }
 }
