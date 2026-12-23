@@ -5,7 +5,7 @@ use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -24,6 +24,7 @@ pub struct SipLoopbackReport {
     pub disallowed_caller_403: bool,
     pub unauth_ack_rejected_403: bool,
     pub unauth_bye_rejected_481: bool,
+    pub options_200_ok: bool,
     pub unauth_challenge_401: bool,
     pub registered: bool,
     pub invite_200_ok: bool,
@@ -47,6 +48,16 @@ struct ActiveDialog {
     peer_sip_ip: IpAddr,
     peer_rtp_addr: SocketAddr,
     to_tag: String,
+}
+
+fn log_sip(verbose: bool, msg: &str) {
+    if verbose {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        eprintln!("[{ts}][sip] {msg}");
+    }
 }
 
 pub fn linear_to_ulaw(sample: i16) -> u8 {
@@ -191,15 +202,62 @@ pub fn compute_digest_response(p: &DigestParams<'_>) -> String {
     }
 }
 
+fn compact_header_name(name: &str) -> Option<&'static str> {
+    match name.to_lowercase().as_str() {
+        "via" => Some("v"),
+        "from" => Some("f"),
+        "to" => Some("t"),
+        "call-id" => Some("i"),
+        "contact" => Some("m"),
+        _ => None,
+    }
+}
+
 fn parse_header(msg: &str, name: &str) -> String {
-    let prefix = format!("{}:", name.to_lowercase());
+    let full_prefix = format!("{}:", name.to_lowercase());
+    let compact_prefix = compact_header_name(name).map(|c| format!("{c}:"));
     for line in msg.lines() {
         let trimmed = line.trim();
-        if trimmed.to_lowercase().starts_with(&prefix) {
-            return trimmed[prefix.len()..].trim().to_string();
+        let low = trimmed.to_lowercase();
+        if low.starts_with(&full_prefix) {
+            return trimmed[full_prefix.len()..].trim().to_string();
+        }
+        if let Some(cp) = &compact_prefix
+            && low.starts_with(cp.as_str())
+        {
+            return trimmed[cp.len()..].trim().to_string();
         }
     }
     String::new()
+}
+
+/// Appends `;received=<src.ip()>` and populates bare `;rport` with `;rport=<src.port()>`
+/// so Linphone and NATed SIP clients match UDP responses cleanly.
+pub fn decorate_via(via: &str, src: SocketAddr) -> String {
+    if via.is_empty() {
+        return via.to_string();
+    }
+    let mut parts: Vec<String> = via.split(';').map(|s| s.trim().to_string()).collect();
+    let mut has_received = false;
+    for part in parts.iter_mut().skip(1) {
+        if part.eq_ignore_ascii_case("rport") {
+            *part = format!("rport={}", src.port());
+        } else if part.to_lowercase().starts_with("received=") {
+            has_received = true;
+        }
+    }
+    if !has_received {
+        parts.push(format!("received={}", src.ip()));
+    }
+    parts.join(";")
+}
+
+fn is_non_dialog_ack_tag(to_hdr: &str) -> bool {
+    let low = to_hdr.to_lowercase();
+    low.contains("tag=authreq")
+        || low.contains("tag=forbid")
+        || low.contains("tag=badreq")
+        || low.contains("tag=nodialog")
 }
 
 fn parse_auth_params(header: &str) -> HashMap<String, String> {
@@ -367,27 +425,54 @@ fn build_481(via: &str, from: &str, to: &str, call_id: &str, cseq: &str) -> Stri
 
 fn build_pcmu_sdp(advertise_ip: &str, rtp_port: u16) -> String {
     format!(
-        "v=0\r\no=pace 1 1 IN IP4 {advertise_ip}\r\ns=PACE\r\nc=IN IP4 {advertise_ip}\r\nt=0 0\r\nm=audio {rtp_port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n"
+        "v=0\r\no=pace 1 1 IN IP4 {advertise_ip}\r\ns=PACE\r\nc=IN IP4 {advertise_ip}\r\nt=0 0\r\nm=audio {rtp_port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n"
     )
 }
 
 /// Hardened RFC 3261 SIP/RTP daemon for direct Linphone CallKit calling over Tailscale.
 /// Enforces source CIDR allowlist, caller URI allowlist, per-Call-ID MD5 Digest Auth
-/// with TTL eviction, authenticated dialog binding for ACK/BYE, and peer IP checks on RTP.
+/// with TTL eviction, authenticated dialog binding for ACK/BYE, symmetric RTP, and peer IP checks.
 pub async fn serve_sip_daemon(
     cfg: SipConfig,
     password: String,
     shutdown: CancellationToken,
     in_tx: mpsc::UnboundedSender<Vec<i16>>,
     out_rx: mpsc::UnboundedReceiver<(Vec<u8>, CancellationToken)>,
+    call_started_tx: Option<mpsc::UnboundedSender<()>>,
+    verbose: bool,
 ) -> Result<()> {
     let sip_sock = UdpSocket::bind(&cfg.bind_addr)
         .await
         .with_context(|| format!("Failed to bind SIP socket on {}", cfg.bind_addr))?;
-    let rtp_sock = Arc::new(UdpSocket::bind(format!("{}:0", cfg.advertise_ip)).await?);
-    serve_sip_daemon_with_sockets(sip_sock, rtp_sock, cfg, password, shutdown, in_tx, out_rx).await
+    let rtp_bind = format!("{}:{}", cfg.advertise_ip, cfg.rtp_port);
+    let rtp_sock = Arc::new(
+        UdpSocket::bind(&rtp_bind)
+            .await
+            .with_context(|| format!("Failed to bind RTP socket on {rtp_bind}"))?,
+    );
+    log_sip(
+        verbose,
+        &format!(
+            "bound SIP={} RTP={}",
+            sip_sock.local_addr()?,
+            rtp_sock.local_addr()?
+        ),
+    );
+    serve_sip_daemon_with_sockets(
+        sip_sock,
+        rtp_sock,
+        cfg,
+        password,
+        shutdown,
+        in_tx,
+        out_rx,
+        call_started_tx,
+        verbose,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_sip_daemon_with_sockets(
     sip_sock: UdpSocket,
     rtp_sock: Arc<UdpSocket>,
@@ -396,6 +481,8 @@ async fn serve_sip_daemon_with_sockets(
     shutdown: CancellationToken,
     in_tx: mpsc::UnboundedSender<Vec<i16>>,
     mut out_rx: mpsc::UnboundedReceiver<(Vec<u8>, CancellationToken)>,
+    call_started_tx: Option<mpsc::UnboundedSender<()>>,
+    verbose: bool,
 ) -> Result<()> {
     if password.is_empty() {
         bail!(
@@ -432,12 +519,16 @@ async fn serve_sip_daemon_with_sockets(
             let Some((pcmu_bytes, cancel)) = item else {
                 break;
             };
+            let mut sent_pkts = 0usize;
             let mut ticker = tokio::time::interval(Duration::from_millis(20));
             for chunk in pcmu_bytes.chunks(160) {
                 tokio::select! {
                     biased;
                     _ = sd_tx.cancelled() => return,
-                    _ = cancel.cancelled() => break,
+                    _ = cancel.cancelled() => {
+                        log_sip(verbose, &format!("RTP TX cancelled after {sent_pkts} pkts (barge-in)"));
+                        break;
+                    }
                     _ = ticker.tick() => {}
                 }
                 let Some(peer) = dialog_tx.read().await.as_ref().map(|d| d.peer_rtp_addr) else {
@@ -449,6 +540,10 @@ async fn serve_sip_daemon_with_sockets(
                 let _ = rtp_tx_sock.send_to(&pkt, peer).await;
                 seq = seq.wrapping_add(1);
                 ts = ts.wrapping_add(160);
+                sent_pkts += 1;
+            }
+            if sent_pkts > 0 {
+                log_sip(verbose, &format!("RTP TX sent {sent_pkts} pkts"));
             }
         }
     });
@@ -462,21 +557,36 @@ async fn serve_sip_daemon_with_sockets(
         let msg = String::from_utf8_lossy(&buf[..n]).to_string();
         let first_line = msg.lines().next().unwrap_or("");
         let method = first_line.split_whitespace().next().unwrap_or("");
-        let via = parse_header(&msg, "Via");
+        let via = decorate_via(&parse_header(&msg, "Via"), src);
         let from = parse_header(&msg, "From");
         let to = parse_header(&msg, "To");
         let call_id = parse_header(&msg, "Call-ID");
         let cseq = parse_header(&msg, "CSeq");
 
         if !is_ip_allowed(src.ip(), &cidrs) || !is_caller_allowed(&from, &cfg.allowed_callers) {
+            log_sip(verbose, &format!("403 Forbidden method={method} src={src}"));
             let forbid = build_403(&via, &from, &to, &call_id, &cseq);
             let _ = sip_sock.send_to(forbid.as_bytes(), src).await;
             continue;
         }
 
         if call_id.is_empty() {
+            log_sip(
+                verbose,
+                &format!("400 Bad Request (empty Call-ID) src={src}"),
+            );
             let bad = build_400(&via, &from, &to, &call_id, &cseq);
             let _ = sip_sock.send_to(bad.as_bytes(), src).await;
+            continue;
+        }
+
+        if method == "OPTIONS" {
+            log_sip(verbose, &format!("OPTIONS 200 OK src={src}"));
+            let ok = format!(
+                "SIP/2.0 200 OK\r\nVia: {via}\r\nFrom: {from}\r\nTo: {}\r\nCall-ID: {call_id}\r\nCSeq: {cseq}\r\nAllow: REGISTER, INVITE, ACK, BYE, OPTIONS\r\nContent-Length: 0\r\n\r\n",
+                ensure_to_tag(&to, "paceopt")
+            );
+            let _ = sip_sock.send_to(ok.as_bytes(), src).await;
             continue;
         }
 
@@ -489,14 +599,16 @@ async fn serve_sip_daemon_with_sockets(
                 verify_digest_auth(&msg, method, &cfg.username, &cfg.realm, &password, nonce)
             });
             if !authed {
+                log_sip(
+                    verbose,
+                    &format!("{method} 401 Unauthorized (challenge) src={src}"),
+                );
                 let fresh_nonce = uuid::Uuid::new_v4().simple().to_string();
                 let unauth = build_401(&via, &from, &to, &call_id, &cseq, &cfg.realm, &fresh_nonce);
                 prune_and_insert_nonce(&mut nonces, call_id, fresh_nonce);
                 let _ = sip_sock.send_to(unauth.as_bytes(), src).await;
                 continue;
             }
-            // Remove REGISTER nonces immediately; keep INVITE nonces valid until TTL
-            // so UDP INVITE retransmissions succeed when a 200 OK is lost.
             if method == "REGISTER" {
                 nonces.remove(&call_id);
             }
@@ -504,8 +616,9 @@ async fn serve_sip_daemon_with_sockets(
 
         match method {
             "REGISTER" => {
+                log_sip(verbose, &format!("REGISTER 200 OK src={src}"));
                 let resp = format!(
-                    "SIP/2.0 200 OK\r\nVia: {via}\r\nFrom: {from}\r\nTo: {}\r\nCall-ID: {call_id}\r\nCSeq: {cseq}\r\nContact: <sip:{}@{}:{sip_port}>\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n",
+                    "SIP/2.0 200 OK\r\nVia: {via}\r\nFrom: {from}\r\nTo: {}\r\nCall-ID: {call_id}\r\nCSeq: {cseq}\r\nContact: <sip:{}@{}:{sip_port}>;expires=3600\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n",
                     ensure_to_tag(&to, "pacereg"),
                     cfg.username,
                     cfg.advertise_ip
@@ -514,6 +627,10 @@ async fn serve_sip_daemon_with_sockets(
             }
             "INVITE" => {
                 let Some(p) = parse_sdp_audio_port(&msg).filter(|&port| port > 0) else {
+                    log_sip(
+                        verbose,
+                        &format!("INVITE 400 Bad Request (no SDP audio port) src={src}"),
+                    );
                     let bad = build_400(&via, &from, &to, &call_id, &cseq);
                     let _ = sip_sock.send_to(bad.as_bytes(), src).await;
                     continue;
@@ -522,18 +639,26 @@ async fn serve_sip_daemon_with_sockets(
                     .map(IpAddr::V4)
                     .unwrap_or_else(|| src.ip());
                 if !is_ip_allowed(peer_ip, &cidrs) {
+                    log_sip(verbose, &format!("INVITE 403 Forbidden (SDP IP {peer_ip})"));
                     let forbid = build_403(&via, &from, &to, &call_id, &cseq);
                     let _ = sip_sock.send_to(forbid.as_bytes(), src).await;
                     continue;
                 }
 
                 let to_tag = "paceinv".to_string();
+                let peer_rtp = SocketAddr::new(peer_ip, p);
                 *active_dialog.write().await = Some(ActiveDialog {
                     call_id: call_id.clone(),
                     peer_sip_ip: src.ip(),
-                    peer_rtp_addr: SocketAddr::new(peer_ip, p),
+                    peer_rtp_addr: peer_rtp,
                     to_tag: to_tag.clone(),
                 });
+                log_sip(
+                    verbose,
+                    &format!(
+                        "INVITE 200 OK src={src} peer_rtp={peer_rtp} local_rtp={rtp_port} codec=PCMU/8000"
+                    ),
+                );
 
                 let trying = format!(
                     "SIP/2.0 100 Trying\r\nVia: {via}\r\nFrom: {from}\r\nTo: {to}\r\nCall-ID: {call_id}\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n"
@@ -561,11 +686,29 @@ async fn serve_sip_daemon_with_sockets(
                     }
                 };
                 let Some(expected_ip) = expected_rtp_ip else {
+                    if is_non_dialog_ack_tag(&to) {
+                        log_sip(
+                            verbose,
+                            &format!("ACK ignored (non-dialog error/challenge tag) src={src}"),
+                        );
+                        continue;
+                    }
+                    log_sip(
+                        verbose,
+                        &format!("ACK 403 Forbidden (no matching dialog) src={src}"),
+                    );
                     let forbid = build_403(&via, &from, &to, &call_id, &cseq);
                     let _ = sip_sock.send_to(forbid.as_bytes(), src).await;
                     continue;
                 };
 
+                log_sip(
+                    verbose,
+                    &format!("ACK accepted src={src} (starting RTP bridge)"),
+                );
+                if let Some(tx_started) = &call_started_tx {
+                    let _ = tx_started.send(());
+                }
                 if let Some(prev) = active_rtp.take() {
                     prev.cancel();
                 }
@@ -573,8 +716,11 @@ async fn serve_sip_daemon_with_sockets(
                 active_rtp = Some(tok.clone());
                 let rtp_bg = rtp_sock.clone();
                 let tx = in_tx.clone();
+                let dialog_rx = active_dialog.clone();
+                let call_id_rx = call_id.clone();
                 tokio::spawn(async move {
                     let mut rbuf = vec![0u8; 1500];
+                    let mut rx_pkts = 0u64;
                     loop {
                         let res = tokio::select! {
                             biased;
@@ -586,11 +732,41 @@ async fn serve_sip_daemon_with_sockets(
                             && let Some((pt, _seq, _ts, _ssrc, payload)) =
                                 parse_rtp_packet(&rbuf[..rn])
                             && pt == RtpCodec::Pcmu as u8
-                            && tx.send(pcmu_8k_to_pcm16_16k(payload)).is_err()
                         {
-                            break;
+                            // Symmetric RTP (RFC 4961): learn NATed source port from authenticated peer.
+                            let mut update_logged = None;
+                            {
+                                let mut guard = dialog_rx.write().await;
+                                if let Some(d) = guard.as_mut()
+                                    && d.call_id == call_id_rx
+                                    && d.peer_rtp_addr.port() != peer.port()
+                                {
+                                    d.peer_rtp_addr.set_port(peer.port());
+                                    update_logged = Some(d.peer_rtp_addr);
+                                }
+                            }
+                            if let Some(new_addr) = update_logged {
+                                log_sip(
+                                    verbose,
+                                    &format!("symmetric RTP updated peer_rtp={new_addr}"),
+                                );
+                            }
+                            rx_pkts += 1;
+                            if rx_pkts == 1 {
+                                log_sip(
+                                    verbose,
+                                    &format!(
+                                        "first inbound PCMU RTP pkt from {peer} ({} bytes)",
+                                        payload.len()
+                                    ),
+                                );
+                            }
+                            if tx.send(pcmu_8k_to_pcm16_16k(payload)).is_err() {
+                                break;
+                            }
                         }
                     }
+                    log_sip(verbose, &format!("RTP RX stopped after {rx_pkts} pkts"));
                 });
             }
             "BYE" => {
@@ -604,10 +780,12 @@ async fn serve_sip_daemon_with_sockets(
                     }
                 };
                 let Some(to_tag) = to_tag_opt else {
+                    log_sip(verbose, &format!("BYE 481 (no matching dialog) src={src}"));
                     let missing = build_481(&via, &from, &to, &call_id, &cseq);
                     let _ = sip_sock.send_to(missing.as_bytes(), src).await;
                     continue;
                 };
+                log_sip(verbose, &format!("BYE 200 OK src={src}"));
                 nonces.remove(&call_id);
                 *active_dialog.write().await = None;
                 if let Some(prev) = active_rtp.take() {
@@ -619,7 +797,9 @@ async fn serve_sip_daemon_with_sockets(
                 );
                 let _ = sip_sock.send_to(ok.as_bytes(), src).await;
             }
-            _ => {}
+            _ => {
+                log_sip(verbose, &format!("ignored method={method} src={src}"));
+            }
         }
     }
     if let Some(prev) = active_rtp.take() {
@@ -630,7 +810,7 @@ async fn serve_sip_daemon_with_sockets(
 }
 
 /// Exercises the real `serve_sip_daemon` over loopback UDP: unauthorized caller `403`,
-/// forged `ACK` `403`, forged `BYE` `481`, Digest `401` challenge with dynamic nonce,
+/// forged `ACK` `403`, `OPTIONS 200`, forged `BYE` `481`, Digest `401` challenge with dynamic nonce,
 /// `REGISTER 200`, PCMU-only `INVITE 200` (no G.722), `ACK`, 10 real RTP frames bridged
 /// through `in_tx` -> `out_rx`, and authenticated `BYE 200`.
 pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
@@ -656,6 +836,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
     let cfg = SipConfig {
         bind_addr: srv_sip_addr.to_string(),
         advertise_ip: advertise_ip.to_string(),
+        rtp_port: 0,
         username: user.to_string(),
         realm: realm.to_string(),
         password_env: "PACE_SIP_PASSWORD".to_string(),
@@ -674,11 +855,12 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
             sd_srv,
             in_tx,
             out_rx,
+            None,
+            false,
         )
         .await
     });
 
-    // Bridge inbound decoded 16 kHz frames back out as 160-byte PCMU echo frames.
     let sd_echo = shutdown.clone();
     let out_tx_echo = out_tx.clone();
     let echo_task = tokio::spawn(async move {
@@ -707,7 +889,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
 
     // 1. Disallowed caller MUST get 403.
     let bad_caller = format!(
-        "REGISTER {reg_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKbad1\r\nFrom: <sip:mallory@tailscale.local>;tag=bad1\r\nTo: <sip:mallory@tailscale.local>\r\nCall-ID: bad-caller-1\r\nCSeq: 1 REGISTER\r\nContent-Length: 0\r\n\r\n",
+        "REGISTER {reg_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKbad1;rport\r\nFrom: <sip:mallory@tailscale.local>;tag=bad1\r\nTo: <sip:mallory@tailscale.local>\r\nCall-ID: bad-caller-1\r\nCSeq: 1 REGISTER\r\nContent-Length: 0\r\n\r\n",
         cli_sip_addr.port()
     );
     cli_sip.send_to(bad_caller.as_bytes(), srv_sip_addr).await?;
@@ -718,7 +900,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
 
     // 2. Forged ACK with no authenticated dialog MUST get 403.
     let forged_ack = format!(
-        "ACK {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKfake1\r\nFrom: <sip:{user}@tailscale.local>;tag=f1\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: fake-ack-1\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n",
+        "ACK {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKfake1;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=f1\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: fake-ack-1\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n",
         cli_sip_addr.port()
     );
     cli_sip.send_to(forged_ack.as_bytes(), srv_sip_addr).await?;
@@ -727,9 +909,21 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
     let unauth_ack_rejected_403 =
         String::from_utf8_lossy(&cbuf[..n]).starts_with("SIP/2.0 403 Forbidden");
 
-    // 3. Unauthenticated REGISTER MUST get 401 with nonce.
+    // 3. OPTIONS keepalive MUST get 200 OK with populated rport.
+    let opt_msg = format!(
+        "OPTIONS {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKopt1;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=opt1\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: opt-loopback-1\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n",
+        cli_sip_addr.port()
+    );
+    cli_sip.send_to(opt_msg.as_bytes(), srv_sip_addr).await?;
+    let (n, _) =
+        tokio::time::timeout(Duration::from_secs(2), cli_sip.recv_from(&mut cbuf)).await??;
+    let opt_resp = String::from_utf8_lossy(&cbuf[..n]).to_string();
+    let options_200_ok = opt_resp.starts_with("SIP/2.0 200 OK")
+        && opt_resp.contains(&format!("rport={}", cli_sip_addr.port()));
+
+    // 4. Unauthenticated REGISTER MUST get 401 with nonce.
     let reg_unauth = format!(
-        "REGISTER {reg_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKreg0\r\nFrom: <sip:{user}@tailscale.local>;tag=cli1\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: reg-loopback-1\r\nCSeq: 1 REGISTER\r\nContact: <sip:{user}@{advertise_ip}:{}>\r\nContent-Length: 0\r\n\r\n",
+        "REGISTER {reg_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKreg0;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=cli1\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: reg-loopback-1\r\nCSeq: 1 REGISTER\r\nContact: <sip:{user}@{advertise_ip}:{}>\r\nContent-Length: 0\r\n\r\n",
         cli_sip_addr.port(),
         cli_sip_addr.port()
     );
@@ -743,7 +937,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
         .cloned()
         .context("Missing nonce in 401 WWW-Authenticate")?;
 
-    // 4. Authenticated REGISTER.
+    // 5. Authenticated REGISTER.
     let reg_digest = compute_digest_response(&DigestParams {
         username: user,
         realm,
@@ -756,7 +950,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
         cnonce: Some("pacecnonce"),
     });
     let reg_auth = format!(
-        "REGISTER {reg_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKreg1\r\nFrom: <sip:{user}@tailscale.local>;tag=cli1\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: reg-loopback-1\r\nCSeq: 2 REGISTER\r\nAuthorization: Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{reg_nonce}\", uri=\"{reg_uri}\", qop=auth, nc=00000001, cnonce=\"pacecnonce\", response=\"{reg_digest}\"\r\nContact: <sip:{user}@{advertise_ip}:{}>\r\nContent-Length: 0\r\n\r\n",
+        "REGISTER {reg_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKreg1;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=cli1\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: reg-loopback-1\r\nCSeq: 2 REGISTER\r\nAuthorization: Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{reg_nonce}\", uri=\"{reg_uri}\", qop=auth, nc=00000001, cnonce=\"pacecnonce\", response=\"{reg_digest}\"\r\nContact: <sip:{user}@{advertise_ip}:{}>\r\nContent-Length: 0\r\n\r\n",
         cli_sip_addr.port(),
         cli_sip_addr.port()
     );
@@ -765,12 +959,12 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
         tokio::time::timeout(Duration::from_secs(2), cli_sip.recv_from(&mut cbuf)).await??;
     let registered = String::from_utf8_lossy(&cbuf[..n]).starts_with("SIP/2.0 200 OK");
 
-    // 5. Unauthenticated INVITE gets 401 nonce, then authenticated INVITE gets PCMU-only 200 OK.
+    // 6. Unauthenticated INVITE gets 401 nonce, then authenticated INVITE gets PCMU-only 200 OK.
     let cli_sdp = format!(
         "v=0\r\no=linphone 1 1 IN IP4 {advertise_ip}\r\ns=CallKit\r\nc=IN IP4 {advertise_ip}\r\nt=0 0\r\nm=audio {cli_rtp_port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
     );
     let inv_unauth = format!(
-        "INVITE {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKinv0\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: call-loopback-1\r\nCSeq: 1 INVITE\r\nContact: <sip:{user}@{advertise_ip}:{}>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{cli_sdp}",
+        "INVITE {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKinv0;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: call-loopback-1\r\nCSeq: 1 INVITE\r\nContact: <sip:{user}@{advertise_ip}:{}>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{cli_sdp}",
         cli_sip_addr.port(),
         cli_sip_addr.port(),
         cli_sdp.len()
@@ -796,7 +990,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
         cnonce: Some("pacecnonce"),
     });
     let inv_auth = format!(
-        "INVITE {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKinv1\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: call-loopback-1\r\nCSeq: 2 INVITE\r\nAuthorization: Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{inv_nonce}\", uri=\"{inv_uri}\", qop=auth, nc=00000001, cnonce=\"pacecnonce\", response=\"{inv_digest}\"\r\nContact: <sip:{user}@{advertise_ip}:{}>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{cli_sdp}",
+        "INVITE {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKinv1;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>\r\nCall-ID: call-loopback-1\r\nCSeq: 2 INVITE\r\nAuthorization: Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{inv_nonce}\", uri=\"{inv_uri}\", qop=auth, nc=00000001, cnonce=\"pacecnonce\", response=\"{inv_digest}\"\r\nContact: <sip:{user}@{advertise_ip}:{}>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{cli_sdp}",
         cli_sip_addr.port(),
         cli_sip_addr.port(),
         cli_sdp.len()
@@ -826,9 +1020,9 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
         negotiated_srv_rtp.context("Missing SDP audio port in 200 OK")?,
     );
 
-    // 6. Wrong-Call-ID BYE MUST get 481 without tearing down active dialog.
+    // 7. Wrong-Call-ID BYE MUST get 481 without tearing down active dialog.
     let bad_bye = format!(
-        "BYE {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKbb1\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>;tag=paceinv\r\nCall-ID: wrong-call-id\r\nCSeq: 9 BYE\r\nContent-Length: 0\r\n\r\n",
+        "BYE {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKbb1;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>;tag=paceinv\r\nCall-ID: wrong-call-id\r\nCSeq: 9 BYE\r\nContent-Length: 0\r\n\r\n",
         cli_sip_addr.port()
     );
     cli_sip.send_to(bad_bye.as_bytes(), srv_sip_addr).await?;
@@ -836,9 +1030,9 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
         tokio::time::timeout(Duration::from_secs(2), cli_sip.recv_from(&mut cbuf)).await??;
     let unauth_bye_rejected_481 = String::from_utf8_lossy(&cbuf[..n]).starts_with("SIP/2.0 481");
 
-    // 7. Authenticated dialog ACK + 10 real bidirectional PCMU RTP packets through serve_sip_daemon.
+    // 8. Authenticated dialog ACK + 10 real bidirectional PCMU RTP packets through serve_sip_daemon.
     let ack_msg = format!(
-        "ACK {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKack1\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>;tag=paceinv\r\nCall-ID: call-loopback-1\r\nCSeq: 2 ACK\r\nContent-Length: 0\r\n\r\n",
+        "ACK {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKack1;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>;tag=paceinv\r\nCall-ID: call-loopback-1\r\nCSeq: 2 ACK\r\nContent-Length: 0\r\n\r\n",
         cli_sip_addr.port()
     );
     cli_sip.send_to(ack_msg.as_bytes(), srv_sip_addr).await?;
@@ -870,9 +1064,9 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
         }
     }
 
-    // 8. Authenticated BYE tears down dialog cleanly.
+    // 9. Authenticated BYE tears down dialog cleanly.
     let bye_msg = format!(
-        "BYE {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKbye1\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>;tag=paceinv\r\nCall-ID: call-loopback-1\r\nCSeq: 3 BYE\r\nContent-Length: 0\r\n\r\n",
+        "BYE {inv_uri} SIP/2.0\r\nVia: SIP/2.0/UDP {advertise_ip}:{};branch=z9hG4bKbye1;rport\r\nFrom: <sip:{user}@tailscale.local>;tag=cli2\r\nTo: <sip:{user}@tailscale.local>;tag=paceinv\r\nCall-ID: call-loopback-1\r\nCSeq: 3 BYE\r\nContent-Length: 0\r\n\r\n",
         cli_sip_addr.port()
     );
     cli_sip.send_to(bye_msg.as_bytes(), srv_sip_addr).await?;
@@ -888,6 +1082,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
     if !(disallowed_caller_403
         && unauth_ack_rejected_403
         && unauth_bye_rejected_481
+        && options_200_ok
         && unauth_challenge_401
         && registered
         && invite_200_ok
@@ -903,6 +1098,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
         disallowed_caller_403,
         unauth_ack_rejected_403,
         unauth_bye_rejected_481,
+        options_200_ok,
         unauth_challenge_401,
         registered,
         invite_200_ok,
@@ -947,16 +1143,28 @@ mod tests {
 
     #[test]
     fn rtp_parser_handles_csrc_extension_and_padding() {
-        // V=2, P=1, X=1, CC=1 -> 0b10_1_1_0001 = 0xB1
         let mut pkt = vec![0xB1, 0x00, 0x00, 0x07, 0, 0, 0, 160, 0, 0, 0, 1];
-        pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]); // 1 CSRC
-        pkt.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44]); // 1-word ext
-        pkt.extend_from_slice(&[0x10, 0x20, 0x30]); // payload
-        pkt.extend_from_slice(&[0x00, 0x02]); // 2 bytes padding
+        pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        pkt.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44]);
+        pkt.extend_from_slice(&[0x10, 0x20, 0x30]);
+        pkt.extend_from_slice(&[0x00, 0x02]);
         let (pt, seq, ts, _ssrc, payload) = parse_rtp_packet(&pkt).unwrap();
         assert_eq!(pt, 0);
         assert_eq!(seq, 7);
         assert_eq!(ts, 160);
         assert_eq!(payload, &[0x10, 0x20, 0x30]);
+    }
+
+    #[test]
+    fn decorate_via_and_compact_headers_work_for_linphone() {
+        let src: SocketAddr = "100.78.215.112:51234".parse().unwrap();
+        let out = decorate_via("SIP/2.0/UDP 192.168.1.5:5060;branch=z9hG4bK1;rport", src);
+        assert!(out.contains("rport=51234"));
+        assert!(out.contains("received=100.78.215.112"));
+
+        let compact = "v: SIP/2.0/UDP 1.2.3.4\r\nf: <sip:pace@x>\r\ni: abc-123\r\n";
+        assert_eq!(parse_header(compact, "Via"), "SIP/2.0/UDP 1.2.3.4");
+        assert_eq!(parse_header(compact, "From"), "<sip:pace@x>");
+        assert_eq!(parse_header(compact, "Call-ID"), "abc-123");
     }
 }

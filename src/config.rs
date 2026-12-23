@@ -152,6 +152,8 @@ pub struct SipConfig {
     pub bind_addr: String,
     #[serde(default = "default_loopback_ip")]
     pub advertise_ip: String,
+    #[serde(default = "default_sip_rtp_port")]
+    pub rtp_port: u16,
     #[serde(default = "default_sip_user")]
     pub username: String,
     #[serde(default = "default_sip_realm")]
@@ -171,6 +173,7 @@ impl Default for SipConfig {
         Self {
             bind_addr: default_sip_bind(),
             advertise_ip: default_loopback_ip(),
+            rtp_port: default_sip_rtp_port(),
             username: default_sip_user(),
             realm: default_sip_realm(),
             password_env: default_sip_password_env(),
@@ -282,6 +285,9 @@ fn default_sip_bind() -> String {
 }
 fn default_loopback_ip() -> String {
     "127.0.0.1".to_string()
+}
+fn default_sip_rtp_port() -> u16 {
+    5062
 }
 fn default_sip_user() -> String {
     "pace".to_string()

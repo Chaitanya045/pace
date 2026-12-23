@@ -54,6 +54,8 @@ pub enum Commands {
         bin_dir: Option<PathBuf>,
         #[arg(long)]
         lib_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        verbose: bool,
     },
     /// Interactive text REPL against a running T3 Code backend or simulator.
     Repl {

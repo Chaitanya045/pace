@@ -210,6 +210,7 @@ async fn run_start(
     config: Option<&Path>,
     transport_override: Option<&str>,
     assets: &AssetPaths,
+    verbose: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load(
         config,
@@ -352,6 +353,7 @@ async fn run_start(
 
             let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<i16>>();
             let (out_tx, out_rx) = mpsc::unbounded_channel::<(Vec<u8>, CancellationToken)>();
+            let (call_started_tx, mut call_started_rx) = mpsc::unbounded_channel::<()>();
 
             let reg_ev = registry.clone();
             let ev_task = tokio::spawn(async move {
@@ -386,6 +388,30 @@ async fn run_start(
                     tokio::select! {
                         biased;
                         _ = sd_loop.cancelled() => break,
+                        Some(()) = call_started_rx.recv() => {
+                            let greeting = "PACE connected. Ready when you are.";
+                            if verbose {
+                                eprintln!("[pace] call connected; synthesizing greeting");
+                            }
+                            let tok = sd_loop.child_token();
+                            match tts.synthesize_wav(greeting, tok.clone()).await {
+                                Ok(wav) => {
+                                    if let Ok(pcmu) = sip_rtp::wav_bytes_to_pcmu_8k(&wav) {
+                                        if verbose {
+                                            eprintln!("[pace] greeting TTS ready ({} bytes PCMU)", pcmu.len());
+                                        }
+                                        if let Some(prev) = active_playback.replace(tok.clone()) {
+                                            prev.cancel();
+                                        }
+                                        let _ = out_tx.send((pcmu, tok));
+                                    }
+                                }
+                                Err(e) if verbose => {
+                                    eprintln!("[pace] greeting TTS error: {e}");
+                                }
+                                Err(_) => {}
+                            }
+                        }
                         _ = burst_tick.tick() => {
                             let burst_msg = {
                                 let mut reg = registry.lock().await;
@@ -396,6 +422,9 @@ async fn run_start(
                                 }
                             };
                             if let Some(text) = burst_msg {
+                                if verbose {
+                                    eprintln!("[pace] proactive burst: {text}");
+                                }
                                 let tok = sd_loop.child_token();
                                 if let Ok(wav) = tts.synthesize_wav(&text, tok.clone()).await
                                     && let Ok(pcmu) = sip_rtp::wav_bytes_to_pcmu_8k(&wav)
@@ -425,6 +454,9 @@ async fn run_start(
                                         pre_roll.pop_front();
                                     }
                                     if is_speech {
+                                        if verbose {
+                                            eprintln!("[pace] VAD speech start (prob={prob:.2})");
+                                        }
                                         if let Some(prev) = active_playback.take() {
                                             prev.cancel();
                                         }
@@ -476,18 +508,35 @@ async fn run_start(
                                             speech_started = false;
                                             in_speech = false;
                                             vad.reset();
+                                            if verbose {
+                                                eprintln!("[pace] VAD speech end ({} ms audio)", utt.len() / 16);
+                                            }
 
                                             let uses_gem = matches!(stt, LiveStt::GeminiLiveBypass);
                                             let transcript_opt = if uses_gem {
                                                 Some(String::new())
                                             } else {
-                                                stt.transcribe(&utt)
-                                                    .await
-                                                    .ok()
-                                                    .filter(|t| !t.trim().is_empty())
+                                                match stt.transcribe(&utt).await {
+                                                    Ok(t) if !t.trim().is_empty() => Some(t),
+                                                    Ok(_) => {
+                                                        if verbose {
+                                                            eprintln!("[pace] STT empty transcript");
+                                                        }
+                                                        None
+                                                    }
+                                                    Err(e) => {
+                                                        if verbose {
+                                                            eprintln!("[pace] STT error: {e}");
+                                                        }
+                                                        None
+                                                    }
+                                                }
                                             };
-                                            if let Some(transcript) = transcript_opt
-                                                && let Ok(out) = brain
+                                            if let Some(transcript) = transcript_opt {
+                                                if verbose {
+                                                    eprintln!("[pace] heard: {transcript:?}");
+                                                }
+                                                match brain
                                                     .handle_turn(
                                                         &transcript,
                                                         Some(&utt),
@@ -495,19 +544,32 @@ async fn run_start(
                                                         &t3_backend,
                                                     )
                                                     .await
-                                            {
-                                                let tok = sd_loop.child_token();
-                                                let wav_opt = match out.gemini_audio_wav {
-                                                    Some(w) => Some(w),
-                                                    None => tts.synthesize_wav(&out.reply_text, tok.clone()).await.ok(),
-                                                };
-                                                if let Some(wav) = wav_opt
-                                                    && let Ok(pcmu) = sip_rtp::wav_bytes_to_pcmu_8k(&wav)
                                                 {
-                                                    if let Some(prev) = active_playback.replace(tok.clone()) {
-                                                        prev.cancel();
+                                                    Ok(out) => {
+                                                        if verbose {
+                                                            eprintln!("[pace] reply: {:?}", out.reply_text);
+                                                        }
+                                                        let tok = sd_loop.child_token();
+                                                        let wav_opt = match out.gemini_audio_wav {
+                                                            Some(w) => Some(w),
+                                                            None => tts.synthesize_wav(&out.reply_text, tok.clone()).await.ok(),
+                                                        };
+                                                        if let Some(wav) = wav_opt
+                                                            && let Ok(pcmu) = sip_rtp::wav_bytes_to_pcmu_8k(&wav)
+                                                        {
+                                                            if verbose {
+                                                                eprintln!("[pace] TTS ready ({} bytes PCMU)", pcmu.len());
+                                                            }
+                                                            if let Some(prev) = active_playback.replace(tok.clone()) {
+                                                                prev.cancel();
+                                                            }
+                                                            let _ = out_tx.send((pcmu, tok));
+                                                        }
                                                     }
-                                                    let _ = out_tx.send((pcmu, tok));
+                                                    Err(e) if verbose => {
+                                                        eprintln!("[pace] brain error: {e}");
+                                                    }
+                                                    Err(_) => {}
                                                 }
                                             }
                                         }
@@ -520,13 +582,24 @@ async fn run_start(
             });
 
             println!(
-                "PACE SIP/RTP daemon listening on {} (advertise_ip={}, codec=PCMU/8000, speech={}, device={})",
+                "PACE SIP/RTP daemon listening on {} (rtp={}:{}, advertise_ip={}, codec=PCMU/8000, speech={}, device={})",
                 cfg.sip.bind_addr,
+                cfg.sip.advertise_ip,
+                cfg.sip.rtp_port,
                 cfg.sip.advertise_ip,
                 cfg.speech_backend_label(),
                 ort_dev.actual
             );
-            let res = sip_rtp::serve_sip_daemon(cfg.sip, password, shutdown, in_tx, out_rx).await;
+            let res = sip_rtp::serve_sip_daemon(
+                cfg.sip,
+                password,
+                shutdown,
+                in_tx,
+                out_rx,
+                Some(call_started_tx),
+                verbose,
+            )
+            .await;
             ev_task.abort();
             loop_task.abort();
             res
@@ -578,6 +651,7 @@ async fn main() -> Result<()> {
             models_dir,
             bin_dir,
             lib_dir,
+            verbose,
         } => {
             let assets = AssetPaths::resolve(
                 assets_dir.as_deref(),
@@ -587,7 +661,7 @@ async fn main() -> Result<()> {
                 None,
                 None,
             );
-            run_start(config.as_deref(), transport.as_deref(), &assets).await
+            run_start(config.as_deref(), transport.as_deref(), &assets, verbose).await
         }
         Commands::Repl {
             config,
@@ -640,6 +714,7 @@ async fn main() -> Result<()> {
                 "disallowed_caller_403": rep.disallowed_caller_403,
                 "unauth_ack_rejected_403": rep.unauth_ack_rejected_403,
                 "unauth_bye_rejected_481": rep.unauth_bye_rejected_481,
+                "options_200_ok": rep.options_200_ok,
                 "unauth_challenge_401": rep.unauth_challenge_401,
                 "registered": rep.registered,
                 "invite_200_ok": rep.invite_200_ok,
