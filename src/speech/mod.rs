@@ -22,9 +22,32 @@ pub struct OrtDeviceInfo {
     pub fallback_reason: Option<String>,
 }
 
+pub fn ort_dylib_filename() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else if cfg!(target_os = "windows") {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    }
+}
+
 pub fn init_ort(dylib_path: &Path, requested_device: &str) -> Result<OrtDeviceInfo> {
     if let Some(info) = ORT_DEVICE.get() {
         return Ok(info.clone());
+    }
+    if let Some(minor) = ort::util::probe(dylib_path) {
+        if minor < 21 {
+            return Err(anyhow!(
+                "ONNX Runtime at {} reports version 1.{minor}, but PACE requires >= 1.21 (api-21)",
+                dylib_path.display()
+            ));
+        }
+    } else if !dylib_path.is_file() {
+        return Err(anyhow!(
+            "ONNX Runtime library not found at {}; run `pace setup` to download it",
+            dylib_path.display()
+        ));
     }
     let env = ort::init_from(dylib_path)
         .map_err(|e| anyhow!("ort::init_from failed: {e}"))?

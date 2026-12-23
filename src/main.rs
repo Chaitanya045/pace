@@ -15,14 +15,16 @@ use backend::{ShellEvent, t3code::T3CodeDualBackend};
 use brain::VoiceBrain;
 use clap::Parser;
 use cli::{Cli, Commands};
-use config::{AppConfig, CliOverrides, resolve_secret};
+use config::{
+    AppConfig, CliOverrides, brain_api_key_env, resolve_secret, stt_api_key_env, tts_api_key_env,
+};
 use registry::SessionRegistry;
 use serde_json::json;
 use sim::{AssetPaths, SimRunArgs, run_sim};
 use speech::{
     cloud::{CloudSttClient, CloudTtsClient},
-    init_ort,
-    stt::MoonshineStt,
+    init_ort, ort_dylib_filename,
+    stt::{LocalSttEngine, load_local_stt},
     t3_audio_cpp::T3AudioCppAdapter,
     tts::PocketTtsServer,
     turn::SmartTurnDetector,
@@ -84,12 +86,20 @@ async fn run_doctor(
     )?;
     let secrets = cfg.secrets_map()?;
 
-    let ort_ok = assets.lib_dir.join("libonnxruntime.so").is_file();
+    let ort_ok = assets.lib_dir.join(ort_dylib_filename()).is_file();
     let silero_ok = assets.models_dir.join("silero_vad.onnx").is_file();
     let turn_ok = assets.models_dir.join("smart-turn-v3.2-cpu.onnx").is_file();
     let moonshine_ok = assets
         .models_dir
         .join("moonshine-tiny-en-int8/encode.int8.onnx")
+        .is_file();
+    let parakeet_ok = assets
+        .models_dir
+        .join("parakeet-tdt-0.6b-v2-int8/encoder-model.int8.onnx")
+        .is_file();
+    let cohere_ok = assets
+        .models_dir
+        .join("cohere-transcribe-2.0-nano-int8/encoder-model.int8.onnx")
         .is_file();
     let pocket_ok = assets.bin_dir.join("pocket-tts").is_file();
 
@@ -119,18 +129,25 @@ async fn run_doctor(
             "models_dir": assets.models_dir,
             "bin_dir": assets.bin_dir,
             "lib_dir": assets.lib_dir,
-            "libonnxruntime_so": ort_ok,
+            "ort_dylib": ort_ok,
+            "ort_dylib_name": ort_dylib_filename(),
             "silero_vad_onnx": silero_ok,
             "smart_turn_v3_2_onnx": turn_ok,
             "moonshine_tiny_en_int8": moonshine_ok,
+            "parakeet_tdt_0_6b_v2_int8": parakeet_ok,
+            "cohere_transcribe_2_0_nano_int8": cohere_ok,
             "pocket_tts_bin": pocket_ok
         },
         "secrets_present": {
+            "OPENCODE_API_KEY": has_env("OPENCODE_API_KEY"),
             "GROQ_API_KEY": has_env("GROQ_API_KEY"),
             "DEEPGRAM_API_KEY": has_env("DEEPGRAM_API_KEY"),
+            "INWORLD_API_KEY": has_env("INWORLD_API_KEY"),
             "OPENAI_API_KEY": has_env("OPENAI_API_KEY"),
             "FISH_API_KEY": has_env("FISH_API_KEY"),
             "GEMINI_API_KEY": has_env("GEMINI_API_KEY"),
+            "MISTRAL_API_KEY": has_env("MISTRAL_API_KEY"),
+            "DISCORD_BOT_TOKEN": has_env(&cfg.discord.bot_token_env),
             "PACE_T3_TOKEN": has_env("PACE_T3_TOKEN"),
             "PACE_SIP_PASSWORD": sip_pw_ok
         },
@@ -152,7 +169,7 @@ async fn run_doctor(
             cfg.effective_speech_mode(),
             cfg.brain_backend_label(),
             if ort_ok { "ort" } else { "missing-ort" },
-            if silero_ok && turn_ok && moonshine_ok {
+            if silero_ok && turn_ok && (parakeet_ok || cohere_ok || moonshine_ok) {
                 "onnx"
             } else {
                 "missing-onnx"
@@ -170,17 +187,17 @@ async fn run_doctor(
 }
 
 enum LiveStt {
-    Local(MoonshineStt),
+    Local(Box<dyn LocalSttEngine>),
     Cloud(CloudSttClient),
     T3(Arc<T3AudioCppAdapter>),
     GeminiLiveBypass,
 }
 
 impl LiveStt {
-    async fn transcribe(&mut self, pcm16: &[i16]) -> Result<String> {
+    async fn transcribe(&mut self, pcm16: &[i16], hotwords: &[String]) -> Result<String> {
         match self {
-            LiveStt::Local(m) => Ok(m.transcribe(pcm16)?.0),
-            LiveStt::Cloud(c) => Ok(c.transcribe(pcm16, None).await?.0),
+            LiveStt::Local(m) => Ok(m.transcribe(pcm16, hotwords)?.0),
+            LiveStt::Cloud(c) => Ok(c.transcribe(pcm16, hotwords, None).await?.0),
             LiveStt::T3(t) => Ok(t.transcribe(pcm16, None).await?.0),
             LiveStt::GeminiLiveBypass => Ok(String::new()),
         }
@@ -239,7 +256,7 @@ async fn run_start(
                         )
                     })?;
 
-            let ort_lib = assets.lib_dir.join("libonnxruntime.so");
+            let ort_lib = assets.lib_dir.join(ort_dylib_filename());
             let ort_dev = init_ort(&ort_lib, cfg.requested_device())
                 .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
             let mut vad = SileroVad::load(&assets.models_dir.join("silero_vad.onnx"))?;
@@ -296,15 +313,20 @@ async fn run_start(
             } else if cfg.uses_gemini_live_audio() {
                 LiveStt::GeminiLiveBypass
             } else if cfg.speech.stt.mode == "local" {
-                LiveStt::Local(MoonshineStt::load(
-                    &assets.models_dir.join("moonshine-tiny-en-int8"),
+                LiveStt::Local(load_local_stt(
+                    &cfg.speech.stt.provider,
+                    &assets.models_dir,
                     ort_dev.actual.clone(),
+                    cfg.speech.stt.language.as_deref(),
                 )?)
             } else {
+                let env_k = stt_api_key_env(&cfg.speech.stt.provider);
                 LiveStt::Cloud(CloudSttClient::new(
                     cfg.speech.stt.provider.clone(),
                     cfg.speech.stt.model.clone(),
-                    resolve_secret("DEEPGRAM_API_KEY", None, &secrets),
+                    cfg.speech.stt.language.clone(),
+                    cfg.speech.stt.endpoint.clone(),
+                    resolve_secret(env_k, None, &secrets),
                     cfg.cloud_base_url.clone(),
                 ))
             };
@@ -323,24 +345,21 @@ async fn run_start(
                     .await?,
                 )
             } else {
-                let env_k = if cfg.speech.tts.provider == "fish" {
-                    "FISH_API_KEY"
-                } else {
-                    "OPENAI_API_KEY"
-                };
+                let env_k = tts_api_key_env(&cfg.speech.tts.provider);
                 LiveTts::Cloud(CloudTtsClient::new(
                     cfg.speech.tts.provider.clone(),
                     cfg.speech.tts.model.clone(),
                     cfg.speech.tts.voice.clone(),
+                    cfg.speech.tts.endpoint.clone(),
                     resolve_secret(env_k, None, &secrets),
                     cfg.cloud_base_url.clone(),
                 ))
             };
 
-            let brain_key = if cfg.brain.provider == "gemini-live" {
-                resolve_secret("GEMINI_API_KEY", None, &secrets)
+            let brain_key = if cfg.brain.mode == "cloud" {
+                resolve_secret(brain_api_key_env(&cfg.brain.provider), None, &secrets)
             } else {
-                resolve_secret("GROQ_API_KEY", None, &secrets)
+                None
             };
             let brain = VoiceBrain::new(cfg.brain.clone(), cfg.cloud_base_url.clone(), brain_key);
 
@@ -535,11 +554,16 @@ async fn run_start(
                                             }
 
                                             let uses_gem = matches!(stt, LiveStt::GeminiLiveBypass);
+                                            let hotwords = if cfg.speech.stt.hotwords_enabled.unwrap_or(true) {
+                                                registry.lock().await.vocabulary_terms(60)
+                                            } else {
+                                                Vec::new()
+                                            };
                                             let t_stt = std::time::Instant::now();
                                             let transcript_opt = if uses_gem {
                                                 Some(String::new())
                                             } else {
-                                                match stt.transcribe(&utt).await {
+                                                match stt.transcribe(&utt, &hotwords).await {
                                                     Ok(t) if !t.trim().is_empty() => {
                                                         if verbose {
                                                             eprintln!("[pace] STT done in {:.1} ms", t_stt.elapsed().as_secs_f64() * 1000.0);

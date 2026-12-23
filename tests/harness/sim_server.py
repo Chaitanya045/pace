@@ -567,6 +567,9 @@ def _route_tool_calls(user_text: str) -> tuple[str, list[dict[str, Any]]]:
     elif "api failure" in low or "hold on" in low or "stop talking" in low:
         calls.append({"name": "get_thread_status", "arguments": {"query": "api-server"}})
         reply = "The API auth middleware hit a rate limit test timeout on port 8080."
+    elif "list thread" in low or "what thread" in low or "have access to" in low:
+        calls.append({"name": "list_threads", "arguments": {}})
+        reply = ""
     elif "auth" in low:
         reply = "Do you mean Auth Refresh in web-app, or Auth Middleware in api-server?"
     else:
@@ -585,6 +588,8 @@ async def handle_cloud_groq_chat(request: web.Request) -> web.Response:
         if m.get("role") == "user":
             last_user = str(m.get("content", ""))
             break
+    if "User said:" in last_user:
+        last_user = last_user.split("User said:", 1)[1].strip()
     await asyncio.sleep(0.26)  # realistic Groq TTFB + short generation
     reply, calls = _route_tool_calls(last_user)
     prompt_chars = sum(len(json.dumps(m)) for m in messages) + len(json.dumps(body.get("tools", [])))
@@ -624,8 +629,91 @@ async def handle_cloud_deepgram_stt(request: web.Request) -> web.Response:
     return web.json_response({
         "simulated_cloud": True,
         "audio_seconds": round(audio_sec, 3),
+        "metadata": {"duration": round(audio_sec, 3)},
         "results": {"channels": [{"alternatives": [{"transcript": text, "confidence": 0.97}]}]},
     })
+
+
+async def handle_cloud_groq_stt(request: web.Request) -> web.Response:
+    """Groq Whisper multipart STT simulator."""
+    reader = await request.multipart()
+    audio_bytes = b""
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name == "file":
+            audio_bytes = await part.read()
+    pcm_bytes = max(0, len(audio_bytes) - (44 if audio_bytes[:4] == b"RIFF" else 0))
+    audio_sec = pcm_bytes / (16000 * 2)
+    billed_sec = max(10.0, audio_sec)
+    STATE.cloud_usage["deepgram_audio_in_sec"] += audio_sec
+    STATE.cloud_usage["estimated_cost_usd"] += (billed_sec / 3600.0) * 0.04
+    await asyncio.sleep(0.18)
+    text = request.headers.get("X-Sim-Transcript") or "check the auth thread"
+    return web.json_response({
+        "simulated_cloud": True,
+        "duration": round(audio_sec, 3),
+        "text": text,
+    })
+
+
+async def handle_cloud_opencode_go_stt(request: web.Request) -> web.Response:
+    """OpenCode Go mimo-v2.6-flash multimodal audio STT simulator."""
+    body = await request.json()
+    msgs = body.get("messages") or []
+    if not msgs:
+        return web.json_response({"error": "messages required"}, status=400)
+    await asyncio.sleep(0.20)
+    text = request.headers.get("X-Sim-Transcript") or "check the auth thread"
+    return web.json_response({
+        "simulated_cloud": True,
+        "model": body.get("model", "mimo-v2.6-flash"),
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}}],
+    })
+
+
+async def handle_cloud_opencode_go_chat(request: web.Request) -> web.Response:
+    """OpenCode Go chat completions simulator returning content=None on tool calls (matches real API)."""
+    body = await request.json()
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return web.json_response({"error": "messages array required"}, status=400)
+    last_user = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            last_user = str(m.get("content", ""))
+            break
+    if "User said:" in last_user:
+        last_user = last_user.split("User said:", 1)[1].strip()
+    await asyncio.sleep(0.22)
+    reply, calls = _route_tool_calls(last_user)
+    STATE.cloud_usage["groq_requests"] += 1
+    tool_calls_out = [
+        {"id": f"call_{i}", "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
+        for i, c in enumerate(calls)
+    ]
+    return web.json_response({
+        "id": f"chatcmpl-go-sim-{uuid.uuid4().hex[:8]}",
+        "model": body.get("model", "glm-5.3-flash"),
+        "simulated_cloud": True,
+        "choices": [{
+            "index": 0,
+            "finish_reason": "tool_calls" if tool_calls_out else "stop",
+            "message": {"role": "assistant", "content": None if tool_calls_out else reply, "tool_calls": tool_calls_out},
+        }],
+        "usage": {"prompt_tokens": 220, "completion_tokens": 35, "total_tokens": 255},
+    })
+
+
+async def handle_cloud_deepgram_tts(request: web.Request) -> web.Response:
+    body = await request.json()
+    text = body.get("text", "")
+    STATE.cloud_usage["openai_tts_chars"] += len(text)
+    STATE.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * 30.0
+    await asyncio.sleep(0.20)
+    wav = make_sine_wav(max(0.5, min(3.5, len(text) * 0.045)), 24000, 350.0)
+    return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
 
 
 async def handle_cloud_openai_tts(request: web.Request) -> web.Response:
@@ -639,7 +727,7 @@ async def handle_cloud_openai_tts(request: web.Request) -> web.Response:
 
 
 async def handle_cloud_gemini_live_ws(request: web.WebSocketResponse) -> web.WebSocketResponse:
-    """Gemini Live BidiGenerateContent WS simulator."""
+    """Gemini Live BidiGenerateContent WS simulator supporting both v1beta audio+activityEnd and text."""
     ws = web.WebSocketResponse(heartbeat=20.0)
     await ws.prepare(request)
     STATE.cloud_usage["gemini_ws_sessions"] += 1
@@ -652,10 +740,40 @@ async def handle_cloud_gemini_live_ws(request: web.WebSocketResponse) -> web.Web
             if "setup" in data:
                 await ws.send_json({"setupComplete": {}, "simulated_cloud": True})
                 continue
+            if "toolResponse" in data:
+                await ws.send_json({"serverContent": {"turnComplete": True}})
+                continue
             if "realtimeInput" in data:
-                chunks = data["realtimeInput"].get("mediaChunks", [])
-                for ch in chunks:
+                ri = data["realtimeInput"]
+                if "audio" in ri:
+                    pcm_in_bytes += len(base64.b64decode(ri["audio"].get("data", "")))
+                for ch in ri.get("mediaChunks", []):
                     pcm_in_bytes += len(base64.b64decode(ch.get("data", "")))
+                if "activityEnd" in ri or ri.get("audioStreamEnd"):
+                    in_sec = pcm_in_bytes / (16000 * 2)
+                    pcm_in_bytes = 0
+                    await asyncio.sleep(0.30)
+                    user_text = request.headers.get("X-Sim-Transcript") or ""
+                    reply, calls = _route_tool_calls(user_text)
+                    out_sec = max(1.0, len(reply) * 0.055)
+                    STATE.cloud_usage["gemini_audio_in_sec"] += in_sec
+                    STATE.cloud_usage["gemini_audio_out_sec"] += out_sec
+                    wav = make_sine_wav(min(3.5, out_sec), 24000, 440.0)
+                    payload: dict[str, Any] = {
+                        "simulated_cloud": True,
+                        "serverContent": {
+                            "modelTurn": {
+                                "parts": [
+                                    {"text": reply},
+                                    {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav).decode("ascii")}},
+                                ]
+                            },
+                            "turnComplete": not bool(calls),
+                        },
+                    }
+                    if calls:
+                        payload["toolCall"] = {"functionCalls": [{"id": f"fc_{i}", "name": c["name"], "args": c["arguments"]} for i, c in enumerate(calls)]}
+                    await ws.send_json(payload)
                 continue
             if "clientContent" in data:
                 turns = data["clientContent"].get("turns", [])
@@ -716,7 +834,11 @@ def create_app() -> web.Application:
     app.router.add_get("/opencode/sessions", handle_opencode_sessions)
     app.router.add_post("/opencode/sessions", handle_opencode_sessions)
     app.router.add_post("/cloud-sim/groq/chat", handle_cloud_groq_chat)
+    app.router.add_post("/cloud-sim/groq/stt", handle_cloud_groq_stt)
+    app.router.add_post("/cloud-sim/opencode-go/stt", handle_cloud_opencode_go_stt)
+    app.router.add_post("/cloud-sim/opencode-go/chat", handle_cloud_opencode_go_chat)
     app.router.add_post("/cloud-sim/deepgram-stt", handle_cloud_deepgram_stt)
+    app.router.add_post("/cloud-sim/deepgram-tts", handle_cloud_deepgram_tts)
     app.router.add_post("/cloud-sim/openai-tts", handle_cloud_openai_tts)
     app.router.add_get("/cloud-sim/gemini-live", handle_cloud_gemini_live_ws)
     return app

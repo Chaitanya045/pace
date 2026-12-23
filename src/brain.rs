@@ -1,5 +1,9 @@
+use crate::audio::encode_wav_pcm16;
 use crate::backend::{AgentBackend, LaunchThreadParams, t3code::T3CodeDualBackend};
-use crate::config::{BrainConfig, PROD_GEMINI_LIVE_WS, PROD_GROQ_URL, PROD_OLLAMA_URL};
+use crate::config::{
+    BrainConfig, PROD_CEREBRAS_URL, PROD_GEMINI_LIVE_WS, PROD_GROQ_URL, PROD_LLAMA_SERVER_URL,
+    PROD_MISTRAL_URL, PROD_OLLAMA_URL, PROD_OPENAI_URL, PROD_OPENCODE_GO_URL, PROD_OPENROUTER_URL,
+};
 use crate::registry::{
     ApprovalDecision, MatchResult, SessionRegistry, classify_approval_utterance, sanitize_spoken,
 };
@@ -12,7 +16,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+const STATIC_SYSTEM_PROMPT: &str = "You are PACE, a concise hands-free walking voice coordinator for coding agents. Keep spoken replies to one or two short sentences. Never speak thread IDs, project IDs, or UUIDs. Input comes from walking speech-to-text and may contain phonetic mishearings (for example 'off grid' for 'Auth'). Match to the closest listed thread or project name and ask to clarify when ambiguous. Never approve commands with acceptAlways; only call respond_approval when the user explicitly says approve once or decline.";
 
 #[derive(Debug, Clone)]
 pub struct BrainTurnOutput {
@@ -59,7 +65,7 @@ impl VoiceBrain {
                 .handle_openai_compat(transcript, registry, backend, true)
                 .await;
         }
-        if self.cfg.provider == "ollama" {
+        if matches!(self.cfg.provider.as_str(), "ollama" | "llama-server") {
             return self
                 .handle_openai_compat(transcript, registry, backend, false)
                 .await;
@@ -124,6 +130,17 @@ impl VoiceBrain {
                 }
                 ApprovalDecision::NotApprovalIntent => {}
             }
+        }
+
+        // 1.5 Open listing queries ("what threads", "list threads", "what do you have access to")
+        if is_list_threads_query(&low) {
+            let summary = registry.lock().await.list_threads_summary();
+            return Ok(BrainTurnOutput {
+                reply_text: summary,
+                brain_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                cloud_cost_usd: 0.0,
+                gemini_audio_wav: None,
+            });
         }
 
         // 2. Error / failure query with on-demand backend refresh (no hardcoded error strings)
@@ -312,7 +329,7 @@ impl VoiceBrain {
                             ft.status
                         )
                     } else {
-                        "I did not match a thread to that request. Name the project or thread to check."
+                        "I did not match a thread to that request. Say list threads or name the project or thread to check."
                             .to_string()
                     }
                 };
@@ -336,6 +353,7 @@ impl VoiceBrain {
         let t0 = Instant::now();
         let context_summary = {
             let reg = registry.lock().await;
+            let projects: Vec<String> = reg.projects.values().map(|p| p.title.clone()).collect();
             let threads: Vec<String> = reg
                 .threads
                 .values()
@@ -357,81 +375,170 @@ impl VoiceBrain {
                     )
                 })
                 .unwrap_or_else(|| "No pending approvals".to_string());
-            format!("Active threads: {}. {}", threads.join("; "), pending)
+            format!(
+                "Projects: {}. Active threads: {}. {}",
+                projects.join(", "),
+                threads.join("; "),
+                pending
+            )
         };
 
-        let tools = tool_definitions();
+        let provider = self.cfg.provider.as_str();
         let (url, is_sim) = if !is_cloud {
-            let ep = self.cfg.endpoint.as_deref().unwrap_or(PROD_OLLAMA_URL);
+            let default_ep = if provider == "llama-server" {
+                PROD_LLAMA_SERVER_URL
+            } else {
+                PROD_OLLAMA_URL
+            };
+            let ep = self.cfg.endpoint.as_deref().unwrap_or(default_ep);
             (
                 format!("{}/chat/completions", ep.trim_end_matches('/')),
                 false,
             )
         } else if let Some(base) = &self.sim_base_url {
-            (format!("{base}/cloud-sim/groq/chat"), true)
+            if provider == "opencode-go" {
+                (format!("{base}/cloud-sim/opencode-go/chat"), true)
+            } else {
+                (format!("{base}/cloud-sim/groq/chat"), true)
+            }
         } else {
-            let ep = self.cfg.endpoint.as_deref().unwrap_or(PROD_GROQ_URL);
+            let default_ep = default_brain_endpoint(provider);
+            let ep = self.cfg.endpoint.as_deref().unwrap_or(default_ep);
             (
                 format!("{}/chat/completions", ep.trim_end_matches('/')),
                 false,
             )
         };
 
-        let default_model = if is_cloud {
-            "openai/gpt-oss-20b"
-        } else {
-            "llama3.2:3b"
-        };
+        let default_model = default_brain_model(provider, is_cloud);
         let model = self.cfg.model.as_deref().unwrap_or(default_model);
 
-        let mut req = self.http.post(&url).json(&json!({
+        // Keep system prompt byte-for-byte static for KV prefix cache hits on Ollama/llama-server/cloud.
+        let mut payload = json!({
             "model": model,
             "messages": [
-                { "role": "system", "content": format!("Walking voice coding assistant. Never speak thread IDs or UUIDs. {}", context_summary) },
-                { "role": "user", "content": transcript }
+                { "role": "system", "content": STATIC_SYSTEM_PROMPT },
+                { "role": "user", "content": format!("{context_summary}\nUser said: {transcript}") }
             ],
-            "tools": tools
-        }));
-        if is_cloud && !is_sim {
-            let key = self
-                .api_key
-                .as_deref()
-                .context("Missing GROQ_API_KEY for production cloud brain")?;
-            req = req.bearer_auth(key);
+            "tools": tool_definitions(),
+            "tool_choice": "auto"
+        });
+
+        match provider {
+            "groq" => {
+                payload["temperature"] = json!(0.2);
+                payload["max_completion_tokens"] = json!(256);
+                payload["reasoning_effort"] = json!("low");
+                payload["include_reasoning"] = json!(false);
+            }
+            "opencode-go" => {
+                payload["temperature"] = json!(0.2);
+                payload["max_tokens"] = json!(256);
+                payload["reasoning_effort"] = json!("low");
+            }
+            "ollama" => {
+                payload["temperature"] = json!(0.1);
+                payload["max_tokens"] = json!(128);
+                payload["reasoning_effort"] = json!("none");
+                payload["keep_alive"] = json!("30m");
+            }
+            "llama-server" => {
+                payload["temperature"] = json!(0.1);
+                payload["max_tokens"] = json!(128);
+                payload["cache_prompt"] = json!(true);
+                payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
+            _ => {
+                payload["temperature"] = json!(0.2);
+                payload["max_tokens"] = json!(256);
+            }
         }
 
-        let resp: Value = req.send().await?.error_for_status()?.json().await?;
+        let resp = self
+            .send_openai_chat(&url, &payload, is_cloud && !is_sim, provider)
+            .await?;
         let msg = &resp["choices"][0]["message"];
-        let mut reply_raw = msg["content"].as_str().unwrap_or("").to_string();
+        let reply_raw = msg["content"].as_str().unwrap_or("").trim().to_string();
 
+        let mut tool_replies = Vec::new();
+        let mut veto_reply: Option<String> = None;
         if let Some(calls) = msg["tool_calls"].as_array() {
             for call in calls {
                 let name = call["function"]["name"].as_str().unwrap_or("");
                 let args_str = call["function"]["arguments"].as_str().unwrap_or("{}");
                 let args: Value = serde_json::from_str(args_str).unwrap_or(json!({}));
-                if let Some(override_reply) = self
+                if let Some(tool_out) = self
                     .execute_tool_call(name, &args, transcript, registry, backend)
                     .await?
                 {
-                    reply_raw = override_reply;
+                    if tool_out.starts_with("Approval blocked by safety gate") {
+                        veto_reply = Some(tool_out);
+                    } else {
+                        tool_replies.push(tool_out);
+                    }
                 }
             }
         }
 
-        let cloud_cost_usd = if is_cloud {
+        let final_reply = resolve_final_spoken_reply(veto_reply, &reply_raw, &tool_replies);
+
+        let cloud_cost_usd = if is_cloud && provider != "opencode-go" {
             let p_toks = resp["usage"]["prompt_tokens"].as_f64().unwrap_or(0.0);
             let c_toks = resp["usage"]["completion_tokens"].as_f64().unwrap_or(0.0);
-            (p_toks / 1_000_000.0) * 0.075 + (c_toks / 1_000_000.0) * 0.30
+            let (in_rate, out_rate) = if model.contains("120b") {
+                (0.33, 0.71)
+            } else {
+                (0.17, 0.36)
+            };
+            (p_toks / 1_000_000.0) * in_rate + (c_toks / 1_000_000.0) * out_rate
         } else {
             0.0
         };
 
         Ok(BrainTurnOutput {
-            reply_text: sanitize_spoken(&reply_raw),
+            reply_text: sanitize_spoken(&final_reply),
             brain_ms: t0.elapsed().as_secs_f64() * 1000.0,
             cloud_cost_usd,
             gemini_audio_wav: None,
         })
+    }
+
+    async fn send_openai_chat(
+        &self,
+        url: &str,
+        payload: &Value,
+        send_auth: bool,
+        provider: &str,
+    ) -> Result<Value> {
+        let mut req = self.http.post(url).json(payload);
+        if send_auth {
+            let key = self.api_key.as_deref().with_context(|| {
+                format!(
+                    "Missing {} for production cloud brain",
+                    crate::config::brain_api_key_env(provider)
+                )
+            })?;
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await?;
+        if resp.status().as_u16() == 400 && provider == "groq" {
+            let err_text = resp.text().await.unwrap_or_default();
+            if err_text.contains("failed_generation") {
+                let mut retry = payload.clone();
+                retry["temperature"] = json!(0.0);
+                if let Some(obj) = retry.as_object_mut() {
+                    obj.remove("tools");
+                    obj.remove("tool_choice");
+                }
+                let mut retry_req = self.http.post(url).json(&retry);
+                if send_auth && let Some(key) = self.api_key.as_deref() {
+                    retry_req = retry_req.bearer_auth(key);
+                }
+                return Ok(retry_req.send().await?.error_for_status()?.json().await?);
+            }
+            bail!("Groq chat completions failed (400): {err_text}");
+        }
+        Ok(resp.error_for_status()?.json().await?)
     }
 
     async fn handle_cloud_gemini_live(
@@ -454,14 +561,58 @@ impl VoiceBrain {
             format!("{PROD_GEMINI_LIVE_WS}?key={key}")
         };
 
-        let (mut ws, _) = connect_async(&ws_url).await?;
-        let model = self
-            .cfg
-            .model
-            .as_deref()
-            .unwrap_or("gemini-live-2.5-flash-native-audio");
+        let (mut ws, _) = if self.sim_base_url.is_some() {
+            let mut req = ws_url.clone().into_client_request()?;
+            if !transcript.is_empty()
+                && let Ok(hv) = reqwest::header::HeaderValue::from_str(transcript)
+            {
+                req.headers_mut().insert("X-Sim-Transcript", hv);
+            }
+            connect_async(req).await?
+        } else {
+            connect_async(&ws_url).await?
+        };
+        let raw_model = self.cfg.model.as_deref().unwrap_or("models/gemini-live-1");
+        let model = if raw_model.starts_with("models/") {
+            raw_model.to_string()
+        } else {
+            format!("models/{raw_model}")
+        };
+
+        let context_summary = {
+            let reg = registry.lock().await;
+            let threads: Vec<String> = reg
+                .threads
+                .values()
+                .map(|t| {
+                    format!(
+                        "{} ({}, {})",
+                        t.title,
+                        reg.project_title(&t.project_id),
+                        t.status
+                    )
+                })
+                .collect();
+            format!("Active threads: {}.", threads.join("; "))
+        };
+
         ws.send(Message::Text(
-            json!({ "setup": { "model": model } }).to_string().into(),
+            json!({
+                "setup": {
+                    "model": model,
+                    "systemInstruction": {
+                        "parts": [{ "text": format!("{STATIC_SYSTEM_PROMPT}\n{context_summary}") }]
+                    },
+                    "generationConfig": { "responseModalities": ["AUDIO"] },
+                    "inputAudioTranscription": {},
+                    "realtimeInputConfig": {
+                        "automaticActivityDetection": { "disabled": true }
+                    },
+                    "tools": [{ "functionDeclarations": gemini_function_declarations() }]
+                }
+            })
+            .to_string()
+            .into(),
         ))
         .await?;
         let _ = ws.next().await;
@@ -473,9 +624,33 @@ impl VoiceBrain {
             }
             let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
             ws.send(Message::Text(
+                json!({ "realtimeInput": { "activityStart": {} } })
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+            ws.send(Message::Text(
                 json!({
                     "realtimeInput": {
-                        "mediaChunks": [{ "mimeType": "audio/pcm;rate=16000", "data": b64 }]
+                        "audio": { "mimeType": "audio/pcm;rate=16000", "data": b64 }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await?;
+            ws.send(Message::Text(
+                json!({ "realtimeInput": { "activityEnd": {} } })
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        } else {
+            ws.send(Message::Text(
+                json!({
+                    "clientContent": {
+                        "turns": [{ "role": "user", "parts": [{ "text": transcript }] }],
+                        "turnComplete": true
                     }
                 })
                 .to_string()
@@ -484,23 +659,14 @@ impl VoiceBrain {
             .await?;
         }
 
-        ws.send(Message::Text(
-            json!({
-                "clientContent": {
-                    "turns": [{ "role": "user", "parts": [{ "text": transcript }] }],
-                    "turnComplete": true
-                }
-            })
-            .to_string()
-            .into(),
-        ))
-        .await?;
-
         let mut reply = String::new();
-        let mut wav_out = None;
+        let mut raw_pcm24k: Vec<u8> = Vec::new();
+        let mut sim_wav: Option<Vec<u8>> = None;
         let mut effective_transcript = transcript.to_string();
         let mut override_reply: Option<String> = None;
+        let mut tool_replies: Vec<String> = Vec::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+
         loop {
             let next_msg = tokio::time::timeout_at(deadline, ws.next()).await;
             let Ok(Some(Ok(Message::Text(txt)))) = next_msg else {
@@ -518,15 +684,34 @@ impl VoiceBrain {
                 .pointer("/toolCall/functionCalls")
                 .and_then(|x| x.as_array())
             {
+                let mut fn_responses = Vec::new();
                 for fc in fcs {
+                    let fc_id = fc["id"].as_str().unwrap_or("");
                     let name = fc["name"].as_str().unwrap_or("");
                     let args = fc.get("args").cloned().unwrap_or(json!({}));
-                    if let Some(msg) = self
+                    let msg = self
                         .execute_tool_call(name, &args, &effective_transcript, registry, backend)
                         .await?
-                    {
-                        override_reply = Some(msg);
+                        .unwrap_or_else(|| "Done.".to_string());
+                    if msg.starts_with("Approval blocked by safety gate") {
+                        override_reply = Some(msg.clone());
+                    } else {
+                        tool_replies.push(msg.clone());
                     }
+                    fn_responses.push(json!({
+                        "id": fc_id,
+                        "name": name,
+                        "response": { "result": msg }
+                    }));
+                }
+                if !fn_responses.is_empty() {
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "toolResponse": { "functionResponses": fn_responses } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
                 }
             }
             if let Some(parts) = v
@@ -540,7 +725,15 @@ impl VoiceBrain {
                     if let Some(b64) = p.pointer("/inlineData/data").and_then(|x| x.as_str())
                         && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
                     {
-                        wav_out = Some(bytes);
+                        let mime = p
+                            .pointer("/inlineData/mimeType")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        if mime.starts_with("audio/wav") {
+                            sim_wav = Some(bytes);
+                        } else {
+                            raw_pcm24k.extend_from_slice(&bytes);
+                        }
                     }
                 }
             }
@@ -552,15 +745,29 @@ impl VoiceBrain {
             }
         }
         let _ = ws.close(None).await;
-        if let Some(msg) = override_reply {
-            reply = msg;
-            wav_out = None;
-        }
+
+        let wav_out = if override_reply.is_some() {
+            None
+        } else if let Some(w) = sim_wav {
+            Some(w)
+        } else if !raw_pcm24k.is_empty() {
+            let samples: Vec<i16> = raw_pcm24k
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
+            Some(encode_wav_pcm16(&samples, 24_000))
+        } else {
+            None
+        };
+
+        let final_reply = resolve_final_spoken_reply(override_reply, reply.trim(), &tool_replies);
 
         Ok(BrainTurnOutput {
-            reply_text: sanitize_spoken(&reply),
+            reply_text: sanitize_spoken(&final_reply),
             brain_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            cloud_cost_usd: 0.002,
+            cloud_cost_usd: 0.004,
             gemini_audio_wav: wav_out,
         })
     }
@@ -574,9 +781,18 @@ impl VoiceBrain {
         backend: &Arc<T3CodeDualBackend>,
     ) -> Result<Option<String>> {
         match name {
+            "list_threads" => {
+                let summary = registry.lock().await.list_threads_summary();
+                Ok(Some(summary))
+            }
             "launch_thread" => {
                 let proj_q = args["project"].as_str().unwrap_or("");
-                let Some(proj_id) = registry.lock().await.find_project_id(proj_q) else {
+                let target = {
+                    let reg = registry.lock().await;
+                    reg.find_project_id(proj_q)
+                        .map(|pid| (pid.clone(), reg.project_title(&pid)))
+                };
+                let Some((proj_id, proj_title)) = target else {
                     bail!("Cannot launch thread: unknown project '{proj_q}'");
                 };
                 let message = args["message"].as_str().unwrap_or(transcript).to_string();
@@ -590,22 +806,61 @@ impl VoiceBrain {
                 let thr = backend
                     .launch_thread(LaunchThreadParams {
                         project_id: proj_id,
-                        title,
+                        title: title.clone(),
                         message,
                         worktree,
                         branch: Some(branch),
                     })
                     .await?;
                 registry.lock().await.set_focus(&thr.id);
+                Ok(Some(format!("Started {title} in {proj_title}.")))
             }
             "send_message" => {
-                let tid = args["threadId"].as_str().unwrap_or("");
-                if tid.is_empty() {
-                    return Ok(None);
-                }
+                let raw_tid = args["threadId"].as_str().unwrap_or("");
+                let raw_query = args["thread"]
+                    .as_str()
+                    .or_else(|| args["query"].as_str())
+                    .unwrap_or("");
                 let msg = args["message"].as_str().unwrap_or(transcript);
-                backend.dispatch_message(tid, msg).await?;
-                registry.lock().await.set_focus(tid);
+
+                let resolved = {
+                    let reg = registry.lock().await;
+                    if !raw_tid.is_empty() && reg.threads.contains_key(raw_tid) {
+                        let t = &reg.threads[raw_tid];
+                        Ok((
+                            t.id.clone(),
+                            t.title.clone(),
+                            reg.project_title(&t.project_id),
+                        ))
+                    } else {
+                        let q = if !raw_query.is_empty() {
+                            raw_query
+                        } else {
+                            raw_tid
+                        };
+                        match reg.match_threads(q) {
+                            MatchResult::Exact(t) => Ok((
+                                t.id.clone(),
+                                t.title.clone(),
+                                reg.project_title(&t.project_id),
+                            )),
+                            MatchResult::Ambiguous(cands) => Err(reg.disambiguation_prompt(&cands)),
+                            MatchResult::None => {
+                                Err("I did not match a thread to send that message to.".to_string())
+                            }
+                        }
+                    }
+                };
+                match resolved {
+                    Ok((tid, title, ptitle)) => {
+                        backend.dispatch_message(&tid, msg).await?;
+                        registry.lock().await.set_focus(&tid);
+                        Ok(Some(format!(
+                            "Sent your instruction to {title} in {ptitle}."
+                        )))
+                    }
+                    Err(prompt) => Ok(Some(prompt)),
+                }
             }
             "respond_approval" => {
                 // Dual-agreement safety gate: BOTH local negation-first classifier AND LLM must agree.
@@ -624,24 +879,132 @@ impl VoiceBrain {
                             .respond_runtime_request(&appr.thread_id, &appr.request_id, out_dec)
                             .await?;
                         registry.lock().await.pop_approval(&appr.request_id);
+                        let verb = if approved {
+                            "Approved once"
+                        } else {
+                            "Declined the pending command"
+                        };
+                        return Ok(Some(format!(
+                            "{verb} for {} in {}.",
+                            appr.thread_title, appr.project_title
+                        )));
                     }
+                    Ok(Some("There is no pending approval right now.".to_string()))
                 } else {
-                    return Ok(Some(
+                    Ok(Some(
                         "Approval blocked by safety gate. Please say approve once or decline explicitly."
                             .to_string(),
-                    ));
+                    ))
                 }
             }
             "get_thread_status" => {
                 let q = args["query"].as_str().unwrap_or("");
-                let mut reg = registry.lock().await;
-                if let MatchResult::Exact(t) = reg.match_threads(q) {
-                    reg.set_focus(&t.id);
+                let matched = {
+                    let reg = registry.lock().await;
+                    reg.match_threads(q)
+                };
+                match matched {
+                    MatchResult::Exact(thr) => {
+                        let fresh_thr = match backend.refresh_thread(&thr.id).await {
+                            Ok(Some(f)) => {
+                                registry
+                                    .lock()
+                                    .await
+                                    .threads
+                                    .insert(f.id.clone(), f.clone());
+                                f
+                            }
+                            _ => *thr,
+                        };
+                        let ptitle = registry.lock().await.project_title(&fresh_thr.project_id);
+                        registry.lock().await.set_focus(&fresh_thr.id);
+                        if let Some(err) = &fresh_thr.last_error {
+                            Ok(Some(format!(
+                                "{} in {ptitle} reported an error: {err}",
+                                fresh_thr.title
+                            )))
+                        } else {
+                            let msg = fresh_thr
+                                .latest_visible_message
+                                .as_ref()
+                                .map(|m| m.text.clone())
+                                .unwrap_or_else(|| "no recent updates".to_string());
+                            Ok(Some(format!(
+                                "{} in {ptitle} is {}: {msg}",
+                                fresh_thr.title, fresh_thr.status
+                            )))
+                        }
+                    }
+                    MatchResult::Ambiguous(cands) => {
+                        Ok(Some(registry.lock().await.disambiguation_prompt(&cands)))
+                    }
+                    MatchResult::None => Ok(Some("No matching thread found.".to_string())),
                 }
             }
-            _ => {}
+            _ => Ok(None),
         }
-        Ok(None)
+    }
+}
+
+pub fn resolve_final_spoken_reply(
+    veto_reply: Option<String>,
+    llm_reply_raw: &str,
+    tool_replies: &[String],
+) -> String {
+    if let Some(veto) = veto_reply {
+        return veto;
+    }
+    if !llm_reply_raw.trim().is_empty() {
+        return llm_reply_raw.trim().to_string();
+    }
+    if !tool_replies.is_empty() {
+        return tool_replies.join(" ");
+    }
+    "Done.".to_string()
+}
+
+pub fn is_list_threads_query(low: &str) -> bool {
+    low.contains("list thread")
+        || low.contains("list my thread")
+        || low.contains("list project")
+        || low.contains("what thread")
+        || low.contains("which thread")
+        || low.contains("what project")
+        || low.contains("have access to")
+        || low.contains("active thread")
+        || low.contains("all thread")
+        || low.contains("status overview")
+        || low.contains("give me a summary")
+}
+
+fn default_brain_endpoint(provider: &str) -> &'static str {
+    match provider {
+        "opencode-go" => PROD_OPENCODE_GO_URL,
+        "mistral" => PROD_MISTRAL_URL,
+        "cerebras" => PROD_CEREBRAS_URL,
+        "openrouter" => PROD_OPENROUTER_URL,
+        "openai" => PROD_OPENAI_URL,
+        "llama-server" => PROD_LLAMA_SERVER_URL,
+        "ollama" => PROD_OLLAMA_URL,
+        _ => PROD_GROQ_URL,
+    }
+}
+
+fn default_brain_model(provider: &str, is_cloud: bool) -> &'static str {
+    if !is_cloud {
+        return if provider == "llama-server" {
+            "qwen3-4b-instruct-2507"
+        } else {
+            "qwen3:1.7b"
+        };
+    }
+    match provider {
+        "opencode-go" => "glm-5.3-flash",
+        "mistral" => "mistral-small-latest",
+        "cerebras" => "gpt-oss-120b",
+        "openrouter" => "openai/gpt-oss-20b",
+        "openai" => "gpt-4.1-mini",
+        _ => "openai/gpt-oss-20b",
     }
 }
 
@@ -650,9 +1013,21 @@ fn tool_definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "list_threads",
+                "description": "List all tracked projects and threads with their current status",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "get_thread_status",
-                "description": "Check status of a thread by fuzzy query",
-                "parameters": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }
+                "description": "Check status of a thread by fuzzy title or project query",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
+                }
             }
         },
         {
@@ -676,14 +1051,15 @@ fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "send_message",
-                "description": "Send a message to an existing thread",
+                "description": "Send a follow-up instruction to an existing thread by title or ID",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "thread": { "type": "string" },
                         "threadId": { "type": "string" },
                         "message": { "type": "string" }
                     },
-                    "required": ["threadId", "message"]
+                    "required": ["message"]
                 }
             }
         },
@@ -697,6 +1073,63 @@ fn tool_definitions() -> Value {
                     "properties": { "decision": { "type": "string", "enum": ["accept", "decline"] } },
                     "required": ["decision"]
                 }
+            }
+        }
+    ])
+}
+
+fn gemini_function_declarations() -> Value {
+    json!([
+        {
+            "name": "list_threads",
+            "description": "List all tracked projects and threads with status",
+            "parameters": { "type": "OBJECT", "properties": {} }
+        },
+        {
+            "name": "get_thread_status",
+            "description": "Check status of a thread by fuzzy query",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": { "query": { "type": "STRING" } },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "launch_thread",
+            "description": "Launch a new agent thread",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "project": { "type": "STRING" },
+                    "title": { "type": "STRING" },
+                    "message": { "type": "STRING" },
+                    "worktree": { "type": "BOOLEAN" }
+                },
+                "required": ["project", "message"]
+            }
+        },
+        {
+            "name": "send_message",
+            "description": "Send a message to an existing thread by name or ID",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "thread": { "type": "STRING" },
+                    "threadId": { "type": "STRING" },
+                    "message": { "type": "STRING" }
+                },
+                "required": ["message"]
+            }
+        },
+        {
+            "name": "respond_approval",
+            "description": "Approve once or decline the FIFO pending approval request (never acceptAlways)",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "decision": { "type": "STRING", "enum": ["accept", "decline"] }
+                },
+                "required": ["decision"]
             }
         }
     ])
@@ -755,5 +1188,26 @@ mod tests {
         let t2 = derive_title("Launch a thread to add dark mode.");
         assert_eq!(t2, "Add dark mode");
         assert_eq!(slugify_branch(&t2), "feat/add-dark-mode");
+    }
+
+    #[test]
+    fn final_spoken_reply_uses_tool_confirmations_when_llm_content_is_null() {
+        let replies = vec!["Started Fix rate limiter in api-server.".to_string()];
+        assert_eq!(
+            resolve_final_spoken_reply(None, "", &replies),
+            "Started Fix rate limiter in api-server."
+        );
+        assert_eq!(
+            resolve_final_spoken_reply(
+                Some("Approval blocked by safety gate.".to_string()),
+                "Approved once!",
+                &replies
+            ),
+            "Approval blocked by safety gate."
+        );
+        assert!(is_list_threads_query(
+            "What are the threads you have access to?"
+        ));
+        assert!(!is_list_threads_query("check the auth thread"));
     }
 }

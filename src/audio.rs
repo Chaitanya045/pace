@@ -35,7 +35,12 @@ impl WavAudio {
                 u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
                     as usize;
             let body_start = pos + 8;
-            let body_end = (body_start + chunk_size).min(data.len());
+            let is_streaming_len = chunk_size == 0 || chunk_size == u32::MAX as usize;
+            let body_end = if chunk_id == b"data" && is_streaming_len {
+                data.len()
+            } else {
+                (body_start + chunk_size).min(data.len())
+            };
             if chunk_id == b"fmt " && body_end - body_start >= 16 {
                 channels = u16::from_le_bytes([data[body_start + 2], data[body_start + 3]]);
                 sample_rate = u32::from_le_bytes([
@@ -48,6 +53,9 @@ impl WavAudio {
                     u16::from_le_bytes([data[body_start + 14], data[body_start + 15]]);
             } else if chunk_id == b"data" {
                 pcm_bytes = Some(&data[body_start..body_end]);
+                break;
+            }
+            if is_streaming_len {
                 break;
             }
             pos = body_start + chunk_size + (chunk_size % 2);
@@ -376,5 +384,15 @@ mod tests {
         let (sil, _sil_rms, sil_peak) = normalize_pcm16_for_stt(&[20, -20, 20, -20]);
         assert_eq!(sil_peak, 20);
         assert_eq!(sil, vec![20, -20, 20, -20]);
+    }
+
+    #[test]
+    fn streaming_wav_with_unknown_data_size_decodes_remaining_pcm() {
+        let mut wav = encode_wav_pcm16(&[100, -200, 300, -400], 24_000);
+        wav[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        wav[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let parsed = WavAudio::from_wav_bytes(&wav).unwrap();
+        assert_eq!(parsed.sample_rate, 24_000);
+        assert_eq!(parsed.samples_i16, vec![100, -200, 300, -400]);
     }
 }

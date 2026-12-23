@@ -2,12 +2,14 @@ use crate::backend::{
     self, AgentBackend, LaunchThreadParams, opencode::OpenCodeBackend, t3code::T3CodeDualBackend,
 };
 use crate::brain::VoiceBrain;
-use crate::config::{AppConfig, CliOverrides, resolve_secret};
+use crate::config::{
+    AppConfig, CliOverrides, brain_api_key_env, resolve_secret, stt_api_key_env, tts_api_key_env,
+};
 use crate::registry::SessionRegistry;
 use crate::speech::{
     cloud::{CloudSttClient, CloudTtsClient},
-    init_ort,
-    stt::MoonshineStt,
+    init_ort, ort_dylib_filename,
+    stt::{LocalSttEngine, load_local_stt},
     t3_audio_cpp::T3AudioCppAdapter,
     tts::{PocketTtsServer, TtsResult},
     turn::SmartTurnDetector,
@@ -106,7 +108,7 @@ fn round6(v: f64) -> f64 {
 }
 
 enum ActiveStt {
-    Local(MoonshineStt),
+    Local(Box<dyn LocalSttEngine>),
     Cloud(CloudSttClient),
     T3(Arc<T3AudioCppAdapter>),
     GeminiLiveBypass,
@@ -191,7 +193,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
     }
 
     let secrets = cfg.secrets_map()?;
-    let ort_lib = args.assets.lib_dir.join("libonnxruntime.so");
+    let ort_lib = args.assets.lib_dir.join(ort_dylib_filename());
     let ort_dev = init_ort(&ort_lib, cfg.requested_device())
         .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
 
@@ -225,18 +227,22 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
     let mut stt = if let Some(t3a) = &shared_t3_audio {
         ActiveStt::T3(t3a.clone())
     } else if cfg.uses_gemini_live_audio() {
-        // Avoid redundant Deepgram STT call when Gemini Live handles audio natively.
+        // Avoid redundant Deepgram/Groq STT call when Gemini Live handles audio natively.
         ActiveStt::GeminiLiveBypass
     } else if cfg.speech.stt.mode == "local" {
-        ActiveStt::Local(MoonshineStt::load(
-            &args.assets.models_dir.join("moonshine-tiny-en-int8"),
+        ActiveStt::Local(load_local_stt(
+            &cfg.speech.stt.provider,
+            &args.assets.models_dir,
             ort_dev.actual.clone(),
+            cfg.speech.stt.language.as_deref(),
         )?)
     } else {
-        let key = resolve_secret("DEEPGRAM_API_KEY", None, &secrets);
+        let key = resolve_secret(stt_api_key_env(&cfg.speech.stt.provider), None, &secrets);
         ActiveStt::Cloud(CloudSttClient::new(
             cfg.speech.stt.provider.clone(),
             cfg.speech.stt.model.clone(),
+            cfg.speech.stt.language.clone(),
+            cfg.speech.stt.endpoint.clone(),
             key,
             cfg.cloud_base_url.clone(),
         ))
@@ -255,16 +261,12 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         .await?;
         ActiveTts::Local(srv)
     } else {
-        let env_k = if cfg.speech.tts.provider == "fish" {
-            "FISH_API_KEY"
-        } else {
-            "OPENAI_API_KEY"
-        };
-        let key = resolve_secret(env_k, None, &secrets);
+        let key = resolve_secret(tts_api_key_env(&cfg.speech.tts.provider), None, &secrets);
         ActiveTts::Cloud(CloudTtsClient::new(
             cfg.speech.tts.provider.clone(),
             cfg.speech.tts.model.clone(),
             cfg.speech.tts.voice.clone(),
+            cfg.speech.tts.endpoint.clone(),
             key,
             cfg.cloud_base_url.clone(),
         ))
@@ -311,10 +313,10 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         }
     });
 
-    let brain_key = if cfg.brain.provider == "gemini-live" {
-        resolve_secret("GEMINI_API_KEY", None, &secrets)
+    let brain_key = if cfg.brain.mode == "cloud" {
+        resolve_secret(brain_api_key_env(&cfg.brain.provider), None, &secrets)
     } else {
-        resolve_secret("GROQ_API_KEY", None, &secrets)
+        None
     };
     let brain = VoiceBrain::new(cfg.brain.clone(), cfg.cloud_base_url.clone(), brain_key);
     let mut results: BTreeMap<String, ScenarioMetrics> = BTreeMap::new();
@@ -335,12 +337,13 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         let frames = transport.load_fixture_frames(wav_path)?;
         let cap = turn.process_stream(vad, &frames)?;
 
+        let hotwords = registry.lock().await.vocabulary_terms(60);
         let (transcript, stt_ms, stt_cost) = match stt {
             ActiveStt::Local(m) => {
-                let (t, ms) = m.transcribe(&cap.audio_pcm16)?;
+                let (t, ms) = m.transcribe(&cap.audio_pcm16, &hotwords)?;
                 (t, ms, 0.0)
             }
-            ActiveStt::Cloud(c) => c.transcribe(&cap.audio_pcm16, hint).await?,
+            ActiveStt::Cloud(c) => c.transcribe(&cap.audio_pcm16, &hotwords, hint).await?,
             ActiveStt::T3(t3a) => t3a.transcribe(&cap.audio_pcm16, hint).await?,
             ActiveStt::GeminiLiveBypass => (hint.unwrap_or("").to_string(), 0.0, 0.0),
         };
@@ -685,6 +688,10 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         ActiveStt::Local(m) => m.actual_device().to_string(),
         _ => ort_dev.actual.clone(),
     };
+    let stt_local_engine = match &stt {
+        ActiveStt::Local(m) => Some(m.engine_name().to_string()),
+        _ => None,
+    };
     let st_final: Value = http
         .get(format!("{sim_base}/sim/state"))
         .send()
@@ -700,7 +707,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         "project": "pace",
         "version": env!("CARGO_PKG_VERSION"),
         "speech_mode": cfg.effective_speech_mode(),
-        "speech_backend_used": cfg.speech_backend_label(),
+        "speech_backend_used": stt_local_engine.as_deref().map(|e| format!("silero-v6+smart-turn-v3.2+{e}+{}", cfg.speech.tts.provider)).unwrap_or_else(|| cfg.speech_backend_label()),
         "brain_mode": cfg.brain.mode,
         "brain_backend_used": cfg.brain_backend_label(),
         "device_requested": ort_dev.requested,

@@ -5,11 +5,21 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const PROD_DEEPGRAM_URL: &str = "https://api.deepgram.com/v1";
+#[allow(dead_code)]
+pub const PROD_DEEPGRAM_IN_URL: &str = "https://api.in.deepgram.com/v1";
 pub const PROD_OPENAI_URL: &str = "https://api.openai.com/v1";
 pub const PROD_FISH_URL: &str = "https://api.fish.audio/v1";
+pub const PROD_INWORLD_URL: &str = "https://api.inworld.ai/v1";
 pub const PROD_GROQ_URL: &str = "https://api.groq.com/openai/v1";
+pub const PROD_OPENCODE_GO_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+#[allow(dead_code)]
+pub const PROD_OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
+pub const PROD_MISTRAL_URL: &str = "https://api.mistral.ai/v1";
+pub const PROD_CEREBRAS_URL: &str = "https://api.cerebras.ai/v1";
+pub const PROD_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 pub const PROD_GEMINI_LIVE_WS: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const PROD_OLLAMA_URL: &str = "http://127.0.0.1:11434/v1";
+pub const PROD_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8080/v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
@@ -21,6 +31,8 @@ pub struct AppConfig {
     pub transport: TransportConfig,
     #[serde(default)]
     pub sip: SipConfig,
+    #[serde(default)]
+    pub discord: DiscordConfig,
     #[serde(default)]
     pub backends: Vec<BackendEndpointConfig>,
     #[serde(default)]
@@ -95,6 +107,12 @@ pub struct SttConfig {
     pub provider: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub hotwords_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +125,8 @@ pub struct TtsConfig {
     pub model: Option<String>,
     #[serde(default)]
     pub voice: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +200,41 @@ impl Default for SipConfig {
             password: None,
             allowed_cidrs: default_allowed_cidrs(),
             allowed_callers: default_allowed_callers(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscordConfig {
+    #[serde(default = "default_discord_token_env")]
+    pub bot_token_env: String,
+    #[serde(default)]
+    pub bot_token: Option<String>,
+    #[serde(default)]
+    pub guild_id: Option<u64>,
+    #[serde(default)]
+    pub voice_channel_id: Option<u64>,
+    #[serde(default)]
+    pub companion_text_channel_id: Option<u64>,
+    #[serde(default)]
+    pub allowed_user_ids: Vec<u64>,
+    #[serde(default = "default_true")]
+    pub auto_join: bool,
+    #[serde(default = "default_true")]
+    pub auto_leave_when_empty: bool,
+}
+
+impl Default for DiscordConfig {
+    fn default() -> Self {
+        Self {
+            bot_token_env: default_discord_token_env(),
+            bot_token: None,
+            guild_id: None,
+            voice_channel_id: None,
+            companion_text_channel_id: None,
+            allowed_user_ids: Vec::new(),
+            auto_join: true,
+            auto_leave_when_empty: true,
         }
     }
 }
@@ -304,6 +359,12 @@ fn default_allowed_cidrs() -> Vec<String> {
 fn default_allowed_callers() -> Vec<String> {
     vec!["pace".to_string()]
 }
+fn default_discord_token_env() -> String {
+    "DISCORD_BOT_TOKEN".to_string()
+}
+fn default_true() -> bool {
+    true
+}
 fn default_vad() -> VadConfig {
     VadConfig {
         provider: default_local(),
@@ -324,6 +385,9 @@ fn default_stt() -> SttConfig {
         mode: default_local(),
         provider: default_moonshine(),
         model: None,
+        language: None,
+        endpoint: None,
+        hotwords_enabled: None,
     }
 }
 fn default_tts() -> TtsConfig {
@@ -332,6 +396,42 @@ fn default_tts() -> TtsConfig {
         provider: default_pocket(),
         model: None,
         voice: None,
+        endpoint: None,
+    }
+}
+
+pub fn stt_api_key_env(provider: &str) -> &'static str {
+    match provider {
+        "groq" => "GROQ_API_KEY",
+        "opencode-go" => "OPENCODE_API_KEY",
+        "deepgram" => "DEEPGRAM_API_KEY",
+        "mistral" => "MISTRAL_API_KEY",
+        "openai" => "OPENAI_API_KEY",
+        _ => "GROQ_API_KEY",
+    }
+}
+
+pub fn tts_api_key_env(provider: &str) -> &'static str {
+    match provider {
+        "deepgram" => "DEEPGRAM_API_KEY",
+        "inworld" => "INWORLD_API_KEY",
+        "fish" => "FISH_API_KEY",
+        "openai" => "OPENAI_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        _ => "DEEPGRAM_API_KEY",
+    }
+}
+
+pub fn brain_api_key_env(provider: &str) -> &'static str {
+    match provider {
+        "opencode-go" => "OPENCODE_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        "gemini-live" | "gemini" => "GEMINI_API_KEY",
+        "mistral" => "MISTRAL_API_KEY",
+        "cerebras" => "CEREBRAS_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "openai" => "OPENAI_API_KEY",
+        _ => "GROQ_API_KEY",
     }
 }
 
@@ -396,6 +496,11 @@ impl AppConfig {
                 .as_deref()
                 .is_some_and(|s| !s.is_empty())
                 || parsed
+                    .discord
+                    .bot_token
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+                || parsed
                     .backends
                     .iter()
                     .any(|b| b.token.as_deref().is_some_and(|s| !s.is_empty()));
@@ -417,14 +522,21 @@ impl AppConfig {
             cfg.speech.stt.mode = sm.to_string();
             cfg.speech.tts.mode = sm.to_string();
             if sm == "cloud" {
-                if cfg.speech.stt.provider == "moonshine"
-                    || cfg.speech.stt.provider == "t3-audio-cpp"
-                {
-                    cfg.speech.stt.provider = "deepgram".to_string();
+                if matches!(
+                    cfg.speech.stt.provider.as_str(),
+                    "moonshine"
+                        | "moonshine-tiny"
+                        | "parakeet"
+                        | "parakeet-v2"
+                        | "cohere"
+                        | "cohere-nano"
+                        | "t3-audio-cpp"
+                ) {
+                    cfg.speech.stt.provider = "groq".to_string();
                 }
                 if cfg.speech.tts.provider == "pocket" || cfg.speech.tts.provider == "t3-audio-cpp"
                 {
-                    cfg.speech.tts.provider = "openai".to_string();
+                    cfg.speech.tts.provider = "deepgram".to_string();
                 }
             } else {
                 cfg.speech.stt.provider = "moonshine".to_string();
@@ -434,7 +546,10 @@ impl AppConfig {
         if let Some(bm) = overrides.brain_mode {
             cfg.brain.mode = bm.to_string();
             if bm == "cloud" {
-                if cfg.brain.provider == "deterministic-router" || cfg.brain.provider == "ollama" {
+                if cfg.brain.provider == "deterministic-router"
+                    || cfg.brain.provider == "ollama"
+                    || cfg.brain.provider == "llama-server"
+                {
                     cfg.brain.provider = "groq".to_string();
                 }
             } else {
@@ -457,11 +572,21 @@ impl AppConfig {
             cfg.speech.stt.provider = "t3-audio-cpp".to_string();
             cfg.speech.tts.provider = "t3-audio-cpp".to_string();
         } else {
-            if cfg.speech.stt.mode == "cloud" && cfg.speech.stt.provider == "moonshine" {
-                cfg.speech.stt.provider = "deepgram".to_string();
+            if cfg.speech.stt.mode == "cloud"
+                && matches!(
+                    cfg.speech.stt.provider.as_str(),
+                    "moonshine"
+                        | "moonshine-tiny"
+                        | "parakeet"
+                        | "parakeet-v2"
+                        | "cohere"
+                        | "cohere-nano"
+                )
+            {
+                cfg.speech.stt.provider = "groq".to_string();
             }
             if cfg.speech.tts.mode == "cloud" && cfg.speech.tts.provider == "pocket" {
-                cfg.speech.tts.provider = "openai".to_string();
+                cfg.speech.tts.provider = "deepgram".to_string();
             }
             if cfg.brain.mode == "cloud" && cfg.brain.provider == "deterministic-router" {
                 cfg.brain.provider = "groq".to_string();
@@ -605,7 +730,13 @@ impl AppConfig {
         let stt = if self.uses_gemini_live_audio() {
             "gemini-live-audio-in".to_string()
         } else if self.speech.stt.mode == "local" {
-            "moonshine-tiny-int8".to_string()
+            match self.speech.stt.provider.as_str() {
+                "parakeet" | "parakeet-v2" => "parakeet-tdt-0.6b-v2-int8".to_string(),
+                "cohere" | "cohere-nano" => "cohere-transcribe-2.0-nano-int8".to_string(),
+                "moonshine-v2-medium" => "moonshine-v2-medium-int8".to_string(),
+                "moonshine" | "moonshine-tiny" => "moonshine-tiny-int8".to_string(),
+                other => other.to_string(),
+            }
         } else {
             format!("cloud-{}", self.speech.stt.provider)
         };
@@ -694,5 +825,42 @@ mod tests {
         assert!(ts.contains("100.127.255.254".parse().unwrap()));
         assert!(!ts.contains("192.168.1.5".parse().unwrap()));
         assert!(!ts.contains("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn provider_api_key_env_mapping_covers_opencode_go_and_cloud() {
+        assert_eq!(stt_api_key_env("groq"), "GROQ_API_KEY");
+        assert_eq!(stt_api_key_env("opencode-go"), "OPENCODE_API_KEY");
+        assert_eq!(stt_api_key_env("deepgram"), "DEEPGRAM_API_KEY");
+        assert_eq!(tts_api_key_env("deepgram"), "DEEPGRAM_API_KEY");
+        assert_eq!(tts_api_key_env("inworld"), "INWORLD_API_KEY");
+        assert_eq!(tts_api_key_env("fish"), "FISH_API_KEY");
+        assert_eq!(brain_api_key_env("opencode-go"), "OPENCODE_API_KEY");
+        assert_eq!(brain_api_key_env("groq"), "GROQ_API_KEY");
+        assert_eq!(brain_api_key_env("gemini-live"), "GEMINI_API_KEY");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_discord_token_requires_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pace-disc-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cfg.json");
+        std::fs::write(&path, r#"{"discord":{"bot_token":"secret"}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let ov = CliOverrides {
+            speech_mode: None,
+            brain_mode: None,
+            speech_backend: None,
+            device: None,
+            cloud_base_url: None,
+            coalesce_ms: None,
+            sim_port: None,
+        };
+        assert!(AppConfig::load(Some(&path), ov).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(AppConfig::load(Some(&path), ov).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

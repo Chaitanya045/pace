@@ -1,6 +1,6 @@
 use crate::backend::{self, t3code::T3CodeDualBackend};
 use crate::brain::VoiceBrain;
-use crate::config::{AppConfig, CliOverrides, resolve_secret};
+use crate::config::{AppConfig, CliOverrides, brain_api_key_env, resolve_secret};
 use crate::registry::SessionRegistry;
 use anyhow::Result;
 use std::io::{self, BufRead, Write};
@@ -57,10 +57,10 @@ pub async fn run_repl(
         }
     });
 
-    let brain_key = if cfg.brain.provider == "gemini-live" {
-        resolve_secret("GEMINI_API_KEY", None, &secrets)
+    let brain_key = if cfg.brain.mode == "cloud" {
+        resolve_secret(brain_api_key_env(&cfg.brain.provider), None, &secrets)
     } else {
-        resolve_secret("GROQ_API_KEY", None, &secrets)
+        None
     };
     let brain = VoiceBrain::new(cfg.brain.clone(), cfg.cloud_base_url.clone(), brain_key);
 
