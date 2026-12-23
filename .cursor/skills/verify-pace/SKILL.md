@@ -5,7 +5,7 @@ description: "Verify PACE (pace-voice / pace CLI) end to end: launch the isolate
 
 # Verify PACE
 
-PACE is a single-binary Rust CLI and daemon (`pace`, built from crate `pace-voice`). Primary user surfaces are the `pace` subcommands (`init`, `doctor`, `start`, `repl`, `sim`, `sip-selftest`) and its embedded RFC 3261 SIP/RTP listener over UDP.
+PACE is a single-binary Rust CLI and daemon (`pace`, built from crate `pace-voice` v0.2.0). Primary user surfaces are the `pace` subcommands (`setup`, `init`, `doctor`, `start`, `repl`, `sim`, `sip-selftest`), Discord Voice DAVE E2EE (`songbird 0.6.1` + `davey`), and its embedded RFC 3261 SIP/RTP listener over UDP.
 
 ## Launch
 
@@ -42,8 +42,12 @@ Read [features/README.md](./features/README.md) first, then follow the matching 
 
 ```sh
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sip-selftest
-.cursor/skills/verify-pace/scripts/control-pace.sh cli -- init --preset local --path /tmp/pace-verify-dev1/pace.json --force
+.cursor/skills/verify-pace/scripts/control-pace.sh cli -- setup --non-interactive --transport discord --preset hybrid-opencode-go --skip-download --config /tmp/pace-verify-dev1/pace.json
+.cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --config /tmp/pace-verify-dev1/pace.json --json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --speech-mode local --brain-mode local --out /tmp/pace-verify-proof/sim-local.json
+.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid.example.json --out /tmp/pace-verify-proof/sim-hybrid-groq.json
+.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid-opencode-go.example.json --out /tmp/pace-verify-proof/sim-hybrid-opencode-go.json
+.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/cloud.example.json --out /tmp/pace-verify-proof/sim-cloud.json
 ```
 
 ## Evidence
