@@ -361,16 +361,16 @@ impl VoiceBrain {
         };
 
         let tools = tool_definitions();
-        let (url, is_sim) = if let Some(base) = &self.sim_base_url {
-            (format!("{base}/cloud-sim/groq/chat"), true)
-        } else if is_cloud {
-            let ep = self.cfg.endpoint.as_deref().unwrap_or(PROD_GROQ_URL);
+        let (url, is_sim) = if !is_cloud {
+            let ep = self.cfg.endpoint.as_deref().unwrap_or(PROD_OLLAMA_URL);
             (
                 format!("{}/chat/completions", ep.trim_end_matches('/')),
                 false,
             )
+        } else if let Some(base) = &self.sim_base_url {
+            (format!("{base}/cloud-sim/groq/chat"), true)
         } else {
-            let ep = self.cfg.endpoint.as_deref().unwrap_or(PROD_OLLAMA_URL);
+            let ep = self.cfg.endpoint.as_deref().unwrap_or(PROD_GROQ_URL);
             (
                 format!("{}/chat/completions", ep.trim_end_matches('/')),
                 false,
@@ -402,15 +402,19 @@ impl VoiceBrain {
 
         let resp: Value = req.send().await?.error_for_status()?.json().await?;
         let msg = &resp["choices"][0]["message"];
-        let reply_raw = msg["content"].as_str().unwrap_or("").to_string();
+        let mut reply_raw = msg["content"].as_str().unwrap_or("").to_string();
 
         if let Some(calls) = msg["tool_calls"].as_array() {
             for call in calls {
                 let name = call["function"]["name"].as_str().unwrap_or("");
                 let args_str = call["function"]["arguments"].as_str().unwrap_or("{}");
                 let args: Value = serde_json::from_str(args_str).unwrap_or(json!({}));
-                self.execute_tool_call(name, &args, transcript, registry, backend)
-                    .await?;
+                if let Some(override_reply) = self
+                    .execute_tool_call(name, &args, transcript, registry, backend)
+                    .await?
+                {
+                    reply_raw = override_reply;
+                }
             }
         }
 
@@ -494,8 +498,22 @@ impl VoiceBrain {
 
         let mut reply = String::new();
         let mut wav_out = None;
-        if let Some(Ok(Message::Text(txt))) = ws.next().await {
+        let mut effective_transcript = transcript.to_string();
+        let mut override_reply: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let next_msg = tokio::time::timeout_at(deadline, ws.next()).await;
+            let Ok(Some(Ok(Message::Text(txt)))) = next_msg else {
+                break;
+            };
             let v: Value = serde_json::from_str(&txt)?;
+            if let Some(it) = v
+                .pointer("/serverContent/inputTranscription/text")
+                .and_then(|x| x.as_str())
+                && !it.trim().is_empty()
+            {
+                effective_transcript = it.to_string();
+            }
             if let Some(fcs) = v
                 .pointer("/toolCall/functionCalls")
                 .and_then(|x| x.as_array())
@@ -503,8 +521,12 @@ impl VoiceBrain {
                 for fc in fcs {
                     let name = fc["name"].as_str().unwrap_or("");
                     let args = fc.get("args").cloned().unwrap_or(json!({}));
-                    self.execute_tool_call(name, &args, transcript, registry, backend)
-                        .await?;
+                    if let Some(msg) = self
+                        .execute_tool_call(name, &args, &effective_transcript, registry, backend)
+                        .await?
+                    {
+                        override_reply = Some(msg);
+                    }
                 }
             }
             if let Some(parts) = v
@@ -522,8 +544,18 @@ impl VoiceBrain {
                     }
                 }
             }
+            if v.pointer("/serverContent/turnComplete")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
+                break;
+            }
         }
         let _ = ws.close(None).await;
+        if let Some(msg) = override_reply {
+            reply = msg;
+            wav_out = None;
+        }
 
         Ok(BrainTurnOutput {
             reply_text: sanitize_spoken(&reply),
@@ -540,7 +572,7 @@ impl VoiceBrain {
         transcript: &str,
         registry: &Arc<Mutex<SessionRegistry>>,
         backend: &Arc<T3CodeDualBackend>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         match name {
             "launch_thread" => {
                 let proj_q = args["project"].as_str().unwrap_or("");
@@ -569,7 +601,7 @@ impl VoiceBrain {
             "send_message" => {
                 let tid = args["threadId"].as_str().unwrap_or("");
                 if tid.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let msg = args["message"].as_str().unwrap_or(transcript);
                 backend.dispatch_message(tid, msg).await?;
@@ -593,6 +625,11 @@ impl VoiceBrain {
                             .await?;
                         registry.lock().await.pop_approval(&appr.request_id);
                     }
+                } else {
+                    return Ok(Some(
+                        "Approval blocked by safety gate. Please say approve once or decline explicitly."
+                            .to_string(),
+                    ));
                 }
             }
             "get_thread_status" => {
@@ -604,7 +641,7 @@ impl VoiceBrain {
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -693,7 +730,7 @@ pub fn slugify_branch(title: &str) -> String {
     };
     let slug: String = title
         .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty() && *w != "the" && *w != "a" && *w != "an" && *w != "fix")
         .take(5)
         .collect::<Vec<_>>()

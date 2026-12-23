@@ -270,6 +270,8 @@ async fn run_start(
                     t3_cfg.url
                 )
             })?;
+            // Subscribe before subscribe_shell so updates emitted during model/TTS init are buffered.
+            let mut ev_rx = t3_backend.subscribe_events();
             let (projects, threads) = t3_backend.subscribe_shell().await?;
             let registry = Arc::new(Mutex::new(SessionRegistry::new(
                 cfg.effective_coalesce_ms(),
@@ -351,7 +353,6 @@ async fn run_start(
             let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<i16>>();
             let (out_tx, out_rx) = mpsc::unbounded_channel::<(Vec<u8>, CancellationToken)>();
 
-            let mut ev_rx = t3_backend.subscribe_events();
             let reg_ev = registry.clone();
             let ev_task = tokio::spawn(async move {
                 while let Ok(ev) = ev_rx.recv().await {
@@ -636,7 +637,9 @@ async fn main() -> Result<()> {
             let rep = sip_rtp::run_loopback_selftest().await?;
             let payload = json!({
                 "sip_selftest_ok": true,
-                "disallowed_cidr_rejected": rep.disallowed_cidr_rejected,
+                "disallowed_caller_403": rep.disallowed_caller_403,
+                "unauth_ack_rejected_403": rep.unauth_ack_rejected_403,
+                "unauth_bye_rejected_481": rep.unauth_bye_rejected_481,
                 "unauth_challenge_401": rep.unauth_challenge_401,
                 "registered": rep.registered,
                 "invite_200_ok": rep.invite_200_ok,

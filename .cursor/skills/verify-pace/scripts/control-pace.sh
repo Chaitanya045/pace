@@ -78,6 +78,8 @@ EOF
     done
     if [[ "$ready" -ne 1 ]]; then
       echo "Timed out waiting for simulator readiness on port $PORT" >&2
+      kill -TERM "$SIM_PID" 2>/dev/null || true
+      rm -rf "$SDIR"
       exit 1
     fi
     echo "{\"launched\":true,\"run_id\":\"$RUN_ID\",\"sim_pid\":$SIM_PID,\"sim_port\":$PORT,\"proof_dir\":\"$PROOF_DIR\",\"state_dir\":\"$SDIR\"}"

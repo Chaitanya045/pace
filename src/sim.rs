@@ -294,6 +294,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         cfg.effective_coalesce_ms(),
     )));
 
+    let mut ev_rx = t3_backend.subscribe_events();
     let (init_projects, init_threads) = t3_backend.subscribe_shell().await?;
     registry
         .lock()
@@ -303,7 +304,6 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
             threads: init_threads,
         });
 
-    let mut ev_rx = t3_backend.subscribe_events();
     let reg_bg = registry.clone();
     let ev_task = tokio::spawn(async move {
         while let Ok(ev) = ev_rx.recv().await {

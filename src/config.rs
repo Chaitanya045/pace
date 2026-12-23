@@ -405,6 +405,9 @@ impl AppConfig {
             cfg.speech.backend = sb.to_string();
         }
         if let Some(sm) = overrides.speech_mode {
+            if overrides.speech_backend.is_none() {
+                cfg.speech.backend = sm.to_string();
+            }
             cfg.speech.stt.mode = sm.to_string();
             cfg.speech.tts.mode = sm.to_string();
             if sm == "cloud" {

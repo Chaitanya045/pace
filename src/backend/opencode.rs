@@ -93,6 +93,9 @@ impl AgentBackend for OpenCodeBackend {
         if decision == "acceptAlways" {
             bail!("acceptAlways is strictly forbidden in voice mode");
         }
+        if decision != "accept" && decision != "decline" {
+            bail!("Invalid approval decision '{decision}': must be 'accept' or 'decline'");
+        }
         Ok(json!({ "ok": true, "backend": "opencode", "decision": decision }))
     }
 }

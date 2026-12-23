@@ -21,7 +21,7 @@ Preconditions:
 
 - Release binary exists at `target/release/pace`.
 
-- **Run hardened loopback self-test.** Run `PACE_CAPTURE_NAME=sip-selftest .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sip-selftest`. Exit code is `0` and JSON output has `sip_selftest_ok`, `disallowed_cidr_rejected`, `unauth_challenge_401`, `registered`, `invite_200_ok`, `ack_received`, `no_g722_advertised`, and `bye_200_ok` all `true`, with `rtp_packets_sent: 10`, `rtp_packets_received: 10`, and `codec_negotiated: "PCMU/8000"`.
+- **Run hardened loopback self-test.** Run `PACE_CAPTURE_NAME=sip-selftest .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sip-selftest`. Exit code is `0` and JSON output has `sip_selftest_ok`, `disallowed_caller_403`, `unauth_ack_rejected_403`, `unauth_bye_rejected_481`, `unauth_challenge_401`, `registered`, `invite_200_ok`, `ack_received`, `no_g722_advertised`, and `bye_200_ok` all `true`, with `rtp_packets_sent: 10`, `rtp_packets_received: 10`, and `codec_negotiated: "PCMU/8000"`.
 - **Confirm missing password refusal.** Run `env -u PACE_SIP_PASSWORD .cursor/skills/verify-pace/scripts/control-pace.sh cli -- start --transport sip`. Exit code is non-zero and stderr mentions `PACE_SIP_PASSWORD`.
 - **Confirm honest Discord refusal.** Run `.cursor/skills/verify-pace/scripts/control-pace.sh cli -- start --transport discord`. Exit code is non-zero and stderr reports `discord_dave_ready=false`.
 

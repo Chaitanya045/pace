@@ -77,9 +77,10 @@ impl T3CodeDualBackend {
                 .insert("Authorization", format!("Bearer {tok}").parse()?);
         }
 
+        let ws_redacted = format!("{ws_base}/ws");
         let (ws_stream, _) = connect_async(req)
             .await
-            .with_context(|| format!("Failed to connect T3 Code WS at {ws_url}"))?;
+            .with_context(|| format!("Failed to connect T3 Code WS at {ws_redacted}"))?;
         let (mut write, mut read) = ws_stream.split();
 
         let (tx_ws, mut rx_ws) = mpsc::unbounded_channel::<String>();
@@ -380,14 +381,14 @@ impl AgentBackend for T3CodeDualBackend {
         }
         if let Some(b) = safe_branch {
             args.push("--branch".to_string());
-            args.push("--".to_string());
             args.push(b);
         }
         args.push("--".to_string());
         args.push(safe_proj);
         args.push(params.message);
         let resp = self.run_cli(&args).await?;
-        Ok(serde_json::from_value(resp)?)
+        let thr_val = resp.get("thread").cloned().unwrap_or(resp);
+        Ok(serde_json::from_value(thr_val)?)
     }
 
     async fn dispatch_message(&self, thread_id: &str, message: &str) -> Result<Value> {
