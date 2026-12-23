@@ -4,11 +4,12 @@ This directory is the maintained source for verifying user-facing behavior of PA
 
 ## Baseline preconditions
 
-- Release binary is built at `target/release/pace`.
+- Release binary is built at `target/release/pace` (default features include `discord-dave`).
+- `SIM_PYTHON` points at a Python interpreter with `aiohttp` installed if system `python3` lacks it.
 - Each verification run picks a unique `--run-id` and loopback `--port` (default `18790`).
 - `control-pace.sh launch` has returned HTTP `200` readiness from `GET /sim/state`.
-- `control-pace.sh doctor` reports `sim_pid_alive: true`, `sim_http_ok: true`, and `config_valid: true`.
-- For local speech runs, `PACE_MODELS_DIR`, `PACE_BIN_DIR`, `PACE_LIB_DIR`, and `PACE_FIXTURES_DIR` point at valid external runtime assets.
+- `control-pace.sh doctor` reports `sim_pid_alive: true`, `sim_http_ok: true`, `doctor_ok: true`, and `doctor.config_valid: true`.
+- For local speech runs, runtime assets resolve via `PACE_ASSETS_DIR` (or individual `PACE_MODELS_DIR`, `PACE_BIN_DIR`, `PACE_LIB_DIR`), `./models/silero_vad.onnx`, or XDG `$XDG_DATA_HOME/pace` (`~/.local/share/pace`), and `PACE_FIXTURES_DIR` points at `s1_multi_intent.wav` through `s5_barge_in.wav`.
 - Never drive an instance started by another run or point verification mutations at live T3 Code `:3773`.
 
 ## Driving conventions
@@ -17,6 +18,7 @@ This directory is the maintained source for verifying user-facing behavior of PA
 - Treat commands as literal and keep flags unchanged.
 - Run PACE actions through `.cursor/skills/verify-pace/scripts/control-pace.sh cli -- <args>`.
 - Read simulator side effects through `.cursor/skills/verify-pace/scripts/control-pace.sh sim-state --run-id <run-id>`.
+- Reset simulator state through `.cursor/skills/verify-pace/scripts/control-pace.sh sim-reset --run-id <run-id>` before REPL runs.
 - Do not delete proof artifacts during cleanup.
 
 ## Proof and skip reporting
@@ -25,7 +27,7 @@ This directory is the maintained source for verifying user-facing behavior of PA
 - Verify mutations from `/sim/state` (`launched_threads`, `commands_log`, `runtime_responses`) instead of trusting `reply_text` alone.
 - Record `simulated_cloud` honestly whenever cloud modes hit `sim_server.py`.
 - Report any unreachable path with the attempted command and the unmet precondition.
-- Do not claim a skipped live path (Linphone CallKit, live cloud API key, or live T3 `:3773`) as verified through a stand-in.
+- Do not claim a skipped live path (Linphone CallKit over Tailscale, live Discord Voice DAVE session, external asset downloads from GitHub/HuggingFace, live cloud API key, local Ollama daemon, or live T3 `:3773`) as verified through a stand-in.
 
 ## Feature entry contract
 
@@ -38,7 +40,9 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Init and doctor](./init-and-doctor.md) covers starter config generation, overwrite refusal, asset checks, secret presence flags, and honest readiness reporting.
-- [Thread orchestration and approvals](./thread-orchestration-and-approvals.md) covers multi-intent launch, disambiguation without IDs, filler/negation approval safety, and burst coalescing.
-- [Local and cloud speech walk](./local-and-cloud-speech-walk.md) covers end-to-end walking audio turns across local, hybrid, cloud-sim, and T3 `audio.cpp` modes.
-- [SIP call transport](./sip-call-transport.md) covers CIDR allowlist rejection, MD5 Digest Auth, PCMU-only SDP negotiation, RTP round-trip, and daemon password enforcement.
+- [Init and doctor](./init-and-doctor.md) covers starter config generation across 7 presets, overwrite refusal, asset and AVX2 checks, secret presence flags, `0600` permission checks, and honest readiness reporting.
+- [Setup and assets](./setup-and-assets.md) covers the `pace setup` wizard, non-interactive Discord and SIP presets, atomic `0600` `secrets.json` creation, unknown-preset refusal, XDG isolation, and verified asset downloads.
+- [Discord Voice DAVE](./discord-voice-dave.md) covers `songbird 0.6.1` + `davey` readiness, fail-closed startup guards (missing token, empty allowlist, `0600` inline token), owner SSRC allowlist, slash commands, and companion approval cards.
+- [SIP call transport](./sip-call-transport.md) covers CIDR and caller allowlist rejection, MD5 Digest Auth, `OPTIONS` + `rport`, PCMU-only SDP negotiation, RTP round-trip, default transport refusal, and daemon password enforcement.
+- [Local and cloud speech walk](./local-and-cloud-speech-walk.md) covers end-to-end walking audio turns across local, hybrid Groq, hybrid OpenCode Go, full cloud, Gemini Live, T3 `audio.cpp`, and CPU-fallback modes.
+- [Thread orchestration and approvals](./thread-orchestration-and-approvals.md) covers `list_threads`, phonetic/fuzzy matching, multi-intent launch, ID-free disambiguation, filler/negation approval safety, multi-brain dual-agreement gating, and burst coalescing.
