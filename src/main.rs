@@ -122,6 +122,12 @@ async fn run_doctor(
     };
 
     let has_env = |k: &str| resolve_secret(k, None, &secrets).is_some();
+    let discord_tok_ok = resolve_secret(
+        &cfg.discord.bot_token_env,
+        cfg.discord.bot_token.as_deref(),
+        &secrets,
+    )
+    .is_some();
     let sip_pw_ok =
         resolve_secret(&cfg.sip.password_env, cfg.sip.password.as_deref(), &secrets).is_some();
 
@@ -160,7 +166,7 @@ async fn run_doctor(
             "FISH_API_KEY": has_env("FISH_API_KEY"),
             "GEMINI_API_KEY": has_env("GEMINI_API_KEY"),
             "MISTRAL_API_KEY": has_env("MISTRAL_API_KEY"),
-            "DISCORD_BOT_TOKEN": has_env(&cfg.discord.bot_token_env),
+            "DISCORD_BOT_TOKEN": discord_tok_ok,
             "PACE_T3_TOKEN": has_env("PACE_T3_TOKEN"),
             "PACE_SIP_PASSWORD": sip_pw_ok
         },
@@ -452,6 +458,11 @@ async fn run_start(
                         cfg.discord.bot_token_env
                     )
                 })?;
+                if cfg.discord.allowed_user_ids.is_empty() {
+                    bail!(
+                        "discord.allowed_user_ids is empty; refusing to start Discord voice daemon without an owner allowlist"
+                    );
+                }
                 let (deps, registry, backend, ev_task, actual_dev) =
                     init_voice_pipeline(&cfg, assets, &secrets, verbose).await?;
 

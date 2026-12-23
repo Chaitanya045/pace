@@ -209,7 +209,13 @@ async fn spawn_and_wait(
         .with_context(|| format!("Failed to spawn pocket-tts at {}", bin_path.display()))?;
 
     let health_url = format!("http://127.0.0.1:{port}/health");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let has_cached_weights = hf_home
+        .read_dir()
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some();
+    let timeout_secs = if has_cached_weights { 20 } else { 90 };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         if let Some(status) = child.try_wait()? {
             bail!("pocket-tts exited early with status {status}");

@@ -323,6 +323,7 @@ impl VoiceEventHandler for PaceVoiceReceiver {
             EventContext::SpeakingStateUpdate(Speaking {
                 ssrc,
                 user_id: Some(uid),
+                speaking,
                 ..
             }) => {
                 let raw_uid = uid.0;
@@ -330,7 +331,7 @@ impl VoiceEventHandler for PaceVoiceReceiver {
                     al.bind_ssrc(*ssrc, raw_uid);
                     al.is_ssrc_allowed(*ssrc).is_some()
                 });
-                if allowed {
+                if allowed && !speaking.is_empty() {
                     let _ = self
                         .inner
                         .ingress_tx
@@ -482,12 +483,14 @@ impl SerenityEventHandler for PaceDiscordHandler {
             return;
         }
 
+        let mut joined_this_event = false;
         if let Some(chan_id) = new.channel_id {
             let matches_target = self
                 .cfg
                 .voice_channel_id
                 .is_none_or(|target| target == chan_id.get());
             if self.cfg.auto_join && matches_target {
+                joined_this_event = true;
                 let already_there = *self.active_channel.lock().await == Some((guild_id, chan_id));
                 if !already_there
                     && let Err(e) = self.join_channel(&ctx, guild_id, chan_id).await
@@ -496,11 +499,14 @@ impl SerenityEventHandler for PaceDiscordHandler {
                     eprintln!("[pace:discord] auto-join error: {e}");
                 }
             }
-        } else if self.cfg.auto_leave_when_empty {
+        }
+        if !joined_this_event && self.cfg.auto_leave_when_empty {
             let bot_chan = (*self.active_channel.lock().await)
                 .filter(|(g, _)| *g == guild_id)
                 .map(|(_, c)| c);
-            if let Some(bc) = bot_chan {
+            if let Some(bc) = bot_chan
+                && new.channel_id != Some(bc)
+            {
                 let any_owner_left = ctx.cache.guild(guild_id).is_some_and(|g| {
                     g.voice_states.values().any(|vs| {
                         vs.channel_id == Some(bc) && self.allowed_users.contains(&vs.user_id.get())
@@ -772,7 +778,9 @@ pub async fn serve_discord_daemon(
                                 active_ch_out.try_lock().ok().and_then(|g| g.map(|(_, c)| c))
                             });
                         if let Some(cid) = dest_cid {
-                            let _ = post_companion_notice(&http, cid, note).await;
+                            tokio::spawn(async move {
+                                let _ = post_companion_notice(&http, cid, note).await;
+                            });
                         }
                     }
                     if turn.wav_bytes.is_empty() || turn.cancel.is_cancelled() {
@@ -958,6 +966,21 @@ mod tests {
         wd.note_pcm(t0 + std::time::Duration::from_secs(31));
         wd.note_speaking(t0 + std::time::Duration::from_secs(32));
         assert!(wd.should_rejoin(t0 + std::time::Duration::from_secs(38)));
+    }
+
+    #[test]
+    fn dave_watchdog_stays_idle_during_quiet_periods_without_speaking_event() {
+        let mut wd = DaveReceiveWatchdog::new(std::time::Duration::from_secs(5), 3);
+        let t0 = std::time::Instant::now();
+        wd.note_speaking(t0);
+        wd.note_pcm(t0 + std::time::Duration::from_millis(20));
+        // Models stop-speaking (SpeakingState::empty()), which must not call note_speaking.
+        assert!(!wd.should_rejoin(t0 + std::time::Duration::from_secs(12)));
+        assert!(!wd.should_rejoin(t0 + std::time::Duration::from_secs(60)));
+        // Real stall: active speaking resumes with no PCM arriving.
+        wd.note_speaking(t0 + std::time::Duration::from_secs(61));
+        assert!(!wd.should_rejoin(t0 + std::time::Duration::from_secs(65)));
+        assert!(wd.should_rejoin(t0 + std::time::Duration::from_secs(66)));
     }
 
     #[cfg(feature = "discord-dave")]

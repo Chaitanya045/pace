@@ -202,11 +202,21 @@ impl LocalSttEngine for MoonshineStt {
 }
 
 /// Pure-Rust prefix-trie hotword booster (TurboBias-style) applied over token logits.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TurboBiasTrie {
     children: Vec<HashMap<i32, usize>>,
     is_terminal: Vec<bool>,
     alpha: f32,
+}
+
+impl Default for TurboBiasTrie {
+    fn default() -> Self {
+        Self {
+            children: vec![HashMap::new()],
+            is_terminal: vec![false],
+            alpha: 0.0,
+        }
+    }
 }
 
 impl TurboBiasTrie {
@@ -250,6 +260,10 @@ impl TurboBiasTrie {
     }
 
     pub fn insert(&mut self, token_ids: &[i32]) {
+        if self.children.is_empty() {
+            self.children.push(HashMap::new());
+            self.is_terminal.push(false);
+        }
         let mut node = 0usize;
         for &tid in token_ids {
             let next = if let Some(&existing) = self.children[node].get(&tid) {
@@ -263,11 +277,13 @@ impl TurboBiasTrie {
             };
             node = next;
         }
-        self.is_terminal[node] = true;
+        if let Some(term) = self.is_terminal.get_mut(node) {
+            *term = true;
+        }
     }
 
     pub fn is_active(&self) -> bool {
-        !self.children[0].is_empty()
+        self.children.first().is_some_and(|root| !root.is_empty())
     }
 
     /// Adds a mild additive logit boost to tokens continuing active hotword prefixes.
@@ -275,17 +291,20 @@ impl TurboBiasTrie {
         if !self.is_active() {
             return;
         }
-        for &tok_id in self.children[0].keys() {
+        let Some(root) = self.children.first() else {
+            return;
+        };
+        for &tok_id in root.keys() {
             if let Some(slot) = logits.get_mut(tok_id as usize) {
                 *slot += self.alpha * 0.6;
             }
         }
         for &(node, depth) in active_nodes {
-            if node >= self.children.len() {
+            let Some(edges) = self.children.get(node) else {
                 continue;
-            }
+            };
             let bonus = self.alpha * (1.0 + (depth as f32).ln_1p() * 0.35);
-            for &tok_id in self.children[node].keys() {
+            for &tok_id in edges.keys() {
                 if let Some(slot) = logits.get_mut(tok_id as usize) {
                     *slot += bonus;
                 }
@@ -295,14 +314,16 @@ impl TurboBiasTrie {
 
     pub fn advance(&self, active_nodes: &[(usize, usize)], chosen: i32) -> Vec<(usize, usize)> {
         let mut next_nodes = Vec::new();
-        if let Some(&n) = self.children[0].get(&chosen)
-            && !self.is_terminal[n]
+        if let Some(root) = self.children.first()
+            && let Some(&n) = root.get(&chosen)
+            && !self.is_terminal.get(n).copied().unwrap_or(false)
         {
             next_nodes.push((n, 1));
         }
         for &(node, depth) in active_nodes {
-            if let Some(&n) = self.children[node].get(&chosen)
-                && !self.is_terminal[n]
+            if let Some(edges) = self.children.get(node)
+                && let Some(&n) = edges.get(&chosen)
+                && !self.is_terminal.get(n).copied().unwrap_or(false)
                 && next_nodes.len() < 16
             {
                 next_nodes.push((n, depth + 1));
@@ -827,6 +848,16 @@ mod tests {
         let mut step2 = vec![0.0f32; 4];
         trie.apply_boost(&mut step2, &next);
         assert!(step2[2] > 2.0);
+    }
+
+    #[test]
+    fn turbo_bias_trie_default_is_safe_when_empty() {
+        let trie = TurboBiasTrie::default();
+        assert!(!trie.is_active());
+        let mut logits = vec![1.0f32, 2.0, 3.0];
+        trie.apply_boost(&mut logits, &[]);
+        assert_eq!(logits, vec![1.0, 2.0, 3.0]);
+        assert!(trie.advance(&[], 1).is_empty());
     }
 
     #[test]

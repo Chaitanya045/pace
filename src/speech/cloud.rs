@@ -195,7 +195,6 @@ impl CloudSttClient {
                             u.push_str("&keyterm=");
                             u.push_str(&percent_encode(term));
                         }
-                        u.push_str("&redact_usage=true");
                     }
                     (u, false)
                 };
@@ -382,7 +381,8 @@ impl CloudTtsClient {
                         .api_key
                         .as_deref()
                         .context("Missing FISH_API_KEY for production Fish Audio TTS")?;
-                    let url = format!("{PROD_FISH_URL}/tts");
+                    let ep = self.endpoint.as_deref().unwrap_or(PROD_FISH_URL);
+                    let url = format!("{ep}/tts");
                     let mut payload = json!({
                         "text": text,
                         "format": "wav",

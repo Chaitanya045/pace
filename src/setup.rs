@@ -52,6 +52,11 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_else(|_| Client::new());
+    let download_http = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| Client::new());
 
     if interactive {
         cliclack::intro(format!("PACE Setup (v{})", env!("CARGO_PKG_VERSION")))?;
@@ -341,7 +346,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         );
         let mut lock = load_manifest_lock(&data_dir);
         for spec in &specs {
-            let _ = download_verified_asset(&http, spec, &data_dir, &mut lock).await?;
+            let _ = download_verified_asset(&download_http, spec, &data_dir, &mut lock).await?;
         }
         save_manifest_lock(&data_dir, &lock)?;
         run_local_smoke_checks(&cfg, &data_dir, interactive).await?;
@@ -576,15 +581,61 @@ fn detect_tailscale_ipv4() -> Option<String> {
 }
 
 fn which_exists(bin: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
-        .status()
-        .is_ok_and(|s| s.success())
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(bin);
+        if !cand.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if cand
+                .metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            {
+                return true;
+            }
+        }
+        #[cfg(not(unix))]
+        return true;
+    }
+    false
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn quote_systemd_arg(s: &str) -> Result<String> {
+    if s.contains('\n') || s.contains('\r') {
+        bail!("Service path must not contain newlines: {s:?}");
+    }
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    Ok(format!("\"{escaped}\""))
 }
 
 fn install_user_service(cfg_path: &Path) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("Could not resolve current pace binary path")?;
     let cfg_abs = std::fs::canonicalize(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf());
+    let exe_str = exe.to_string_lossy();
+    let cfg_str = cfg_abs.to_string_lossy();
     if cfg!(target_os = "macos") {
         let dir = directories::BaseDirs::new()
             .context("Could not resolve home dir")?
@@ -602,8 +653,8 @@ fn install_user_service(cfg_path: &Path) -> Result<PathBuf> {
              </array><key>RunAtLoad</key><true/>\n\
              <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
              </dict></plist>\n",
-            exe.display(),
-            cfg_abs.display()
+            xml_escape(&exe_str),
+            xml_escape(&cfg_str)
         );
         std::fs::write(&plist, body)?;
         Ok(plist)
@@ -616,8 +667,8 @@ fn install_user_service(cfg_path: &Path) -> Result<PathBuf> {
         let unit = dir.join("pace.service");
         let body = format!(
             "[Unit]\nDescription=PACE (Pocket Agent Control Engine) Voice Coordinator\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={} start --config {}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
-            exe.display(),
-            cfg_abs.display()
+            quote_systemd_arg(&exe_str)?,
+            quote_systemd_arg(&cfg_str)?
         );
         std::fs::write(&unit, body)?;
         Ok(unit)
@@ -651,5 +702,19 @@ mod tests {
 
         apply_preset(&mut cfg, "cloud").unwrap();
         assert_eq!(cfg.speech.tts.provider, "deepgram");
+    }
+
+    #[test]
+    fn service_escaping_and_path_lookup_are_safe() {
+        assert_eq!(
+            xml_escape("/opt/a&b/<c>\"'"),
+            "/opt/a&amp;b/&lt;c&gt;&quot;&apos;"
+        );
+        assert_eq!(
+            quote_systemd_arg(r#"/home/u/my "pace"%dir/bin"#).unwrap(),
+            r#""/home/u/my \"pace\"%%dir/bin""#
+        );
+        assert!(quote_systemd_arg("/tmp/bad\npath").is_err());
+        assert!(!which_exists("pace_definitely_nonexistent_bin_9x7z"));
     }
 }

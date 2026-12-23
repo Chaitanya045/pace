@@ -662,6 +662,7 @@ impl VoiceBrain {
         let mut reply = String::new();
         let mut raw_pcm24k: Vec<u8> = Vec::new();
         let mut sim_wav: Option<Vec<u8>> = None;
+        let mut gemini_input_transcript = String::new();
         let mut effective_transcript = transcript.to_string();
         let mut override_reply: Option<String> = None;
         let mut tool_replies: Vec<String> = Vec::new();
@@ -669,8 +670,14 @@ impl VoiceBrain {
 
         loop {
             let next_msg = tokio::time::timeout_at(deadline, ws.next()).await;
-            let Ok(Some(Ok(Message::Text(txt)))) = next_msg else {
-                break;
+            let txt = match next_msg {
+                Ok(Some(Ok(Message::Text(t)))) => t.to_string(),
+                Ok(Some(Ok(Message::Binary(b)))) => match String::from_utf8(b.to_vec()) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                },
+                Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => continue,
+                _ => break,
             };
             let v: Value = serde_json::from_str(&txt)?;
             if let Some(it) = v
@@ -678,7 +685,8 @@ impl VoiceBrain {
                 .and_then(|x| x.as_str())
                 && !it.trim().is_empty()
             {
-                effective_transcript = it.to_string();
+                append_transcript_chunk(&mut gemini_input_transcript, it);
+                effective_transcript = gemini_input_transcript.trim().to_string();
             }
             if let Some(fcs) = v
                 .pointer("/toolCall/functionCalls")
@@ -1135,6 +1143,25 @@ fn gemini_function_declarations() -> Value {
     ])
 }
 
+fn append_transcript_chunk(acc: &mut String, chunk: &str) {
+    if chunk.trim().is_empty() {
+        return;
+    }
+    if !acc.is_empty() && chunk.starts_with(acc.as_str()) {
+        acc.clear();
+        acc.push_str(chunk);
+        return;
+    }
+    let needs_space = !acc.is_empty()
+        && !acc.ends_with(char::is_whitespace)
+        && !chunk.starts_with(char::is_whitespace)
+        && !chunk.starts_with(['.', ',', '!', '?', ';', ':', '\'']);
+    if needs_space {
+        acc.push(' ');
+    }
+    acc.push_str(chunk);
+}
+
 pub fn derive_title(transcript: &str) -> String {
     let lower = transcript.to_lowercase();
     let tail = lower
@@ -1209,5 +1236,28 @@ mod tests {
             "What are the threads you have access to?"
         ));
         assert!(!is_list_threads_query("check the auth thread"));
+    }
+
+    #[test]
+    fn gemini_transcript_chunk_accumulation_preserves_approval_and_negation() {
+        use crate::registry::{ApprovalDecision, classify_approval_utterance};
+
+        let mut acc = String::new();
+        append_transcript_chunk(&mut acc, "Approve ");
+        append_transcript_chunk(&mut acc, "once.");
+        assert_eq!(acc.trim(), "Approve once.");
+        assert_eq!(
+            classify_approval_utterance(acc.trim()),
+            ApprovalDecision::ApproveOnce
+        );
+
+        let mut neg = String::new();
+        append_transcript_chunk(&mut neg, "don't");
+        append_transcript_chunk(&mut neg, "approve once");
+        assert_eq!(neg.trim(), "don't approve once");
+        assert_eq!(
+            classify_approval_utterance(neg.trim()),
+            ApprovalDecision::Decline
+        );
     }
 }

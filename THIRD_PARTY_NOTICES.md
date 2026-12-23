@@ -25,7 +25,7 @@ PACE source code is licensed under MIT (`LICENSE`). Runtime binaries and model w
 - `davey` (0.1.5, pure-Rust OpenMLS DAVE E2EE) is **MIT** licensed.
 - `opus2` (0.4.0) is **MIT OR Apache-2.0** licensed. Vendored Xiph `libopus` (1.5.2) is **BSD-3-Clause** licensed.
 - `rubato` (0.16.2) is **MIT** licensed.
-- `symphonia` / `symphonia-core` / `symphonia-metadata` (0.5.5) and `hpke-rs` (0.6.1) are **MPL-2.0** licensed (weak file-level copyleft, compatible with MIT binaries when unmodified).
+- `symphonia` / `symphonia-core` / `symphonia-metadata` (0.5.5), `hpke-rs` (0.6.1), and `option-ext` (0.2.0) are **MPL-2.0** licensed (weak file-level copyleft, compatible with MIT binaries when unmodified).
 - `cliclack` (0.5.8), `indicatif` (0.18), `directories` (6.0), `sha2` (0.10), `flate2` (1.0), and `tar` (0.4) are **MIT** or **MIT OR Apache-2.0** licensed.
 
 ## GPL hygiene

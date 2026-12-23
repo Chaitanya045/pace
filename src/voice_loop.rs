@@ -12,7 +12,6 @@ use crate::speech::{
 };
 use anyhow::Result;
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -175,60 +174,62 @@ pub async fn run_voice_pipeline(
                 }
             }
             _ = burst_tick.tick() => {
-                let pending_new = {
-                    let reg = registry.lock().await;
-                    reg.peek_approval().cloned().filter(|a| !seen_approvals.contains(&a.request_id))
-                };
-                if let Some(appr) = pending_new {
-                    seen_approvals.insert(appr.request_id.clone());
-                    let spoken = sanitize_spoken(&format!(
-                        "Approval needed for {} in {}: {}. Say approve once or decline.",
-                        appr.thread_title, appr.project_title, appr.command
-                    ));
-                    let tok = shutdown.child_token();
-                    let wav = tts.synthesize_wav(&spoken, tok.clone()).await.unwrap_or_default();
-                    if let Some(prev) = active_playback.replace(tok.clone()) {
-                        prev.cancel();
+                if !speech_started {
+                    let pending_new = {
+                        let reg = registry.lock().await;
+                        reg.peek_approval().cloned().filter(|a| !seen_approvals.contains(&a.request_id))
+                    };
+                    if let Some(appr) = pending_new {
+                        seen_approvals.insert(appr.request_id.clone());
+                        let spoken = sanitize_spoken(&format!(
+                            "Approval needed for {} in {}: {}. Say approve once or decline.",
+                            appr.thread_title, appr.project_title, appr.command
+                        ));
+                        let tok = shutdown.child_token();
+                        let wav = tts.synthesize_wav(&spoken, tok.clone()).await.unwrap_or_default();
+                        if let Some(prev) = active_playback.replace(tok.clone()) {
+                            prev.cancel();
+                        }
+                        let _ = out_tx.send(OutboundTurn {
+                            wav_bytes: wav,
+                            spoken_text: spoken,
+                            cancel: tok,
+                            companion_note: Some(CompanionNotice::Approval {
+                                request_id: appr.request_id,
+                                thread_title: appr.thread_title,
+                                project_title: appr.project_title,
+                                command: appr.command,
+                            }),
+                        });
                     }
-                    let _ = out_tx.send(OutboundTurn {
-                        wav_bytes: wav,
-                        spoken_text: spoken,
-                        cancel: tok,
-                        companion_note: Some(CompanionNotice::Approval {
-                            request_id: appr.request_id,
-                            thread_title: appr.thread_title,
-                            project_title: appr.project_title,
-                            command: appr.command,
-                        }),
-                    });
-                }
 
-                let burst_msg = {
-                    let mut reg = registry.lock().await;
-                    if reg.burst_ready() {
-                        reg.flush_burst_announcement()
-                    } else {
-                        None
+                    let burst_msg = {
+                        let mut reg = registry.lock().await;
+                        if reg.burst_ready() {
+                            reg.flush_burst_announcement()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(text) = burst_msg {
+                        if verbose {
+                            eprintln!("[pace] proactive burst: {text}");
+                        }
+                        let tok = shutdown.child_token();
+                        let wav = tts.synthesize_wav(&text, tok.clone()).await.unwrap_or_default();
+                        if let Some(prev) = active_playback.replace(tok.clone()) {
+                            prev.cancel();
+                        }
+                        let _ = out_tx.send(OutboundTurn {
+                            wav_bytes: wav,
+                            spoken_text: text.clone(),
+                            cancel: tok,
+                            companion_note: Some(CompanionNotice::Status {
+                                title: "Completed threads".to_string(),
+                                body: text,
+                            }),
+                        });
                     }
-                };
-                if let Some(text) = burst_msg {
-                    if verbose {
-                        eprintln!("[pace] proactive burst: {text}");
-                    }
-                    let tok = shutdown.child_token();
-                    let wav = tts.synthesize_wav(&text, tok.clone()).await.unwrap_or_default();
-                    if let Some(prev) = active_playback.replace(tok.clone()) {
-                        prev.cancel();
-                    }
-                    let _ = out_tx.send(OutboundTurn {
-                        wav_bytes: wav,
-                        spoken_text: text.clone(),
-                        cancel: tok,
-                        companion_note: Some(CompanionNotice::Status {
-                            title: "Completed threads".to_string(),
-                            body: text,
-                        }),
-                    });
                 }
             }
             chunk = in_rx.recv() => {
@@ -309,10 +310,6 @@ pub async fn run_voice_pipeline(
                                     eprintln!(
                                         "[pace] VAD speech end ({dur_ms} ms audio, rms={rms:.4}, peak={peak})"
                                     );
-                                    if Path::new("/tmp/pace-live-test").is_dir() {
-                                        let wav = audio::encode_wav_pcm16(&utt, audio::SAMPLE_RATE);
-                                        let _ = std::fs::write("/tmp/pace-live-test/last_utt.wav", wav);
-                                    }
                                 }
 
                                 let uses_gem = matches!(stt, LiveStt::GeminiLiveBypass);

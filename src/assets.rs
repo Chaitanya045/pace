@@ -412,10 +412,7 @@ pub async fn download_verified_asset(
     if dest.is_file() {
         if let Some(expected) = spec.sha256 {
             if spec.archive_member_suffix.is_none() {
-                if sha256_file_hex(&dest)
-                    .map(|(h, _)| h.eq_ignore_ascii_case(expected))
-                    .unwrap_or(false)
-                {
+                if sha256_file_hex(&dest).is_ok_and(|(h, _)| h.eq_ignore_ascii_case(expected)) {
                     return Ok(dest);
                 }
             } else if lock
@@ -465,6 +462,11 @@ pub async fn download_verified_asset(
         };
 
         let status = resp.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 && attempt < 3 {
+            let _ = fs::remove_file(&part);
+            attempt += 1;
+            continue;
+        }
         if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && attempt < 3 {
             attempt += 1;
             tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
@@ -493,14 +495,28 @@ pub async fn download_verified_asset(
         pb.set_position(start_offset);
 
         let mut stream = resp.bytes_stream();
+        let mut retry_stream = false;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            file.write_all(&chunk)?;
-            pb.inc(chunk.len() as u64);
+            match chunk {
+                Ok(bytes) => {
+                    file.write_all(&bytes)?;
+                    pb.inc(bytes.len() as u64);
+                }
+                Err(_) if attempt < 3 => {
+                    retry_stream = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         file.flush()?;
         drop(file);
         pb.finish_and_clear();
+        if retry_stream {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
+            continue;
+        }
         break;
     }
 
