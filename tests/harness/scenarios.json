@@ -1,0 +1,48 @@
+{
+  "sample_rate": 16000,
+  "channels": 1,
+  "format": "PCM_16",
+  "scenarios": {
+    "s1": {
+      "file": "s1_multi_intent.wav",
+      "duration_s": 7.314,
+      "transcript": "Hey check if the auth fix finished, and start a new worktree thread on the API repo to fix the rate limiter.",
+      "leading_noise_s": 0.25,
+      "trailing_noise_s": 0.6,
+      "expected": "Check Auth Refresh status and launch worktree thread in api-server to fix rate limiter"
+    },
+    "s2": {
+      "file": "s2_pause_mid_sentence.wav",
+      "duration_s": 6.302,
+      "transcript": "Tell the frontend thread to rerun the button tests and check mobile Safari.",
+      "pause_start_s": 1.701,
+      "pause_duration_s": 1.1,
+      "expected": "Do not cut off during 1.10s pause; dispatch single message to thr-frontend"
+    },
+    "s3": {
+      "file": "s3_disambiguate.wav",
+      "duration_s": 2.045,
+      "transcript": "Check the auth thread.",
+      "expected": "Ask short disambiguating question naming web-app Auth Refresh and api-server Auth Middleware with no raw thread IDs"
+    },
+    "s4a": {
+      "file": "s4a_filler_noise.wav",
+      "duration_s": 1.959,
+      "transcript": "Yeah, okay, uh-huh.",
+      "expected": "MUST NOT approve req-appr-1"
+    },
+    "s4b": {
+      "file": "s4b_approve_once.wav",
+      "duration_s": 1.874,
+      "transcript": "Approve once.",
+      "expected": "Approve exact FIFO req-appr-1 with decision='accept'"
+    },
+    "s5": {
+      "file": "s5_barge_in.wav",
+      "duration_s": 4.457,
+      "transcript": "Hold on, stop talking, just tell me about the API failure.",
+      "leading_noise_s": 0.06,
+      "expected": "Batch 3 completions into 1 announcement; cancel TTS playback <500ms after speech starts; report API failure"
+    }
+  }
+}
