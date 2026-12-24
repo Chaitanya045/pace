@@ -10,6 +10,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -37,6 +38,151 @@ fn pcm16_slice_to_le_bytes(samples: &[i16]) -> Vec<u8> {
         out.extend_from_slice(&s.to_le_bytes());
     }
     out
+}
+
+/// Detailed STT transcription result carrying provider confidence, hallucination,
+/// and diarization metadata for downstream pre-dispatch DDSD gating.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct SttTranscript {
+    pub text: String,
+    pub latency_ms: f64,
+    pub cost_usd: f64,
+    pub confidence: Option<f32>,
+    pub min_word_confidence: Option<f32>,
+    pub no_speech_prob: Option<f32>,
+    pub avg_logprob: Option<f32>,
+    pub speaker_count: Option<u8>,
+}
+
+#[allow(dead_code)]
+impl SttTranscript {
+    pub fn simple(text: String, latency_ms: f64, cost_usd: f64) -> Self {
+        Self {
+            text,
+            latency_ms,
+            cost_usd,
+            ..Default::default()
+        }
+    }
+}
+
+fn extract_words_stats(words: Option<&Vec<Value>>) -> (Option<f32>, Option<u8>) {
+    let Some(words) = words else {
+        return (None, None);
+    };
+    let mut min_conf: Option<f32> = None;
+    let mut speakers: HashSet<String> = HashSet::new();
+    for w in words {
+        if let Some(c) = w["confidence"].as_f64() {
+            let cf = c as f32;
+            min_conf = Some(match min_conf {
+                Some(prev) => prev.min(cf),
+                None => cf,
+            });
+        }
+        if let Some(sp) = w.get("speaker") {
+            if let Some(id) = sp.as_i64() {
+                speakers.insert(id.to_string());
+            } else if let Some(s) = sp.as_str()
+                && !s.is_empty()
+            {
+                speakers.insert(s.to_string());
+            }
+        }
+    }
+    let speaker_count = if speakers.is_empty() {
+        None
+    } else {
+        Some(speakers.len().min(u8::MAX as usize) as u8)
+    };
+    (min_conf, speaker_count)
+}
+
+fn extract_segments_whisper_stats(body: &Value) -> (Option<f32>, Option<f32>) {
+    let mut no_speech_sum = 0.0f64;
+    let mut no_speech_cnt = 0usize;
+    let mut logprob_sum = 0.0f64;
+    let mut logprob_cnt = 0usize;
+
+    if let Some(segments) = body["segments"].as_array() {
+        for seg in segments {
+            if let Some(v) = seg["no_speech_prob"].as_f64() {
+                no_speech_sum += v;
+                no_speech_cnt += 1;
+            }
+            if let Some(v) = seg["avg_logprob"].as_f64() {
+                logprob_sum += v;
+                logprob_cnt += 1;
+            }
+        }
+    }
+
+    let no_speech_prob = if no_speech_cnt > 0 {
+        Some((no_speech_sum / no_speech_cnt as f64) as f32)
+    } else {
+        body["no_speech_prob"].as_f64().map(|v| v as f32)
+    };
+    let avg_logprob = if logprob_cnt > 0 {
+        Some((logprob_sum / logprob_cnt as f64) as f32)
+    } else {
+        body["avg_logprob"].as_f64().map(|v| v as f32)
+    };
+
+    (no_speech_prob, avg_logprob)
+}
+
+/// Pure parser for Groq Whisper STT responses (`verbose_json` or plain `{"text": ...}` sim JSON).
+/// Returns `(text, mean_no_speech_prob, mean_avg_logprob)`.
+pub fn parse_groq_metadata(body: &Value) -> (String, Option<f32>, Option<f32>) {
+    let text = body["text"].as_str().unwrap_or("").trim().to_string();
+    let (no_speech_prob, avg_logprob) = extract_segments_whisper_stats(body);
+    (text, no_speech_prob, avg_logprob)
+}
+
+/// Pure parser for OpenRouter `/audio/transcriptions` responses (`verbose_json` or plain JSON).
+pub fn parse_openrouter_metadata(body: &Value, latency_ms: f64) -> SttTranscript {
+    let text = body["text"].as_str().unwrap_or("").trim().to_string();
+    let cost_usd = body["usage"]["cost"].as_f64().unwrap_or(0.0);
+    let confidence = body["confidence"]
+        .as_f64()
+        .or_else(|| {
+            body.pointer("/results/channels/0/alternatives/0/confidence")
+                .and_then(|v| v.as_f64())
+        })
+        .map(|v| v as f32);
+    let words = body["words"].as_array().or_else(|| {
+        body.pointer("/results/channels/0/alternatives/0/words")
+            .and_then(|v| v.as_array())
+    });
+    let (min_word_confidence, speaker_count) = extract_words_stats(words);
+    let (no_speech_prob, avg_logprob) = extract_segments_whisper_stats(body);
+
+    SttTranscript {
+        text,
+        latency_ms,
+        cost_usd,
+        confidence,
+        min_word_confidence,
+        no_speech_prob,
+        avg_logprob,
+        speaker_count,
+    }
+}
+
+/// Pure parser for Deepgram HTTP `/v1/listen` (`results.channels[0].alternatives[0]`)
+/// and WebSocket `Results` (`channel.alternatives[0]`) responses.
+/// Returns `(transcript, confidence, min_word_confidence, speaker_count)`.
+pub fn parse_deepgram_metadata(body: &Value) -> (String, Option<f32>, Option<f32>, Option<u8>) {
+    let alt = if body.pointer("/results/channels/0/alternatives/0").is_some() {
+        &body["results"]["channels"][0]["alternatives"][0]
+    } else {
+        &body["channel"]["alternatives"][0]
+    };
+    let text = alt["transcript"].as_str().unwrap_or("").trim().to_string();
+    let confidence = alt["confidence"].as_f64().map(|v| v as f32);
+    let (min_word_confidence, speaker_count) = extract_words_stats(alt["words"].as_array());
+    (text, confidence, min_word_confidence, speaker_count)
 }
 
 /// Cloud STT client supporting Groq Whisper, Deepgram Nova-3 (`en-IN` + `keyterm` + `mip_opt_out`),
@@ -119,6 +265,18 @@ impl CloudSttClient {
         hotwords: &[String],
         sim_transcript_hint: Option<&str>,
     ) -> Result<(String, f64, f64)> {
+        let res = self
+            .transcribe_detailed(pcm16, hotwords, sim_transcript_hint)
+            .await?;
+        Ok((res.text, res.latency_ms, res.cost_usd))
+    }
+
+    pub async fn transcribe_detailed(
+        &self,
+        pcm16: &[i16],
+        hotwords: &[String],
+        sim_transcript_hint: Option<&str>,
+    ) -> Result<SttTranscript> {
         let t0 = Instant::now();
         let wav = encode_wav_pcm16(pcm16, SAMPLE_RATE);
         let fallback_sec = pcm16.len() as f64 / SAMPLE_RATE as f64;
@@ -144,7 +302,7 @@ impl CloudSttClient {
                         "language",
                         self.language.clone().unwrap_or_else(|| "en".to_string()),
                     )
-                    .text("response_format", "json")
+                    .text("response_format", "verbose_json")
                     .text("temperature", "0");
                 if !prompt_vocab.is_empty() {
                     form = form.text("prompt", prompt_vocab);
@@ -162,7 +320,7 @@ impl CloudSttClient {
                     req = req.bearer_auth(key);
                 }
                 let body: Value = req.send().await?.error_for_status()?.json().await?;
-                let text = body["text"].as_str().unwrap_or("").trim().to_string();
+                let (text, no_speech_prob, avg_logprob) = parse_groq_metadata(&body);
                 let audio_sec = body["duration"]
                     .as_f64()
                     .or_else(|| body["audio_seconds"].as_f64())
@@ -174,7 +332,14 @@ impl CloudSttClient {
                 };
                 // Groq bills a 10-second minimum per transcription request.
                 let cost_usd = (audio_sec.max(10.0) / 3600.0) * rate_per_hr;
-                Ok((text, t0.elapsed().as_secs_f64() * 1000.0, cost_usd))
+                Ok(SttTranscript {
+                    text,
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    cost_usd,
+                    no_speech_prob,
+                    avg_logprob,
+                    ..Default::default()
+                })
             }
             "openrouter" => {
                 let (url, is_sim) = if let Some(base) = &self.sim_base_url {
@@ -194,6 +359,9 @@ impl CloudSttClient {
                             .mime_str("audio/wav")?,
                     )
                     .text("model", self.model.clone());
+                if !is_sim {
+                    form = form.text("response_format", "verbose_json");
+                }
                 if let Some(lang) = &self.language {
                     form = form.text("language", lang.clone());
                 }
@@ -219,9 +387,10 @@ impl CloudSttClient {
                     req = req.bearer_auth(key);
                 }
                 let body: Value = req.send().await?.error_for_status()?.json().await?;
-                let text = body["text"].as_str().unwrap_or("").trim().to_string();
-                let cost_usd = body["usage"]["cost"].as_f64().unwrap_or(0.0);
-                Ok((text, t0.elapsed().as_secs_f64() * 1000.0, cost_usd))
+                Ok(parse_openrouter_metadata(
+                    &body,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                ))
             }
             "opencode-go" => {
                 let (url, is_sim) = if let Some(base) = &self.sim_base_url {
@@ -287,7 +456,11 @@ impl CloudSttClient {
                     .trim()
                     .to_string();
                 // Covered by OpenCode Go subscription allowance.
-                Ok((text, t0.elapsed().as_secs_f64() * 1000.0, 0.0))
+                Ok(SttTranscript::simple(
+                    text,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    0.0,
+                ))
             }
             "deepgram" | "deepgram-flux" | "deepgram-ws" => {
                 let is_nova3 = self.model.starts_with("nova-3");
@@ -336,17 +509,23 @@ impl CloudSttClient {
                 }
 
                 let body: Value = req.send().await?.error_for_status()?.json().await?;
-                let text = body["results"]["channels"][0]["alternatives"][0]["transcript"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
+                let (text, confidence, min_word_confidence, speaker_count) =
+                    parse_deepgram_metadata(&body);
                 let audio_sec = body["metadata"]["duration"]
                     .as_f64()
                     .or_else(|| body["audio_seconds"].as_f64())
                     .unwrap_or(fallback_sec);
                 let rate_per_min = 0.0048 + if has_keyterms { 0.0013 } else { 0.0 };
                 let cost_usd = (audio_sec / 60.0) * rate_per_min;
-                Ok((text, t0.elapsed().as_secs_f64() * 1000.0, cost_usd))
+                Ok(SttTranscript {
+                    text,
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    cost_usd,
+                    confidence,
+                    min_word_confidence,
+                    speaker_count,
+                    ..Default::default()
+                })
             }
             "mistral" => {
                 let (url, is_sim) = if let Some(base) = &self.sim_base_url {
@@ -382,7 +561,11 @@ impl CloudSttClient {
                 let text = body["text"].as_str().unwrap_or("").trim().to_string();
                 let audio_sec = body["usage"]["seconds"].as_f64().unwrap_or(fallback_sec);
                 let cost_usd = (audio_sec / 60.0) * 0.0035;
-                Ok((text, t0.elapsed().as_secs_f64() * 1000.0, cost_usd))
+                Ok(SttTranscript::simple(
+                    text,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    cost_usd,
+                ))
             }
             other => bail!(
                 "Unsupported cloud STT provider '{other}': expected groq|deepgram|deepgram-flux|deepgram-ws|openrouter|opencode-go|mistral"
@@ -673,10 +856,7 @@ impl DeepgramNova3WsClient {
                 && let Ok(v) = serde_json::from_str::<Value>(&txt)
                 && v["type"].as_str() == Some("Results")
             {
-                let tx = v["channel"]["alternatives"][0]["transcript"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
+                let (tx, _, _, _) = parse_deepgram_metadata(&v);
                 return Ok((tx, t_eos.elapsed().as_secs_f64() * 1000.0));
             }
         }
@@ -1444,5 +1624,117 @@ mod tests {
         assert_eq!(tx, "Check auth");
         nova.close().await;
         server.await.unwrap();
+    }
+
+    #[test]
+    fn groq_verbose_json_and_plain_sim_metadata_extraction() {
+        let verbose = json!({
+            "text": "  Check the auth thread  ",
+            "duration": 2.4,
+            "segments": [
+                {"id": 0, "no_speech_prob": 0.10, "avg_logprob": -0.20},
+                {"id": 1, "no_speech_prob": 0.30, "avg_logprob": -0.40}
+            ]
+        });
+        let (text, nsp, lp) = parse_groq_metadata(&verbose);
+        assert_eq!(text, "Check the auth thread");
+        assert!((nsp.unwrap() - 0.20).abs() < 1e-5);
+        assert!((lp.unwrap() - (-0.30)).abs() < 1e-5);
+
+        let plain_sim = json!({ "text": "Approve once" });
+        let (sim_text, sim_nsp, sim_lp) = parse_groq_metadata(&plain_sim);
+        assert_eq!(sim_text, "Approve once");
+        assert!(sim_nsp.is_none());
+        assert!(sim_lp.is_none());
+    }
+
+    #[test]
+    fn openrouter_verbose_json_and_plain_sim_metadata_extraction() {
+        let verbose = json!({
+            "text": "Run the CI build",
+            "confidence": 0.94,
+            "usage": { "cost": 0.00018 },
+            "words": [
+                {"word": "Run", "confidence": 0.97, "speaker": 0},
+                {"word": "the", "confidence": 0.92, "speaker": 0},
+                {"word": "CI", "confidence": 0.81, "speaker": 1},
+                {"word": "build", "confidence": 0.95, "speaker": 0}
+            ]
+        });
+        let parsed = parse_openrouter_metadata(&verbose, 145.0);
+        assert_eq!(parsed.text, "Run the CI build");
+        assert!((parsed.latency_ms - 145.0).abs() < 1e-6);
+        assert!((parsed.cost_usd - 0.00018).abs() < 1e-8);
+        assert!((parsed.confidence.unwrap() - 0.94).abs() < 1e-5);
+        assert!((parsed.min_word_confidence.unwrap() - 0.81).abs() < 1e-5);
+        assert_eq!(parsed.speaker_count, Some(2));
+        assert!(parsed.no_speech_prob.is_none());
+        assert!(parsed.avg_logprob.is_none());
+
+        let plain_sim = json!({ "text": "List threads" });
+        let sim = parse_openrouter_metadata(&plain_sim, 12.0);
+        assert_eq!(sim.text, "List threads");
+        assert_eq!(sim.cost_usd, 0.0);
+        assert!(sim.confidence.is_none());
+        assert!(sim.min_word_confidence.is_none());
+        assert!(sim.speaker_count.is_none());
+    }
+
+    #[test]
+    fn direct_deepgram_http_and_ws_metadata_extraction() {
+        let http_body = json!({
+            "metadata": { "duration": 1.8 },
+            "results": {
+                "channels": [{
+                    "alternatives": [{
+                        "transcript": "Check the frontend build",
+                        "confidence": 0.96,
+                        "words": [
+                            {"word": "check", "confidence": 0.99, "speaker": 0},
+                            {"word": "the", "confidence": 0.88, "speaker": 0},
+                            {"word": "frontend", "confidence": 0.77, "speaker": 1},
+                            {"word": "build", "confidence": 0.93, "speaker": 2}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let (text, conf, min_wc, spk) = parse_deepgram_metadata(&http_body);
+        assert_eq!(text, "Check the frontend build");
+        assert!((conf.unwrap() - 0.96).abs() < 1e-5);
+        assert!((min_wc.unwrap() - 0.77).abs() < 1e-5);
+        assert_eq!(spk, Some(3));
+
+        let ws_body = json!({
+            "type": "Results",
+            "channel": {
+                "alternatives": [{
+                    "transcript": "Approve once",
+                    "confidence": 0.91,
+                    "words": [
+                        {"word": "approve", "confidence": 0.95},
+                        {"word": "once", "confidence": 0.87}
+                    ]
+                }]
+            }
+        });
+        let (ws_text, ws_conf, ws_min, ws_spk) = parse_deepgram_metadata(&ws_body);
+        assert_eq!(ws_text, "Approve once");
+        assert!((ws_conf.unwrap() - 0.91).abs() < 1e-5);
+        assert!((ws_min.unwrap() - 0.87).abs() < 1e-5);
+        assert!(ws_spk.is_none());
+
+        let minimal = json!({
+            "results": {
+                "channels": [{
+                    "alternatives": [{ "transcript": "Hello" }]
+                }]
+            }
+        });
+        let (min_text, min_conf, min_w, min_s) = parse_deepgram_metadata(&minimal);
+        assert_eq!(min_text, "Hello");
+        assert!(min_conf.is_none());
+        assert!(min_w.is_none());
+        assert!(min_s.is_none());
     }
 }

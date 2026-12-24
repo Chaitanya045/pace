@@ -299,10 +299,24 @@ impl DuckAndVerifyGuard {
     }
 
     pub fn on_playout_signal(&mut self, vad_prob: f32, rms: f32, frame_ms: usize) -> BargeInAction {
+        self.on_playout_signal_adaptive(vad_prob, rms, 0.0, frame_ms)
+    }
+
+    /// Ambient-adaptive barge-in guard using `effective_rms_floor = self.rms_floor.max(noise_floor_rms * 2.5)`
+    /// so elevated walking/street noise floors do not trigger false TTS ducking or hard stops.
+    #[allow(dead_code)] // Consumed in Wave 3 playout loop
+    pub fn on_playout_signal_adaptive(
+        &mut self,
+        vad_prob: f32,
+        rms: f32,
+        noise_floor_rms: f32,
+        frame_ms: usize,
+    ) -> BargeInAction {
         if self.stopped {
             return BargeInAction::None;
         }
-        let active_voice = vad_prob >= self.vad_prob_floor && rms >= self.rms_floor;
+        let effective_rms_floor = self.rms_floor.max(noise_floor_rms.max(0.0) * 2.5);
+        let active_voice = vad_prob >= self.vad_prob_floor && rms >= effective_rms_floor;
         if active_voice {
             self.speech_ms += frame_ms;
             self.silence_since_duck_ms = 0;
@@ -384,5 +398,34 @@ mod tests {
             }
         }
         assert!(saw_stop);
+    }
+
+    #[test]
+    fn adaptive_playout_guard_suppresses_elevated_ambient_floor_but_passes_loud_speech() {
+        let mut g = DuckAndVerifyGuard::default();
+        // Elevated street noise floor: 0.020 RMS -> effective_rms_floor = 0.050 (> default 0.015).
+        let noise_floor_rms = 0.020;
+
+        // Moderate 0.035 RMS (above static 0.015, below adaptive 0.050) must NOT duck or stop.
+        for _ in 0..15 {
+            assert_eq!(
+                g.on_playout_signal_adaptive(0.88, 0.035, noise_floor_rms, 30),
+                BargeInAction::None
+            );
+        }
+        assert!(!g.is_ducked());
+
+        // Loud close-mic speech (0.080 RMS >= 0.050) triggers Duck at 180 ms and HardStop at 300 ms.
+        let mut saw_duck = false;
+        let mut saw_stop = false;
+        for _ in 0..10 {
+            match g.on_playout_signal_adaptive(0.88, 0.080, noise_floor_rms, 30) {
+                BargeInAction::Duck { volume_pct: 12 } => saw_duck = true,
+                BargeInAction::HardStop => saw_stop = true,
+                _ => {}
+            }
+        }
+        assert!(saw_duck, "loud speech above adaptive floor should duck");
+        assert!(saw_stop, "sustained loud speech should trigger HardStop");
     }
 }
