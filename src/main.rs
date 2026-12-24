@@ -451,9 +451,11 @@ async fn run_start(
                                         }
                                     }
                                     let samples_i16: Vec<i16> = raw_f32
-                                        .chunks_exact(4)
-                                        .map(|c| {
-                                            let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| {
+                                            let f = f32::from_le_bytes(c);
                                             (f * 32_767.0).clamp(-32_768.0, 32_767.0) as i16
                                         })
                                         .collect();

@@ -318,10 +318,9 @@ impl PcmPipeWriter {
                 return 0;
             }
         }
-        let chunks = slice.chunks_exact(2);
-        let rem = chunks.remainder();
-        for pair in chunks {
-            let s = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32_768.0;
+        let (chunks, rem) = slice.as_chunks::<2>();
+        for &pair in chunks {
+            let s = i16::from_le_bytes(pair) as f32 / 32_768.0;
             st.buf.extend(s.to_le_bytes());
             samples_pushed += 1;
         }
@@ -681,8 +680,8 @@ mod tests {
                 if n == 0 {
                     break;
                 }
-                for c in buf[..n].chunks_exact(4) {
-                    out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                for &c in buf[..n].as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(c));
                 }
             }
             out
