@@ -128,13 +128,18 @@ impl CloudSttClient {
                     (format!("{ep}/chat/completions"), false)
                 };
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+                let lang_name = self
+                    .language
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("English");
+                let base_sys = format!(
+                    "Transcribe the user's speech verbatim in {lang_name} using plain text with no commentary or quotes. If the audio contains only silence, breathing, clicks, or background noise with no clear intelligible speech, output an empty string."
+                );
                 let sys = if prompt_vocab.is_empty() {
-                    "Transcribe the user's speech verbatim in plain text with no commentary."
-                        .to_string()
+                    base_sys
                 } else {
-                    format!(
-                        "Transcribe the user's speech verbatim in plain text with no commentary. Known project and thread vocabulary: {prompt_vocab}"
-                    )
+                    format!("{base_sys} Known project and thread vocabulary: {prompt_vocab}")
                 };
                 let mut req = self
                     .client

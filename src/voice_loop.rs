@@ -122,6 +122,7 @@ pub async fn run_voice_pipeline(
     let mut captured: Vec<i16> = Vec::new();
     let mut speech_started = false;
     let mut in_speech = false;
+    let mut consec_speech_frames = 0u8;
     let mut silence_ms = 0usize;
     let mut last_speech_end = 0usize;
     let mut probed = false;
@@ -143,6 +144,7 @@ pub async fn run_voice_pipeline(
                 captured.clear();
                 speech_started = false;
                 in_speech = false;
+                consec_speech_frames = 0;
                 silence_ms = 0;
                 last_speech_end = 0;
                 probed = false;
@@ -243,13 +245,19 @@ pub async fn run_voice_pipeline(
                     let Ok(prob) = vad.process_frame_30ms(&frame) else {
                         continue;
                     };
-                    let is_speech = if in_speech { prob >= 0.30 } else { prob >= 0.45 };
+                    let is_speech = if in_speech { prob >= 0.35 } else { prob >= 0.55 };
                     if !speech_started {
                         pre_roll.push_back(frame);
                         if pre_roll.len() > 7 {
                             pre_roll.pop_front();
                         }
                         if is_speech {
+                            consec_speech_frames = consec_speech_frames.saturating_add(1);
+                        } else {
+                            consec_speech_frames = 0;
+                        }
+                        if consec_speech_frames >= 2 {
+                            consec_speech_frames = 0;
                             if verbose {
                                 eprintln!("[pace] VAD speech start (prob={prob:.2})");
                             }
@@ -311,6 +319,14 @@ pub async fn run_voice_pipeline(
                                         "[pace] VAD speech end ({dur_ms} ms audio, rms={rms:.4}, peak={peak})"
                                     );
                                 }
+                                if rms < 0.008 {
+                                    if verbose {
+                                        eprintln!(
+                                            "[pace] ignored low-energy noise (dur={dur_ms} ms, rms={rms:.4}, peak={peak})"
+                                        );
+                                    }
+                                    continue;
+                                }
 
                                 let uses_gem = matches!(stt, LiveStt::GeminiLiveBypass);
                                 let hotwords = if hotwords_enabled {
@@ -323,11 +339,17 @@ pub async fn run_voice_pipeline(
                                     Some(String::new())
                                 } else {
                                     match stt.transcribe(&utt, &hotwords).await {
-                                        Ok(t) if !t.trim().is_empty() => {
+                                        Ok(t) if is_intelligible_speech_transcript(&t) => {
                                             if verbose {
                                                 eprintln!("[pace] STT done in {:.1} ms", t_stt.elapsed().as_secs_f64() * 1000.0);
                                             }
                                             Some(t)
+                                        }
+                                        Ok(t) if !t.trim().is_empty() => {
+                                            if verbose {
+                                                eprintln!("[pace] ignored non-speech transcript: {t:?}");
+                                            }
+                                            None
                                         }
                                         Ok(_) => {
                                             if verbose {
@@ -336,7 +358,7 @@ pub async fn run_voice_pipeline(
                                                     t_stt.elapsed().as_secs_f64() * 1000.0
                                                 );
                                             }
-                                            if dur_ms >= 800 && peak >= 300 {
+                                            if dur_ms >= 900 && rms >= 0.015 {
                                                 let msg = "Sorry, I didn't catch that.";
                                                 let tok = shutdown.child_token();
                                                 if let Ok(wav) = tts.synthesize_wav(msg, tok.clone()).await
@@ -406,5 +428,24 @@ pub async fn run_voice_pipeline(
                 }
             }
         }
+    }
+}
+
+pub fn is_intelligible_speech_transcript(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_non_ascii_and_punctuation_hallucinations() {
+        assert!(is_intelligible_speech_transcript("Hello."));
+        assert!(is_intelligible_speech_transcript("List threads"));
+        assert!(!is_intelligible_speech_transcript("嗯。"));
+        assert!(!is_intelligible_speech_transcript("嗯嗯"));
+        assert!(!is_intelligible_speech_transcript("..."));
+        assert!(!is_intelligible_speech_transcript("   "));
     }
 }

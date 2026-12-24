@@ -32,7 +32,7 @@ use serenity::{
 #[cfg(feature = "discord-dave")]
 use songbird::{
     Config as SongbirdConfig, CoreEvent, Event, EventContext, EventHandler as VoiceEventHandler,
-    SerenityInit,
+    SerenityInit, TrackEvent,
     driver::{DecodeConfig, DecodeMode, MixMode},
     events::context_data::VoiceTick,
     input::{Input, RawAdapter, core::io::ReadOnlySource},
@@ -805,6 +805,22 @@ pub async fn serve_discord_daemon(
                             let mut handler = call_lock.lock().await;
                             handler.play_only_input(input)
                         };
+                        let _ = track_handle.add_event(
+                            Event::Track(TrackEvent::Error),
+                            TrackPlayoutLogger {
+                                label: "error",
+                                verbose: true,
+                            },
+                        );
+                        if verbose {
+                            let _ = track_handle.add_event(
+                                Event::Track(TrackEvent::Playable),
+                                TrackPlayoutLogger {
+                                    label: "playable",
+                                    verbose,
+                                },
+                            );
+                        }
                         if let Some(prev) = active_track_out.lock().await.replace(track_handle.clone()) {
                             let _ = prev.stop();
                         }
@@ -827,7 +843,7 @@ pub async fn serve_discord_daemon(
         // Safe default on songbird 0.6.1 (avoids mono PLC bug #321).
         .decode_mode(DecodeMode::Decode(DecodeConfig::default()))
         .playout_buffer_length(NonZeroU8::new(3).unwrap())
-        .mix_mode(MixMode::Mono);
+        .mix_mode(MixMode::Stereo);
 
     let handler = PaceDiscordHandler {
         cfg,
@@ -860,6 +876,29 @@ pub async fn serve_discord_daemon(
     ingress_task.abort();
     egress_task.abort();
     res
+}
+
+#[cfg(feature = "discord-dave")]
+struct TrackPlayoutLogger {
+    label: &'static str,
+    verbose: bool,
+}
+
+#[cfg(feature = "discord-dave")]
+#[serenity::async_trait]
+impl VoiceEventHandler for TrackPlayoutLogger {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if self.verbose {
+            if let EventContext::Track(states) = ctx {
+                for (state, _) in *states {
+                    eprintln!("[pace:discord] track {}: {:?}", self.label, state.playing);
+                }
+            } else {
+                eprintln!("[pace:discord] track {}", self.label);
+            }
+        }
+        None
+    }
 }
 
 #[cfg(feature = "discord-dave")]
@@ -994,5 +1033,36 @@ mod tests {
         }
         assert!(produced > 0);
         assert!(produced <= 4 * 320);
+    }
+
+    #[cfg(feature = "discord-dave")]
+    #[tokio::test]
+    async fn raw_adapter_input_promotes_and_decodes_with_songbird_registry() {
+        let mut f32_bytes = Vec::with_capacity(480 * 4);
+        for i in 0..480 {
+            let s = ((i as f32) * 0.05).sin() * 0.25;
+            f32_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let source = ReadOnlySource::new(Cursor::new(f32_bytes));
+        let input: Input = RawAdapter::new(source, 24_000, 1).into();
+        let playable = input
+            .make_playable_async(
+                songbird::input::codecs::get_codec_registry(),
+                songbird::input::codecs::get_probe(),
+            )
+            .await
+            .expect("RawAdapter PCM input must promote with symphonia/pcm");
+        let Input::Live(mut live, _) = playable else {
+            panic!("Expected Input::Live");
+        };
+        let parsed = live
+            .parsed_mut()
+            .expect("Expected parsed RawAdapter stream");
+        let pkt = parsed.format.next_packet().expect("Expected PCM packet");
+        let decoded = parsed
+            .decoder
+            .decode(&pkt)
+            .expect("PCM f32le packet must decode cleanly");
+        assert!(decoded.frames() > 0);
     }
 }
