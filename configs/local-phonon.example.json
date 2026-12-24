@@ -27,7 +27,7 @@
     "title": "PACE Voice"
   },
   "approval_policy": "notify-only",
-  "ack_policy": "earcon",
+  "ack_policy": "none",
   "transport": { "mode": "discord" },
   "discord": {
     "bot_token_env": "DISCORD_BOT_TOKEN",

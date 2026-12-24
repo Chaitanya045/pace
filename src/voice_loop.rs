@@ -1069,6 +1069,9 @@ async fn run_turn_worker(
     let mut earcon_armed = ack_policy == AckPolicy::Earcon;
     let earcon_timer = tokio::time::sleep(Duration::from_millis(EARCON_SILENCE_DELAY_MS));
     tokio::pin!(earcon_timer);
+    let mut flush_armed = false;
+    let clause_flush_timer = tokio::time::sleep(Duration::from_millis(200));
+    tokio::pin!(clause_flush_timer);
 
     let mut final_reply = String::new();
     loop {
@@ -1079,20 +1082,42 @@ async fn run_turn_worker(
                 earcon_armed = false;
                 let _ = earcon_tx.send(());
             }
+            _ = &mut clause_flush_timer, if flush_armed && chunker.has_pending() => {
+                flush_armed = false;
+                if let Some(tail) = chunker.flush_if_sentence_end() {
+                    let _ = clause_tx.send(tail);
+                }
+            }
             ev = ev_rx.recv() => {
                 match ev {
                     Ok(ConversationEvent::TextDelta {
                         turn_gen,
                         phase,
                         chunk,
+                        done,
                     }) if turn_gen == expected_gen => {
                         if matches!(phase.as_str(), "reasoning" | "proposed_plan") {
                             continue;
                         }
                         got_first_delta = true;
                         earcon_armed = false;
-                        for clause in chunker.push_delta(&chunk) {
-                            let _ = clause_tx.send(clause);
+                        if !chunk.is_empty() {
+                            for clause in chunker.push_delta(&chunk) {
+                                let _ = clause_tx.send(clause);
+                            }
+                        }
+                        if done {
+                            flush_armed = false;
+                            if let Some(tail) = chunker.finish() {
+                                let _ = clause_tx.send(tail);
+                            }
+                        } else if chunker.has_pending() {
+                            flush_armed = true;
+                            clause_flush_timer
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + Duration::from_millis(200));
+                        } else {
+                            flush_armed = false;
                         }
                     }
                     Ok(ConversationEvent::TurnComplete {

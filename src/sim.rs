@@ -479,14 +479,20 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
                     turn_gen,
                     phase,
                     chunk,
+                    done,
                 } if turn_gen == expected_gen => {
                     if matches!(phase.as_str(), "reasoning" | "proposed_plan")
                         || contains_leaked_reasoning(&chunk)
                     {
                         *spoke_reasoning = true;
                     }
-                    for clause in chunker.push_delta(&chunk) {
-                        let _ = clause_tx.send(clause);
+                    if !chunk.is_empty() {
+                        for clause in chunker.push_delta(&chunk) {
+                            let _ = clause_tx.send(clause);
+                        }
+                    }
+                    if done && let Some(tail) = chunker.finish() {
+                        let _ = clause_tx.send(tail);
                     }
                 }
                 ConversationEvent::TurnComplete {

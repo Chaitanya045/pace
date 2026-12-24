@@ -132,9 +132,9 @@ impl FromStr for ApprovalPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AckPolicy {
-    #[default]
     Earcon,
     ReflexAck,
+    #[default]
     None,
 }
 
@@ -194,6 +194,7 @@ pub enum ConversationEvent {
         turn_gen: u64,
         phase: String,
         chunk: String,
+        done: bool,
     },
     TurnComplete {
         turn_gen: u64,

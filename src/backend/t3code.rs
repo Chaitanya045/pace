@@ -820,6 +820,8 @@ impl ThreadStreamFilter {
                                 .filter(|x| !x.is_empty())
                                 .map(str::to_string);
 
+                            let was_streaming =
+                                self.messages.get(id).map(|m| m.streaming).unwrap_or(false);
                             let prev_emitted = self
                                 .messages
                                 .get(id)
@@ -844,18 +846,27 @@ impl ThreadStreamFilter {
                                 },
                             );
 
-                            if !streaming
+                            let eligible = !streaming
                                 && role == "assistant"
-                                && !text.is_empty()
-                                && !prev_emitted
                                 && !self.suppressed
                                 && !self.historical_ids.contains(id)
                                 && !self.spoken_message_ids.contains(id)
                                 && !self.blocked_ids.contains(id)
                                 && !(self.min_sequence > 0 && seq <= self.min_sequence)
                                 && !matches!(phase.as_str(), "reasoning" | "proposed_plan")
-                                && !(suppress_commentary && phase == "commentary")
-                            {
+                                && !(suppress_commentary && phase == "commentary");
+
+                            if eligible && was_streaming && prev_emitted {
+                                self.spoken_message_ids.insert(id.to_string());
+                                self.last_spoken_message_id = Some(id.to_string());
+                                return ThreadFilterEvent::SpeakDelta {
+                                    phase,
+                                    chunk: String::new(),
+                                    done: true,
+                                };
+                            }
+
+                            if eligible && !text.is_empty() && !prev_emitted {
                                 self.spoken_message_ids.insert(id.to_string());
                                 self.last_spoken_message_id = Some(id.to_string());
                                 if !self.current_turn_text.is_empty() {
@@ -1754,11 +1765,12 @@ impl ConversationBackend for T3CoordinatorBackend {
                         (flt.apply(&item, suppress_comm), flt.turn_gen)
                     };
                     match ev {
-                        ThreadFilterEvent::SpeakDelta { phase, chunk, .. } => {
+                        ThreadFilterEvent::SpeakDelta { phase, chunk, done } => {
                             let _ = events_t.send(ConversationEvent::TextDelta {
                                 turn_gen,
                                 phase,
                                 chunk,
+                                done,
                             });
                         }
                         ThreadFilterEvent::RunEnded { full_text, .. } => {
@@ -2553,5 +2565,83 @@ mod tests {
             parse_hydrated_approval_from_projection(&proj, "thr-1", "Build", "pace", "req-direct");
         assert_eq!(appr.prompt, "cargo test");
         assert!(appr.voice_eligible);
+    }
+
+    #[test]
+    fn message_updated_finalizes_streamed_pre_tool_message_with_done_delta() {
+        let mut f = ThreadStreamFilter::default();
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 1,
+                "event": {
+                    "type": "message.updated",
+                    "payload": { "id": "m-prog", "role": "assistant", "text": "", "streaming": true }
+                }
+            }),
+            false,
+        );
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 2,
+                    "target": "message",
+                    "id": "m-prog",
+                    "offset": 0,
+                    "chunk": "Checking your Skydive thread now.",
+                    "done": false
+                }),
+                false
+            ),
+            ThreadFilterEvent::SpeakDelta {
+                phase: "final_answer".into(),
+                chunk: "Checking your Skydive thread now.".into(),
+                done: false
+            }
+        );
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "event",
+                    "sequence": 3,
+                    "event": {
+                        "type": "message.updated",
+                        "payload": {
+                            "id": "m-prog",
+                            "role": "assistant",
+                            "text": "Checking your Skydive thread now.",
+                            "streaming": false
+                        }
+                    }
+                }),
+                false
+            ),
+            ThreadFilterEvent::SpeakDelta {
+                phase: "final_answer".into(),
+                chunk: String::new(),
+                done: true
+            }
+        );
+        // Repeated finalization must be deduped.
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "event",
+                    "sequence": 4,
+                    "event": {
+                        "type": "message.updated",
+                        "payload": {
+                            "id": "m-prog",
+                            "role": "assistant",
+                            "text": "Checking your Skydive thread now.",
+                            "streaming": false
+                        }
+                    }
+                }),
+                false
+            ),
+            ThreadFilterEvent::None
+        );
     }
 }

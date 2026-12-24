@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(cfg.speech.tts.mode, "local");
         assert_eq!(cfg.effective_speech_mode(), "hybrid");
         assert_eq!(cfg.approval_policy, ApprovalPolicy::NotifyOnly);
-        assert_eq!(cfg.ack_policy, AckPolicy::Earcon);
+        assert_eq!(cfg.ack_policy, AckPolicy::None);
         assert_eq!(cfg.coordinator.title, "PACE Voice");
         assert_eq!(cfg.backends.len(), 1);
         assert_eq!(cfg.backends[0].id, "t3code");

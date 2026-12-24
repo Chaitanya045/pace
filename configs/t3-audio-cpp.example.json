@@ -18,7 +18,7 @@
     "title": "PACE Voice"
   },
   "approval_policy": "notify-only",
-  "ack_policy": "earcon",
+  "ack_policy": "none",
   "transport": { "mode": "sip" },
   "sip": {
     "bind_addr": "127.0.0.1:5060",

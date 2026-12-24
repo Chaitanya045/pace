@@ -12,7 +12,7 @@ PACE v0.4.0 removes the custom LLM brain and extra LLM API keys. T3 Code's coord
 - Stream filtering (`ThreadStreamFilter`) with UTF-16 offset validation that blocks `plan`, `reasoning`, and `proposed_plan` from speech output and suppresses stale deltas on barge-in.
 - Five speech presets covering local ONNX and Pocket TTS, local Phonon 31M Q8, hybrid Deepgram STT, featherweight cloud speech, and T3 `audio.cpp`.
 - Two-mode `ApprovalPolicy` (`notify-only` default, opt-in `voice-strict`) with `orchestration.getThreadProjection` command hydration and automatic `notify-only` downgrade for commands over 160 characters.
-- Configurable `AckPolicy` (`earcon` default, opt-in `reflex-ack`, and `none`).
+- Configurable `AckPolicy` (`none` default so the coordinator agent narrates what it is doing directly, plus opt-in `earcon` and `reflex-ack`).
 
 ## Quickstart
 
@@ -103,9 +103,9 @@ The host-side classifier intercepts approval utterances before the coordinator t
 
 ### Acknowledgment policy (`ack_policy`)
 
-- `earcon` (default): Plays a cached 90 ms warm earcon if the coordinator stays silent for 350 ms after turn commit.
+- `none` (default): No canned chime or filler. The coordinator thread itself emits a brief, specific spoken sentence describing what it is doing before calling tools, and PACE flushes that sentence to TTS immediately.
+- `earcon` (opt-in via `--ack-policy earcon` or config): Plays a cached 90 ms warm earcon if the coordinator stays silent for 350 ms after turn commit.
 - `reflex-ack` (opt-in via `--ack-policy reflex-ack` or config): Speaks a short local acknowledgment immediately for substantive requests, prepends `[Already told user: "..."]` to the coordinator turn, and suppresses coordinator `commentary` deltas so you do not hear duplicate progress cues. Skips greetings, stop words, pending approvals, and barge-in pivots.
-- `none` (`--ack-policy none`): Stays silent until the coordinator emits speech.
 
 ## Safety rules
 

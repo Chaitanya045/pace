@@ -43,6 +43,22 @@ impl SmartClauseChunker {
         }
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.buf.trim().is_empty()
+    }
+
+    pub fn flush_if_sentence_end(&mut self) -> Option<String> {
+        let trimmed = self.buf.trim_end();
+        let (idx, last) = trimmed.char_indices().next_back()?;
+        if !matches!(last, '.' | '?' | '!' | ':') {
+            return None;
+        }
+        if last == '.' && is_guarded_period(trimmed, idx) {
+            return None;
+        }
+        self.finish()
+    }
+
     fn try_extract_clause(&mut self) -> Option<String> {
         let is_first = self.clause_idx == 0;
         let min_strong_words = if is_first { 2 } else { 4 };
@@ -215,5 +231,21 @@ mod tests {
         let out = c.push_delta(text);
         assert_eq!(out.len(), 1);
         assert!(out[0].ends_with("suite"));
+    }
+
+    #[test]
+    fn chunker_flushes_sentence_end_without_trailing_space() {
+        let mut c = SmartClauseChunker::new();
+        assert!(c.push_delta("Checking your Skydive thread now.").is_empty());
+        assert!(c.has_pending());
+        assert_eq!(
+            c.flush_if_sentence_end().as_deref(),
+            Some("Checking your Skydive thread now.")
+        );
+        assert!(!c.has_pending());
+
+        let mut abbr = SmartClauseChunker::new();
+        assert!(abbr.push_delta("Dr.").is_empty());
+        assert!(abbr.flush_if_sentence_end().is_none());
     }
 }
