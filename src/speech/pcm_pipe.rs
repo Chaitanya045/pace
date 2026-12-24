@@ -758,32 +758,33 @@ mod tests {
                 .flat_map(|i| (((i * 29) % 10_000) as i16).to_le_bytes())
                 .collect();
             assert!(writer.push_pcm16_le(&pcm16));
+            let audio_pkt = format.next_packet().unwrap();
+            assert!(!audio_pkt.buf().is_empty());
 
-            // Cancel EOF in <25 ms.
+            // Cancel EOF within latency bound without racing spawned thread startup.
             let w_cancel = writer.clone();
             let jh = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(2));
+                let t_cancel = Instant::now();
                 w_cancel.cancel_and_wake();
+                t_cancel
             });
-            let t_eof = Instant::now();
-            let mut saw_eof = false;
-            for _ in 0..8 {
-                match format.next_packet() {
-                    Ok(_) => continue,
-                    Err(_) => {
-                        saw_eof = true;
-                        break;
-                    }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut eof_at = None;
+            while Instant::now() < deadline {
+                if format.next_packet().is_err() {
+                    eof_at = Some(Instant::now());
+                    break;
                 }
             }
-            let eof_ms = t_eof.elapsed().as_secs_f64() * 1000.0;
-            let _ = jh.join();
+            let t_cancel = jh.join().unwrap();
             let max_eof_ms = if cfg!(target_os = "macos") {
                 100.0
             } else {
                 25.0
             };
-            assert!(saw_eof, "expected EOF after cancel for {sr} Hz");
+            let eof_at = eof_at.unwrap_or_else(|| panic!("expected EOF after cancel for {sr} Hz"));
+            let eof_ms = eof_at.saturating_duration_since(t_cancel).as_secs_f64() * 1000.0;
             assert!(
                 eof_ms < max_eof_ms,
                 "cancel EOF took {eof_ms:.2} ms at {sr} Hz (limit {max_eof_ms:.0} ms)"
