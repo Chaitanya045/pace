@@ -20,6 +20,7 @@ pub struct Project {
 /// from `orchestration.getThreadProjection`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingRuntimeRequest {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub kind: String,
@@ -37,8 +38,11 @@ pub struct PendingRuntimeRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisibleMessage {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub role: String,
+    #[serde(default)]
     pub text: String,
     #[serde(rename = "updatedAt", default)]
     pub updated_at: Option<String>,
@@ -49,6 +53,7 @@ pub struct ThreadInfo {
     pub id: String,
     #[serde(rename = "projectId", default)]
     pub project_id: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub branch: Option<String>,

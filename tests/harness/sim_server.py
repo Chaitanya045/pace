@@ -766,6 +766,15 @@ def create_app(strict_ack: bool = True) -> web.Application:
         return web.json_response({"ticket": tkt, "expiresAt": int(time.time()) + 60})
 
     async def ws_handler(req: web.Request) -> web.WebSocketResponse:
+        if req.query.get("orchestrationProtocol") != "2":
+            return web.json_response(
+                {
+                    "code": "orchestration_protocol_incompatible",
+                    "message": "Update this client to one that supports orchestration protocol 2.",
+                    "orchestrationProtocolVersion": 2,
+                },
+                status=426,
+            )
         tkt = req.query.get("wsTicket", "")
         if tkt:
             if tkt not in state.tickets:

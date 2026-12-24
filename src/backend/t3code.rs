@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use uuid::Uuid;
 
 pub const DEFAULT_COORDINATOR_TITLE: &str = "PACE Voice";
@@ -268,13 +269,21 @@ pub fn pick_model_selection_from_server_config(cfg_val: &Value) -> Option<Value>
         return Some(sel);
     }
     let providers = cfg_val.get("providers").and_then(Value::as_array)?;
-    for prov in providers {
-        if prov.get("enabled").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        if prov.get("availability").and_then(Value::as_str) == Some("unavailable") {
-            continue;
-        }
+    let ready: Vec<&Value> = providers
+        .iter()
+        .filter(|prov| {
+            prov.get("enabled").and_then(Value::as_bool) == Some(true)
+                && prov.get("availability").and_then(Value::as_str) != Some("unavailable")
+                && !matches!(
+                    prov.get("status").and_then(Value::as_str),
+                    Some("error" | "unavailable")
+                )
+                && prov.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
+        })
+        .collect();
+
+    // Pass 1: prefer the first ready authenticated provider declaring a default model.
+    for prov in &ready {
         let Some(inst_id) = prov
             .get("instanceId")
             .and_then(Value::as_str)
@@ -286,7 +295,7 @@ pub fn pick_model_selection_from_server_config(cfg_val: &Value) -> Option<Value>
         let Some(models) = prov.get("models").and_then(Value::as_array) else {
             continue;
         };
-        let chosen = models
+        if let Some(slug) = models
             .iter()
             .find(|m| {
                 m.get("isDefault").and_then(Value::as_bool) == Some(true)
@@ -294,14 +303,37 @@ pub fn pick_model_selection_from_server_config(cfg_val: &Value) -> Option<Value>
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.trim().is_empty())
             })
-            .or_else(|| {
-                models.iter().find(|m| {
-                    m.get("slug")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                })
-            });
-        if let Some(slug) = chosen
+            .and_then(|m| m.get("slug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            return Some(json!({
+                "instanceId": inst_id,
+                "model": slug
+            }));
+        }
+    }
+
+    // Pass 2: fall back to the first ready authenticated provider's first model.
+    for prov in &ready {
+        let Some(inst_id) = prov
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(models) = prov.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        if let Some(slug) = models
+            .iter()
+            .find(|m| {
+                m.get("slug")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
             .and_then(|m| m.get("slug"))
             .and_then(Value::as_str)
             .map(str::trim)
@@ -380,8 +412,8 @@ impl T3WsClient {
             .or_else(|| base.strip_prefix("http://").map(|r| format!("ws://{r}")))
             .unwrap_or_else(|| format!("ws://{base}"));
         let ws_url = match &ticket {
-            Some(t) => format!("{ws_base}/ws?wsTicket={t}"),
-            None => format!("{ws_base}/ws"),
+            Some(t) => format!("{ws_base}/ws?wsTicket={t}&orchestrationProtocol=2"),
+            None => format!("{ws_base}/ws?orchestrationProtocol=2"),
         };
 
         let mut req = ws_url.as_str().into_client_request()?;
@@ -393,7 +425,10 @@ impl T3WsClient {
         }
 
         let ws_redacted = format!("{ws_base}/ws");
-        let (ws_stream, _) = connect_async(req)
+        let ws_cfg = WebSocketConfig::default()
+            .max_message_size(Some(128 << 20))
+            .max_frame_size(Some(64 << 20));
+        let (ws_stream, _) = connect_async_with_config(req, Some(ws_cfg), false)
             .await
             .with_context(|| format!("Failed to connect T3 Code WS at {ws_redacted}"))?;
 
@@ -1252,12 +1287,34 @@ fn apply_shell_item(
             if let Some(seq) = snap.get("snapshotSequence").and_then(Value::as_u64) {
                 shell_seq.store(seq, Ordering::Relaxed);
             }
-            let projects: Vec<Project> =
-                serde_json::from_value(snap.get("projects").cloned().unwrap_or_else(|| json!([])))
-                    .unwrap_or_default();
-            let threads: Vec<ThreadInfo> =
-                serde_json::from_value(snap.get("threads").cloned().unwrap_or_else(|| json!([])))
-                    .unwrap_or_default();
+            let projects: Vec<Project> = snap
+                .get("projects")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| serde_json::from_value::<Project>(v.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let threads: Vec<ThreadInfo> = snap
+                .get("threads")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| serde_json::from_value::<ThreadInfo>(v.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_partial_repo_update = item.get("resolvedRepositoryIdentityRoots").is_some();
+            if is_partial_repo_update {
+                for project in projects {
+                    reg.apply_event(ShellEvent::ProjectUpdated { project });
+                }
+                for t in threads {
+                    let _ = apply_thread_update(t, reg, coordinator_id);
+                }
+                return ShellItemAction::None;
+            }
             let mut new_approvals = Vec::new();
             for t in &threads {
                 if coordinator_id != Some(t.id.as_str())
@@ -2309,20 +2366,73 @@ mod tests {
                     "models": [{ "slug": "bad-model-2", "isDefault": true }]
                 },
                 {
-                    "instanceId": "codex",
+                    "instanceId": "claudeAgent",
                     "enabled": true,
-                    "availability": "available",
+                    "status": "error",
+                    "auth": { "status": "unauthenticated" },
+                    "models": [{ "slug": "claude-opus-5-6", "isDefault": true }]
+                },
+                {
+                    "instanceId": "opencode",
+                    "enabled": true,
+                    "status": "ready",
+                    "auth": { "status": "authenticated" },
+                    "models": [{ "slug": "opencode/big-pickle" }]
+                },
+                {
+                    "instanceId": "antigravity",
+                    "enabled": true,
+                    "status": "ready",
+                    "auth": { "status": "authenticated" },
                     "models": [
-                        { "slug": "first-model" },
-                        { "slug": "default-model", "isDefault": true }
+                        { "slug": "gemini-4-carbon" },
+                        { "slug": "gemini-4-neon", "isDefault": true }
                     ]
                 }
             ]
         });
         assert_eq!(
             pick_model_selection_from_server_config(&providers_only).unwrap(),
-            json!({ "instanceId": "codex", "model": "default-model" })
+            json!({ "instanceId": "antigravity", "model": "gemini-4-neon" })
         );
+    }
+
+    #[test]
+    fn partial_repo_identity_snapshot_never_clears_existing_threads() {
+        let mut reg = SessionRegistry::new(0);
+        let seq = AtomicU64::new(0);
+        let full = json!({
+            "kind": "snapshot",
+            "snapshot": {
+                "snapshotSequence": 10,
+                "projects": [{ "id": "p1", "title": "Main" }],
+                "threads": [
+                    { "id": "t1", "projectId": "p1", "title": "Keep Me", "status": "idle" }
+                ]
+            }
+        });
+        assert!(matches!(
+            apply_shell_item(&full, &mut reg, &seq, None),
+            ShellItemAction::Snapshot { .. }
+        ));
+        assert_eq!(reg.threads.len(), 1);
+        assert_eq!(reg.projects.len(), 1);
+
+        let partial = json!({
+            "kind": "snapshot",
+            "resolvedRepositoryIdentityRoots": ["/tmp/repo"],
+            "snapshot": {
+                "snapshotSequence": 10,
+                "projects": [{ "id": "p1", "title": "Main Updated" }],
+                "threads": []
+            }
+        });
+        assert!(matches!(
+            apply_shell_item(&partial, &mut reg, &seq, None),
+            ShellItemAction::None
+        ));
+        assert_eq!(reg.threads.len(), 1);
+        assert_eq!(reg.projects["p1"].title, "Main Updated");
     }
 
     #[test]

@@ -10,7 +10,7 @@ const MAX_RECENT_NOTICES: usize = 5;
 const RECENT_NOTICE_TTL: Duration = Duration::from_secs(300);
 
 static SAFE_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:%-]{0,511}$").unwrap());
 static ALWAYS_BAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\b(?:approve|allow|accept|confirm)\s+(?:always|all|forever|every|for\s+session)\b|\b(?:acceptalways|accept_always|acceptforsession|accept_for_session|allowalways|allow_always)\b",
@@ -552,8 +552,12 @@ mod tests {
     #[test]
     fn id_validator_blocks_flag_injection() {
         assert!(validate_id("threadId", "thr-web-auth").is_ok());
+        let urn = "runtime-request:provider:codex:provider-turn:provider-turn%3Aprovider%3Acodex%3Anative-turn%3A01a12edd-0a3a-7882-836e-61bde231c9c5:native-request:async%3Acall_6fe9b2c2692744c29cba7f69c96443b5:37016915-1c66-487b-8440-8f9e911a1828";
+        assert_eq!(urn.len(), 228);
+        assert!(validate_id("requestId", urn).is_ok());
         assert!(validate_id("threadId", "--inject-flag").is_err());
         assert!(validate_id("threadId", "../etc").is_err());
+        assert!(validate_id("threadId", "foo bar").is_err());
     }
 
     #[test]
