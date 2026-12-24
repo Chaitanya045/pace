@@ -1,4 +1,8 @@
+pub mod chunker;
 pub mod cloud;
+pub mod moonshine_v2;
+pub mod normalizer;
+pub mod pcm_pipe;
 pub mod stt;
 pub mod t3_audio_cpp;
 pub mod tts;
@@ -88,6 +92,27 @@ pub fn load_session(model_path: &Path, intra_threads: usize) -> Result<Session> 
     builder
         .commit_from_file(model_path)
         .map_err(|e| anyhow!("Failed to load ONNX model {}: {e}", model_path.display()))
+}
+
+pub fn load_ort_flatbuffer_session(model_path: &Path, intra_threads: usize) -> Result<Session> {
+    let env = ORT_ENV
+        .get()
+        .ok_or_else(|| anyhow!("ORT environment not initialized"))?;
+    let mut builder = Session::builder(env)
+        .map_err(|e| anyhow!("Session::builder failed: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level2)
+        .map_err(|e| anyhow!("with_optimization_level failed: {e}"))?
+        .with_intra_threads(intra_threads)
+        .map_err(|e| anyhow!("with_intra_threads failed: {e}"))?
+        .with_memory_pattern(false)
+        .map_err(|e| anyhow!("with_memory_pattern failed: {e}"))?
+        .with_config_entry("session.load_model_format", "ORT")
+        .map_err(|e| anyhow!("session.load_model_format failed: {e}"))?
+        .with_config_entry("session.disable_prepacking", "1")
+        .map_err(|e| anyhow!("session.disable_prepacking failed: {e}"))?;
+    builder
+        .commit_from_file(model_path)
+        .map_err(|e| anyhow!("Failed to load ORT model {}: {e}", model_path.display()))
 }
 
 pub fn read_process_peak_rss_mb(pid: u32) -> f64 {

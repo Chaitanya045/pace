@@ -139,6 +139,8 @@ pub struct BrainConfig {
     pub model: Option<String>,
     #[serde(default)]
     pub endpoint: Option<String>,
+    #[serde(default)]
+    pub zdr: Option<bool>,
 }
 
 impl Default for BrainConfig {
@@ -148,6 +150,7 @@ impl Default for BrainConfig {
             provider: default_det_router(),
             model: None,
             endpoint: None,
+            zdr: None,
         }
     }
 }
@@ -312,19 +315,19 @@ fn default_fast_commit_ms() -> usize {
     600
 }
 fn default_walking_hold_ms() -> usize {
-    1500
+    1450
 }
 fn default_probe_ms() -> usize {
-    300
+    240
 }
 fn default_moonshine() -> String {
-    "moonshine".to_string()
+    "moonshine-v2-small".to_string()
 }
 fn default_pocket() -> String {
     "pocket".to_string()
 }
 fn default_pocket_lang() -> String {
-    "english_18m_refl_2026-10".to_string()
+    "english_2026-10_wer_rl".to_string()
 }
 fn default_t3_voice_url() -> String {
     "http://127.0.0.1:3773".to_string()
@@ -404,7 +407,8 @@ pub fn stt_api_key_env(provider: &str) -> &'static str {
     match provider {
         "groq" => "GROQ_API_KEY",
         "opencode-go" => "OPENCODE_API_KEY",
-        "deepgram" => "DEEPGRAM_API_KEY",
+        "deepgram" | "deepgram-flux" | "deepgram-ws" => "DEEPGRAM_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
         "mistral" => "MISTRAL_API_KEY",
         "openai" => "OPENAI_API_KEY",
         _ => "GROQ_API_KEY",
@@ -413,8 +417,9 @@ pub fn stt_api_key_env(provider: &str) -> &'static str {
 
 pub fn tts_api_key_env(provider: &str) -> &'static str {
     match provider {
-        "deepgram" => "DEEPGRAM_API_KEY",
-        "inworld" => "INWORLD_API_KEY",
+        "deepgram" | "deepgram-ws" => "DEEPGRAM_API_KEY",
+        "inworld" | "inworld-ws" => "INWORLD_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
         "fish" => "FISH_API_KEY",
         "openai" => "OPENAI_API_KEY",
         "groq" => "GROQ_API_KEY",
@@ -526,6 +531,8 @@ impl AppConfig {
                     cfg.speech.stt.provider.as_str(),
                     "moonshine"
                         | "moonshine-tiny"
+                        | "moonshine-v2"
+                        | "moonshine-v2-small"
                         | "parakeet"
                         | "parakeet-v2"
                         | "cohere"
@@ -534,12 +541,14 @@ impl AppConfig {
                 ) {
                     cfg.speech.stt.provider = "groq".to_string();
                 }
-                if cfg.speech.tts.provider == "pocket" || cfg.speech.tts.provider == "t3-audio-cpp"
-                {
+                if matches!(
+                    cfg.speech.tts.provider.as_str(),
+                    "pocket" | "phonon" | "phonon-31m" | "t3-audio-cpp"
+                ) {
                     cfg.speech.tts.provider = "deepgram".to_string();
                 }
             } else {
-                cfg.speech.stt.provider = "moonshine".to_string();
+                cfg.speech.stt.provider = "moonshine-v2-small".to_string();
                 cfg.speech.tts.provider = "pocket".to_string();
             }
         }
@@ -577,6 +586,8 @@ impl AppConfig {
                     cfg.speech.stt.provider.as_str(),
                     "moonshine"
                         | "moonshine-tiny"
+                        | "moonshine-v2"
+                        | "moonshine-v2-small"
                         | "parakeet"
                         | "parakeet-v2"
                         | "cohere"
@@ -585,7 +596,12 @@ impl AppConfig {
             {
                 cfg.speech.stt.provider = "groq".to_string();
             }
-            if cfg.speech.tts.mode == "cloud" && cfg.speech.tts.provider == "pocket" {
+            if cfg.speech.tts.mode == "cloud"
+                && matches!(
+                    cfg.speech.tts.provider.as_str(),
+                    "pocket" | "phonon" | "phonon-31m"
+                )
+            {
                 cfg.speech.tts.provider = "deepgram".to_string();
             }
             if cfg.brain.mode == "cloud" && cfg.brain.provider == "deterministic-router" {
@@ -733,6 +749,7 @@ impl AppConfig {
             match self.speech.stt.provider.as_str() {
                 "parakeet" | "parakeet-v2" => "parakeet-tdt-0.6b-v2-int8".to_string(),
                 "cohere" | "cohere-nano" => "cohere-transcribe-2.0-nano-int8".to_string(),
+                "moonshine-v2" | "moonshine-v2-small" => "moonshine-v2-small-int8".to_string(),
                 "moonshine-v2-medium" => "moonshine-v2-medium-int8".to_string(),
                 "moonshine" | "moonshine-tiny" => "moonshine-tiny-int8".to_string(),
                 other => other.to_string(),
@@ -743,7 +760,13 @@ impl AppConfig {
         let tts = if self.uses_gemini_live_audio() {
             "gemini-live-audio-out".to_string()
         } else if self.speech.tts.mode == "local" {
-            "pocket-tts-v4-18m-q8".to_string()
+            match self.speech.tts.provider.as_str() {
+                "phonon" | "phonon-31m" => "phonon-31m-en-q8".to_string(),
+                _ if self.speech.pocket_language.contains("wer_rl") => {
+                    "pocket-tts-v4-100m-wer-rl-q8".to_string()
+                }
+                _ => "pocket-tts-v4-18m-q8".to_string(),
+            }
         } else {
             format!("cloud-{}", self.speech.tts.provider)
         };
@@ -838,6 +861,11 @@ mod tests {
         assert_eq!(brain_api_key_env("opencode-go"), "OPENCODE_API_KEY");
         assert_eq!(brain_api_key_env("groq"), "GROQ_API_KEY");
         assert_eq!(brain_api_key_env("gemini-live"), "GEMINI_API_KEY");
+        assert_eq!(brain_api_key_env("openrouter"), "OPENROUTER_API_KEY");
+        assert_eq!(stt_api_key_env("deepgram-flux"), "DEEPGRAM_API_KEY");
+        assert_eq!(stt_api_key_env("openrouter"), "OPENROUTER_API_KEY");
+        assert_eq!(tts_api_key_env("openrouter"), "OPENROUTER_API_KEY");
+        assert_eq!(tts_api_key_env("inworld-ws"), "INWORLD_API_KEY");
     }
 
     #[cfg(unix)]

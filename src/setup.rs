@@ -107,39 +107,49 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
     } else if interactive {
         cliclack::select("Step 2/5: Choose your Speech + Brain stack:")
             .item(
+                "featherweight-cloud",
+                "Featherweight Cloud (~75 MB RAM)",
+                "Deepgram Flux WS + OpenRouter DeepSeek v4.1 Flash + Inworld TTS-2 WS",
+            )
+            .item(
+                "hybrid-openrouter",
+                "Hybrid OpenRouter (<120 MB RAM, 1 key)",
+                "Deepgram Flux WS or OpenRouter STT + DeepSeek v4.1 Flash + OpenRouter /audio/speech",
+            )
+            .item(
                 "hybrid-opencode-go",
-                "Hybrid OpenCode Go",
-                "OpenCode Go brain + mimo-v2.6-flash audio STT + Local Pocket TTS (1 key)",
+                "Hybrid OpenCode Go (1 subscription key)",
+                "Moonshine v2 Small local STT + OpenCode Go deepseek-v4.1-flash-fast + Pocket wer_rl",
+            )
+            .item(
+                "local-phonon",
+                "Local Phonon 31M + OpenRouter (~$0.001/walk)",
+                "Moonshine v2 Small INT8 + OpenRouter DeepSeek + Phonon 31M Q8 (AVX2+FMA)",
+            )
+            .item(
+                "local-pocket",
+                "100% Local Pocket wer_rl ($0 offline)",
+                "Moonshine v2 Small INT8 + deterministic router + Pocket 100M wer_rl (michael)",
+            )
+            .item(
+                "gemini-live",
+                "Gemini Live 1 Persistent S2S (~81 MB RAM)",
+                "1 WebSocket session, VAD-gated uplink, ApprovalEgressHold safety",
             )
             .item(
                 "hybrid-groq",
-                "Hybrid Groq (Recommended free tier)",
-                "Groq Whisper Large v3 Turbo + gpt-oss-20b + Local Pocket TTS (1 key, ~145 MB)",
-            )
-            .item(
-                "hybrid-deepgram",
-                "Hybrid Deepgram + Groq",
-                "Deepgram Nova-3 en-IN + keyterms + Groq LLM + Local Pocket TTS",
-            )
-            .item(
-                "local-lightweight",
-                "100% Local Lightweight ($0 offline)",
-                "Parakeet TDT v2 INT8 (TurboBias) + deterministic router + Pocket TTS",
+                "Hybrid Groq (free tier)",
+                "Groq Whisper Large v3 Turbo + gpt-oss-20b + Local Pocket wer_rl",
             )
             .item(
                 "local-smart",
                 "100% Local Smart ($0 offline)",
-                "Parakeet TDT v2 INT8 + Ollama qwen3:1.7b + Pocket TTS",
-            )
-            .item(
-                "cloud",
-                "Full Cloud",
-                "Deepgram Nova-3 + Groq gpt-oss-20b + Deepgram Aura-2",
+                "Parakeet TDT v2 INT8 + Ollama qwen3:1.7b + Pocket 100M wer_rl",
             )
             .interact()?
             .to_string()
     } else {
-        "hybrid-groq".to_string()
+        "hybrid-opencode-go".to_string()
     };
     apply_preset(&mut cfg, &preset)?;
 
@@ -388,17 +398,89 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
 }
 
 pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
+    cfg.speech.turn.probe_ms = 240;
+    cfg.speech.turn.fast_commit_ms = 600;
+    cfg.speech.turn.walking_hold_ms = 1450;
     match preset {
+        "featherweight-cloud" => {
+            cfg.speech.backend = "cloud".to_string();
+            cfg.speech.stt.mode = "cloud".to_string();
+            cfg.speech.stt.provider = "deepgram".to_string();
+            cfg.speech.stt.model = Some("nova-3".to_string());
+            cfg.speech.stt.language = Some("en-IN".to_string());
+            cfg.speech.tts.mode = "cloud".to_string();
+            cfg.speech.tts.provider = "inworld-ws".to_string();
+            cfg.speech.tts.model = Some("inworld-tts-2-flash".to_string());
+            cfg.speech.tts.voice = Some("Dennis".to_string());
+            cfg.brain.mode = "cloud".to_string();
+            cfg.brain.provider = "openrouter".to_string();
+            cfg.brain.model = Some("deepseek/deepseek-v4.1-flash-1214".to_string());
+            cfg.brain.zdr = Some(true);
+        }
+        "hybrid-openrouter" => {
+            cfg.speech.backend = "cloud".to_string();
+            cfg.speech.stt.mode = "cloud".to_string();
+            cfg.speech.stt.provider = "openrouter".to_string();
+            cfg.speech.stt.model = Some("openai/whisper-large-v3-turbo".to_string());
+            cfg.speech.stt.language = Some("en".to_string());
+            cfg.speech.tts.mode = "cloud".to_string();
+            cfg.speech.tts.provider = "openrouter".to_string();
+            cfg.speech.tts.model = Some("inworld/inworld-tts-2-flash".to_string());
+            cfg.speech.tts.voice = Some("Dennis".to_string());
+            cfg.brain.mode = "cloud".to_string();
+            cfg.brain.provider = "openrouter".to_string();
+            cfg.brain.model = Some("deepseek/deepseek-v4.1-flash-1214".to_string());
+            cfg.brain.zdr = Some(true);
+        }
         "hybrid-opencode-go" => {
             cfg.speech.backend = "auto".to_string();
-            cfg.speech.stt.mode = "cloud".to_string();
-            cfg.speech.stt.provider = "opencode-go".to_string();
-            cfg.speech.stt.model = Some("mimo-v2.6-flash".to_string());
+            cfg.speech.stt.mode = "local".to_string();
+            cfg.speech.stt.provider = "moonshine-v2-small".to_string();
+            cfg.speech.stt.model = None;
+            cfg.speech.stt.language = Some("en".to_string());
             cfg.speech.tts.mode = "local".to_string();
             cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.voice = Some("michael".to_string());
+            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
             cfg.brain.mode = "cloud".to_string();
             cfg.brain.provider = "opencode-go".to_string();
-            cfg.brain.model = Some("glm-5.3-flash".to_string());
+            cfg.brain.model = Some("deepseek-v4.1-flash-fast".to_string());
+        }
+        "local-phonon" => {
+            cfg.speech.backend = "auto".to_string();
+            cfg.speech.stt.mode = "local".to_string();
+            cfg.speech.stt.provider = "moonshine-v2-small".to_string();
+            cfg.speech.stt.language = Some("en".to_string());
+            cfg.speech.tts.mode = "local".to_string();
+            cfg.speech.tts.provider = "phonon".to_string();
+            cfg.speech.tts.voice = Some("Easton".to_string());
+            cfg.brain.mode = "cloud".to_string();
+            cfg.brain.provider = "openrouter".to_string();
+            cfg.brain.model = Some("deepseek/deepseek-v4.1-flash-1214".to_string());
+            cfg.brain.zdr = Some(true);
+        }
+        "local-pocket" => {
+            cfg.speech.backend = "local".to_string();
+            cfg.speech.stt.mode = "local".to_string();
+            cfg.speech.stt.provider = "moonshine-v2-small".to_string();
+            cfg.speech.stt.language = Some("en".to_string());
+            cfg.speech.tts.mode = "local".to_string();
+            cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.voice = Some("michael".to_string());
+            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
+            cfg.brain.mode = "local".to_string();
+            cfg.brain.provider = "deterministic-router".to_string();
+            cfg.brain.model = None;
+        }
+        "gemini-live" => {
+            cfg.speech.backend = "cloud".to_string();
+            cfg.speech.stt.mode = "cloud".to_string();
+            cfg.speech.stt.provider = "deepgram".to_string();
+            cfg.speech.tts.mode = "cloud".to_string();
+            cfg.speech.tts.provider = "deepgram-ws".to_string();
+            cfg.brain.mode = "cloud".to_string();
+            cfg.brain.provider = "gemini-live".to_string();
+            cfg.brain.model = Some("models/gemini-live-1".to_string());
         }
         "hybrid-groq" | "hybrid" => {
             cfg.speech.backend = "auto".to_string();
@@ -408,6 +490,8 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
             cfg.speech.stt.language = Some("en".to_string());
             cfg.speech.tts.mode = "local".to_string();
             cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.voice = Some("michael".to_string());
+            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
             cfg.brain.mode = "cloud".to_string();
             cfg.brain.provider = "groq".to_string();
             cfg.brain.model = Some("openai/gpt-oss-20b".to_string());
@@ -420,6 +504,8 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
             cfg.speech.stt.language = Some("en-IN".to_string());
             cfg.speech.tts.mode = "local".to_string();
             cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.voice = Some("michael".to_string());
+            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
             cfg.brain.mode = "cloud".to_string();
             cfg.brain.provider = "groq".to_string();
             cfg.brain.model = Some("openai/gpt-oss-20b".to_string());
@@ -430,6 +516,8 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
             cfg.speech.stt.provider = "parakeet-v2".to_string();
             cfg.speech.tts.mode = "local".to_string();
             cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.voice = Some("michael".to_string());
+            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
             cfg.brain.mode = "local".to_string();
             cfg.brain.provider = "deterministic-router".to_string();
             cfg.brain.model = None;
@@ -440,6 +528,8 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
             cfg.speech.stt.provider = "parakeet-v2".to_string();
             cfg.speech.tts.mode = "local".to_string();
             cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.voice = Some("michael".to_string());
+            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
             cfg.brain.mode = "local".to_string();
             cfg.brain.provider = "ollama".to_string();
             cfg.brain.model = Some("qwen3:1.7b".to_string());
@@ -451,14 +541,15 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
             cfg.speech.stt.model = Some("nova-3".to_string());
             cfg.speech.stt.language = Some("en-IN".to_string());
             cfg.speech.tts.mode = "cloud".to_string();
-            cfg.speech.tts.provider = "deepgram".to_string();
-            cfg.speech.tts.model = Some("aura-2-thalia-en".to_string());
+            cfg.speech.tts.provider = "deepgram-ws".to_string();
+            cfg.speech.tts.model = Some("aura-2-arcas-en".to_string());
             cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "groq".to_string();
-            cfg.brain.model = Some("openai/gpt-oss-20b".to_string());
+            cfg.brain.provider = "openrouter".to_string();
+            cfg.brain.model = Some("deepseek/deepseek-v4.1-flash-1214".to_string());
+            cfg.brain.zdr = Some(true);
         }
         other => bail!(
-            "Unknown preset '{other}': expected hybrid-opencode-go|hybrid-groq|hybrid-deepgram|local-lightweight|local-smart|cloud"
+            "Unknown preset '{other}': expected featherweight-cloud|hybrid-openrouter|hybrid-opencode-go|local-phonon|local-pocket|gemini-live|hybrid-groq|hybrid-deepgram|local-lightweight|local-smart|cloud"
         ),
     }
     Ok(())
@@ -471,21 +562,24 @@ async fn run_local_smoke_checks(cfg: &AppConfig, data_dir: &Path, interactive: b
         let _ = SileroVad::load(&data_dir.join("models/silero_vad.onnx"))?;
         let _ = SmartTurnDetector::load(
             &data_dir.join("models/smart-turn-v3.2-cpu.onnx"),
-            300,
+            240,
             600,
-            1500,
+            1450,
         )?;
         if interactive {
             cliclack::log::success("ONNX Runtime, Silero VAD v6.3, and Smart Turn v3.2 loaded ok")?;
         }
     }
-    if cfg.speech.tts.mode == "local" {
+    if cfg.speech.tts.mode == "local"
+        && !matches!(cfg.speech.tts.provider.as_str(), "phonon" | "phonon-31m")
+    {
         let bin = data_dir.join("bin/pocket-tts");
         if bin.is_file() {
             let srv = PocketTtsServer::start(
                 &bin,
                 &data_dir.join("models/hf-pocket-tts"),
                 &cfg.speech.pocket_language,
+                cfg.speech.tts.voice.as_deref(),
             )
             .await?;
             let res = srv
@@ -666,7 +760,7 @@ fn install_user_service(cfg_path: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(&dir)?;
         let unit = dir.join("pace.service");
         let body = format!(
-            "[Unit]\nDescription=PACE (Pocket Agent Control Engine) Voice Coordinator\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={} start --config {}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+            "[Unit]\nDescription=PACE (Pocket Agent Control Engine) Voice Coordinator\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironment=MALLOC_ARENA_MAX=2\nExecStart={} start --config {}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
             quote_systemd_arg(&exe_str)?,
             quote_systemd_arg(&cfg_str)?
         );
@@ -683,9 +777,29 @@ mod tests {
     fn preset_mapping_covers_opencode_go_groq_and_local() {
         let mut cfg = AppConfig::default();
         apply_preset(&mut cfg, "hybrid-opencode-go").unwrap();
-        assert_eq!(cfg.speech.stt.provider, "opencode-go");
+        assert_eq!(cfg.speech.stt.provider, "moonshine-v2-small");
         assert_eq!(cfg.brain.provider, "opencode-go");
+        assert_eq!(cfg.brain.model.as_deref(), Some("deepseek-v4.1-flash-fast"));
         assert_eq!(cfg.speech.tts.mode, "local");
+        assert_eq!(cfg.speech.tts.voice.as_deref(), Some("michael"));
+
+        apply_preset(&mut cfg, "featherweight-cloud").unwrap();
+        assert_eq!(cfg.brain.provider, "openrouter");
+        assert_eq!(cfg.speech.tts.provider, "inworld-ws");
+
+        apply_preset(&mut cfg, "hybrid-openrouter").unwrap();
+        assert_eq!(cfg.speech.stt.provider, "openrouter");
+        assert_eq!(cfg.speech.tts.provider, "openrouter");
+
+        apply_preset(&mut cfg, "local-phonon").unwrap();
+        assert_eq!(cfg.speech.tts.provider, "phonon");
+
+        apply_preset(&mut cfg, "local-pocket").unwrap();
+        assert_eq!(cfg.speech.stt.provider, "moonshine-v2-small");
+        assert_eq!(cfg.brain.provider, "deterministic-router");
+
+        apply_preset(&mut cfg, "gemini-live").unwrap();
+        assert_eq!(cfg.brain.provider, "gemini-live");
 
         apply_preset(&mut cfg, "hybrid-groq").unwrap();
         assert_eq!(cfg.speech.stt.provider, "groq");
@@ -701,7 +815,7 @@ mod tests {
         assert_eq!(cfg.brain.model.as_deref(), Some("qwen3:1.7b"));
 
         apply_preset(&mut cfg, "cloud").unwrap();
-        assert_eq!(cfg.speech.tts.provider, "deepgram");
+        assert_eq!(cfg.speech.tts.provider, "deepgram-ws");
     }
 
     #[test]

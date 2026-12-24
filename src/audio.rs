@@ -107,6 +107,20 @@ pub fn pcm16_to_f32(samples: &[i16]) -> Vec<f32> {
     samples.iter().map(|&s| s as f32 / 32768.0).collect()
 }
 
+pub fn pcm16_rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let f = s as f64 / 32_768.0;
+            f * f
+        })
+        .sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
 pub fn pcm16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(samples.len() * 2);
     for &s in samples {

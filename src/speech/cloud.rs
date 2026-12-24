@@ -1,19 +1,47 @@
 use crate::audio::{SAMPLE_RATE, encode_wav_pcm16};
 use crate::config::{
     PROD_DEEPGRAM_URL, PROD_FISH_URL, PROD_GROQ_URL, PROD_INWORLD_URL, PROD_MISTRAL_URL,
-    PROD_OPENAI_URL, PROD_OPENCODE_GO_URL,
+    PROD_OPENAI_URL, PROD_OPENCODE_GO_URL, PROD_OPENROUTER_URL,
 };
-use crate::speech::tts::TtsResult;
-use anyhow::{Context, Result, bail};
+use crate::speech::pcm_pipe::{PcmPipeWriter, StreamingWavUnpacker};
+use crate::speech::tts::{TtsResult, TtsStreamStats};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 use tokio_util::sync::CancellationToken;
 
+type WsConn = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn http_to_ws_url(http_url: &str) -> String {
+    if let Some(rest) = http_url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = http_url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        http_url.to_string()
+    }
+}
+
+#[allow(dead_code)]
+fn pcm16_slice_to_le_bytes(samples: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
 /// Cloud STT client supporting Groq Whisper, Deepgram Nova-3 (`en-IN` + `keyterm` + `mip_opt_out`),
-/// OpenCode Go (`mimo-v2.6-flash` audio input), Mistral Voxtral, and `--cloud-base-url` simulator.
+/// OpenRouter `/audio/transcriptions`, OpenCode Go (`mimo-v2.6-flash` audio input), Mistral Voxtral,
+/// and `--cloud-base-url` simulator.
 pub struct CloudSttClient {
     client: Client,
     provider: String,
@@ -38,7 +66,9 @@ impl CloudSttClient {
         let default_model = match provider.as_str() {
             "groq" => "whisper-large-v3-turbo",
             "opencode-go" => "mimo-v2.6-flash",
+            "openrouter" => "openai/whisper-large-v3-turbo",
             "mistral" => "voxtral-mini-transcribe-3.1",
+            "deepgram-flux" => "flux-general-en",
             _ => "nova-3",
         };
         Self {
@@ -54,6 +84,32 @@ impl CloudSttClient {
             api_key,
             sim_base_url: sim_base_url.map(|s| s.trim_end_matches('/').to_string()),
             session_id: format!("pace-{}", uuid::Uuid::new_v4().simple()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    #[allow(dead_code)]
+    pub fn is_flux_ws(&self) -> bool {
+        self.provider == "deepgram-flux"
+    }
+
+    #[allow(dead_code)]
+    pub fn is_deepgram_ws(&self) -> bool {
+        self.provider == "deepgram-ws"
+    }
+
+    #[allow(dead_code)]
+    pub fn ws_base_and_key(&self) -> (String, Option<&str>) {
+        if let Some(base) = &self.sim_base_url {
+            (http_to_ws_url(base), None)
+        } else {
+            let ep = self.endpoint.as_deref().unwrap_or(PROD_DEEPGRAM_URL);
+            let root = ep.strip_suffix("/v1").unwrap_or(ep);
+            (http_to_ws_url(root), self.api_key.as_deref())
         }
     }
 
@@ -118,6 +174,53 @@ impl CloudSttClient {
                 };
                 // Groq bills a 10-second minimum per transcription request.
                 let cost_usd = (audio_sec.max(10.0) / 3600.0) * rate_per_hr;
+                Ok((text, t0.elapsed().as_secs_f64() * 1000.0, cost_usd))
+            }
+            "openrouter" => {
+                let (url, is_sim) = if let Some(base) = &self.sim_base_url {
+                    (
+                        format!("{base}/cloud-sim/openrouter/audio/transcriptions"),
+                        true,
+                    )
+                } else {
+                    let ep = self.endpoint.as_deref().unwrap_or(PROD_OPENROUTER_URL);
+                    (format!("{ep}/audio/transcriptions"), false)
+                };
+                let mut form = multipart::Form::new()
+                    .part(
+                        "file",
+                        multipart::Part::bytes(wav)
+                            .file_name("turn.wav")
+                            .mime_str("audio/wav")?,
+                    )
+                    .text("model", self.model.clone());
+                if let Some(lang) = &self.language {
+                    form = form.text("language", lang.clone());
+                }
+                if !prompt_vocab.is_empty() {
+                    form = form.text("prompt", prompt_vocab);
+                }
+                let mut req = self
+                    .client
+                    .post(&url)
+                    .header("HTTP-Referer", "https://github.com/Chaitanya045/pace")
+                    .header("X-OpenRouter-Title", "PACE Voice Coordinator")
+                    .header("X-OpenRouter-Categories", "cli-agent,personal-agent")
+                    .multipart(form);
+                if is_sim {
+                    if let Some(hint) = sim_transcript_hint {
+                        req = req.header("X-Sim-Transcript", hint);
+                    }
+                } else {
+                    let key = self
+                        .api_key
+                        .as_deref()
+                        .context("Missing OPENROUTER_API_KEY for OpenRouter STT")?;
+                    req = req.bearer_auth(key);
+                }
+                let body: Value = req.send().await?.error_for_status()?.json().await?;
+                let text = body["text"].as_str().unwrap_or("").trim().to_string();
+                let cost_usd = body["usage"]["cost"].as_f64().unwrap_or(0.0);
                 Ok((text, t0.elapsed().as_secs_f64() * 1000.0, cost_usd))
             }
             "opencode-go" => {
@@ -186,7 +289,7 @@ impl CloudSttClient {
                 // Covered by OpenCode Go subscription allowance.
                 Ok((text, t0.elapsed().as_secs_f64() * 1000.0, 0.0))
             }
-            "deepgram" => {
+            "deepgram" | "deepgram-flux" | "deepgram-ws" => {
                 let is_nova3 = self.model.starts_with("nova-3");
                 let has_keyterms = is_nova3 && !hotwords.is_empty();
                 let (url, is_sim) = if let Some(base) = &self.sim_base_url {
@@ -282,13 +385,316 @@ impl CloudSttClient {
                 Ok((text, t0.elapsed().as_secs_f64() * 1000.0, cost_usd))
             }
             other => bail!(
-                "Unsupported cloud STT provider '{other}': expected groq|deepgram|opencode-go|mistral"
+                "Unsupported cloud STT provider '{other}': expected groq|deepgram|deepgram-flux|deepgram-ws|openrouter|opencode-go|mistral"
             ),
         }
     }
 }
 
-/// Cloud TTS client supporting Deepgram Aura-2, Inworld (`inworld-tts-2-flash`),
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum FluxEvent {
+    Connected,
+    ConfigureSuccess {
+        eot_threshold: f64,
+        eager_enabled: bool,
+    },
+    StartOfTurn {
+        turn_index: u64,
+    },
+    Update {
+        turn_index: u64,
+        transcript: String,
+    },
+    EagerEndOfTurn {
+        turn_index: u64,
+        transcript: String,
+    },
+    TurnResumed {
+        turn_index: u64,
+        transcript: String,
+    },
+    EndOfTurn {
+        turn_index: u64,
+        transcript: String,
+    },
+}
+
+/// Persistent Deepgram Flux `/v2/listen` WebSocket client supporting:
+/// - 80 ms PCM16 chunk streaming gated by local Silero VAD
+/// - JSON `KeepAlive` during idle silence ($0 idle billing)
+/// - Dynamic `Configure` (raises `eot_threshold=0.80` and disables `eager_eot_threshold` on approvals)
+/// - `EagerEndOfTurn` / `TurnResumed` / `EndOfTurn` events for safe read-only LLM prefill
+#[allow(dead_code)]
+pub struct DeepgramFluxClient {
+    ws: WsConn,
+    pub keepalives_sent: u64,
+    pub audio_chunks_sent: u64,
+    pub configure_updates_sent: u64,
+}
+
+#[allow(dead_code)]
+impl DeepgramFluxClient {
+    pub async fn connect(
+        ws_base: &str,
+        api_key: Option<&str>,
+        keyterms: &[String],
+        eot_threshold: f64,
+        eager_eot_threshold: Option<f64>,
+        is_sim: bool,
+    ) -> Result<Self> {
+        let path = if is_sim {
+            "/cloud-sim/deepgram/v2/listen"
+        } else {
+            "/v2/listen"
+        };
+        let mut url = format!(
+            "{}{}?model=flux-general-en&encoding=linear16&sample_rate={SAMPLE_RATE}&eot_threshold={eot_threshold:.2}&eot_timeout_ms=2800&mip_opt_out=true&redact_usage=true",
+            ws_base.trim_end_matches('/'),
+            path
+        );
+        if let Some(eager) = eager_eot_threshold {
+            url.push_str(&format!("&eager_eot_threshold={eager:.2}"));
+        }
+        for kt in keyterms.iter().take(40) {
+            url.push_str("&keyterm=");
+            url.push_str(&percent_encode(kt));
+        }
+        let mut req = url.clone().into_client_request()?;
+        if let Some(key) = api_key {
+            req.headers_mut().insert(
+                "Authorization",
+                reqwest::header::HeaderValue::from_str(&format!("Token {key}"))?,
+            );
+        }
+        let (mut ws, _) = connect_async(req)
+            .await
+            .with_context(|| format!("Failed to connect Deepgram Flux WS: {url}"))?;
+        if let Ok(Some(Ok(Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_secs(3), ws.next()).await
+        {
+            let _ = serde_json::from_str::<Value>(&txt);
+        }
+        Ok(Self {
+            ws,
+            keepalives_sent: 0,
+            audio_chunks_sent: 0,
+            configure_updates_sent: 0,
+        })
+    }
+
+    pub async fn configure(
+        &mut self,
+        pending_approval: bool,
+        keyterms: &[String],
+    ) -> Result<(f64, bool)> {
+        let payload = if pending_approval {
+            json!({
+                "type": "Configure",
+                "eot_threshold": 0.80,
+                "eager_eot_threshold": Value::Null,
+                "keyterms": keyterms,
+            })
+        } else {
+            json!({
+                "type": "Configure",
+                "eot_threshold": 0.75,
+                "eager_eot_threshold": 0.55,
+                "keyterms": keyterms,
+            })
+        };
+        self.ws
+            .send(Message::Text(payload.to_string().into()))
+            .await?;
+        self.configure_updates_sent += 1;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(FluxEvent::ConfigureSuccess {
+                eot_threshold,
+                eager_enabled,
+            })) = self.try_next_event(Duration::from_millis(200)).await
+            {
+                return Ok((eot_threshold, eager_enabled));
+            }
+        }
+        Ok((
+            if pending_approval { 0.80 } else { 0.75 },
+            !pending_approval,
+        ))
+    }
+
+    pub async fn send_pcm16_chunk(&mut self, samples_i16: &[i16]) -> Result<()> {
+        self.ws
+            .send(Message::Binary(pcm16_slice_to_le_bytes(samples_i16).into()))
+            .await?;
+        self.audio_chunks_sent += 1;
+        Ok(())
+    }
+
+    pub async fn send_keepalive(&mut self) -> Result<()> {
+        self.ws
+            .send(Message::Text(r#"{"type":"KeepAlive"}"#.into()))
+            .await?;
+        self.keepalives_sent += 1;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn force_end_turn(&mut self) -> Result<()> {
+        self.ws
+            .send(Message::Text(r#"{"type":"ForceEndTurn"}"#.into()))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn try_next_event(&mut self, timeout: Duration) -> Result<Option<FluxEvent>> {
+        match tokio::time::timeout(timeout, self.ws.next()).await {
+            Err(_) => Ok(None),
+            Ok(None) => Ok(None),
+            Ok(Some(Err(e))) => Err(anyhow!("Flux WS read error: {e}")),
+            Ok(Some(Ok(Message::Text(txt)))) => Ok(parse_flux_event(&txt)),
+            Ok(Some(Ok(_))) => Ok(None),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+}
+
+#[allow(dead_code)]
+fn parse_flux_event(txt: &str) -> Option<FluxEvent> {
+    let v: Value = serde_json::from_str(txt).ok()?;
+    match v["type"].as_str().unwrap_or("") {
+        "Connected" => Some(FluxEvent::Connected),
+        "ConfigureSuccess" => Some(FluxEvent::ConfigureSuccess {
+            eot_threshold: v["eot_threshold"].as_f64().unwrap_or(0.75),
+            eager_enabled: v["eager_enabled"].as_bool().unwrap_or(true),
+        }),
+        "TurnInfo" => {
+            let turn_index = v["turn_index"].as_u64().unwrap_or(0);
+            let transcript = v["transcript"].as_str().unwrap_or("").to_string();
+            match v["event"].as_str().unwrap_or("") {
+                "StartOfTurn" => Some(FluxEvent::StartOfTurn { turn_index }),
+                "Update" => Some(FluxEvent::Update {
+                    turn_index,
+                    transcript,
+                }),
+                "EagerEndOfTurn" => Some(FluxEvent::EagerEndOfTurn {
+                    turn_index,
+                    transcript,
+                }),
+                "TurnResumed" => Some(FluxEvent::TurnResumed {
+                    turn_index,
+                    transcript,
+                }),
+                "EndOfTurn" => Some(FluxEvent::EndOfTurn {
+                    turn_index,
+                    transcript,
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Deepgram Nova-3 `en-IN` WebSocket STT fallback (`mip_opt_out=true` enforced for ZDR).
+#[allow(dead_code)]
+pub struct DeepgramNova3WsClient {
+    ws: WsConn,
+    pub keepalives_sent: u64,
+}
+
+#[allow(dead_code)]
+impl DeepgramNova3WsClient {
+    pub async fn connect(
+        ws_base: &str,
+        api_key: Option<&str>,
+        language: Option<&str>,
+        keyterms: &[String],
+        is_sim: bool,
+    ) -> Result<Self> {
+        let path = if is_sim {
+            "/cloud-sim/deepgram/v1/listen"
+        } else {
+            "/v1/listen"
+        };
+        let lang = language.unwrap_or("en-IN");
+        let mut url = format!(
+            "{}{}?model=nova-3&language={}&encoding=linear16&sample_rate={SAMPLE_RATE}&smart_format=true&interim_results=true&endpointing=300&mip_opt_out=true&redact_usage=true",
+            ws_base.trim_end_matches('/'),
+            path,
+            percent_encode(lang)
+        );
+        for kt in keyterms.iter().take(40) {
+            url.push_str("&keyterm=");
+            url.push_str(&percent_encode(kt));
+        }
+        let mut req = url.clone().into_client_request()?;
+        if let Some(key) = api_key {
+            req.headers_mut().insert(
+                "Authorization",
+                reqwest::header::HeaderValue::from_str(&format!("Token {key}"))?,
+            );
+        }
+        let (ws, _) = connect_async(req)
+            .await
+            .with_context(|| format!("Failed to connect Deepgram Nova-3 WS: {url}"))?;
+        Ok(Self {
+            ws,
+            keepalives_sent: 0,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub async fn send_keepalive(&mut self) -> Result<()> {
+        self.ws
+            .send(Message::Text(r#"{"type":"KeepAlive"}"#.into()))
+            .await?;
+        self.keepalives_sent += 1;
+        Ok(())
+    }
+
+    pub async fn transcribe_streamed(&mut self, speech_pcm16: &[i16]) -> Result<(String, f64)> {
+        for chunk in speech_pcm16.chunks(1_280) {
+            self.ws
+                .send(Message::Binary(pcm16_slice_to_le_bytes(chunk).into()))
+                .await?;
+        }
+        let t_eos = Instant::now();
+        self.ws
+            .send(Message::Text(r#"{"type":"Finalize"}"#.into()))
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, self.ws.next()).await {
+            if let Ok(Message::Text(txt)) = msg
+                && let Ok(v) = serde_json::from_str::<Value>(&txt)
+                && v["type"].as_str() == Some("Results")
+            {
+                let tx = v["channel"]["alternatives"][0]["transcript"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                return Ok((tx, t_eos.elapsed().as_secs_f64() * 1000.0));
+            }
+        }
+        bail!("Deepgram Nova-3 WS closed before Results")
+    }
+
+    #[allow(dead_code)]
+    pub async fn close(mut self) {
+        let _ = self
+            .ws
+            .send(Message::Text(r#"{"type":"CloseStream"}"#.into()))
+            .await;
+        let _ = self.ws.close(None).await;
+    }
+}
+
+/// Cloud TTS client supporting Deepgram Aura-2 (native **48 kHz** WS zero-resample for Discord!),
+/// Inworld (`inworld-tts-2-flash` WS/HTTP 24 kHz), OpenRouter (`/audio/speech` chunked 24 kHz PCM),
 /// Fish Audio (`s3-pro` with required `model` header), OpenAI-compat, and `--cloud-base-url` simulator.
 pub struct CloudTtsClient {
     client: Client,
@@ -312,8 +718,9 @@ impl CloudTtsClient {
     ) -> Self {
         let default_model = match provider.as_str() {
             "fish" => "s3-pro",
-            "inworld" => "inworld-tts-2-flash",
-            "deepgram" => "aura-2-thalia-en",
+            "inworld" | "inworld-ws" => "inworld-tts-2-flash",
+            "openrouter" => "inworld/inworld-tts-2-flash",
+            "deepgram" | "deepgram-ws" => "aura-2-arcas-en",
             _ => "tts-1",
         };
         Self {
@@ -330,123 +737,499 @@ impl CloudTtsClient {
         }
     }
 
-    pub async fn synthesize_streaming(
+    pub fn sample_rate(&self) -> u32 {
+        match self.provider.as_str() {
+            // Native 48 kHz -> zero resampling on Discord Opus!
+            "deepgram" | "deepgram-ws" => 48_000,
+            _ => 24_000,
+        }
+    }
+
+    /// Streams TTS PCM directly into `writer` as bytes arrive (zero full-WAV buffering).
+    pub async fn synthesize_into_pipe(
         &self,
         text: &str,
+        writer: &PcmPipeWriter,
         cancel: CancellationToken,
-    ) -> Result<TtsResult> {
+    ) -> Result<TtsStreamStats> {
+        match self.provider.as_str() {
+            "deepgram-ws" => return self.stream_aura2_ws(text, writer, cancel).await,
+            "inworld-ws" => return self.stream_inworld_ws(text, writer, cancel).await,
+            _ => {}
+        }
+
         let t0 = Instant::now();
-        let (req, cost_per_m_chars) = if let Some(base) = &self.sim_base_url {
-            match self.provider.as_str() {
-                "deepgram" => {
+        let target_sr = self.sample_rate();
+        let (req, cost_per_m_chars, is_raw_pcm) = self.build_http_req(text, true, target_sr)?;
+        let cost_usd = (text.len() as f64 / 1_000_000.0) * cost_per_m_chars;
+
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                return Ok(TtsStreamStats {
+                    sample_rate: target_sr,
+                    first_byte_ms: dt,
+                    total_ms: dt,
+                    cancelled: true,
+                    cloud_cost_usd: cost_usd,
+                    ..Default::default()
+                });
+            }
+            r = req.send() => r?.error_for_status()?
+        };
+
+        let mut stream = resp.bytes_stream();
+        let mut unpacker = StreamingWavUnpacker::new(target_sr);
+        let mut first_pcm_ms: Option<f64> = None;
+        let mut pcm_bytes_pushed = 0usize;
+        let mut cancelled = false;
+        let mut odd_byte: Option<u8> = None;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                next = stream.next() => {
+                    match next {
+                        Some(Ok(chunk)) => {
+                            if is_raw_pcm {
+                                let mut pcm = Vec::with_capacity(chunk.len() + 1);
+                                let mut data = &chunk[..];
+                                if let Some(b) = odd_byte.take() {
+                                    if let Some((&first, rest)) = data.split_first() {
+                                        pcm.extend_from_slice(&[b, first]);
+                                        data = rest;
+                                    } else {
+                                        odd_byte = Some(b);
+                                        continue;
+                                    }
+                                }
+                                let even = data.len() & !1;
+                                pcm.extend_from_slice(&data[..even]);
+                                if data.len() > even {
+                                    odd_byte = Some(data[even]);
+                                }
+                                if !pcm.is_empty() {
+                                    if first_pcm_ms.is_none() {
+                                        first_pcm_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                    pcm_bytes_pushed += pcm.len();
+                                    if !writer.push_pcm16_le_backpressured(&pcm).await {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let mut pcm = Vec::new();
+                                unpacker.feed(&chunk, |p| pcm.extend_from_slice(p));
+                                if !pcm.is_empty() {
+                                    if first_pcm_ms.is_none() {
+                                        first_pcm_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                    pcm_bytes_pushed += pcm.len();
+                                    if !writer.push_pcm16_le_backpressured(&pcm).await {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Some(Err(e)) => return Err(e.into()),
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(TtsStreamStats {
+            sample_rate: if is_raw_pcm {
+                target_sr
+            } else {
+                unpacker.sample_rate
+            },
+            first_byte_ms: first_pcm_ms.unwrap_or(total_ms),
+            total_ms,
+            pcm_bytes_pushed,
+            cancelled,
+            cloud_cost_usd: cost_usd,
+        })
+    }
+
+    async fn stream_aura2_ws(
+        &self,
+        text: &str,
+        writer: &PcmPipeWriter,
+        cancel: CancellationToken,
+    ) -> Result<TtsStreamStats> {
+        let t0 = Instant::now();
+        let sr = 48_000u32;
+        let voice_model = self.voice.as_deref().unwrap_or(&self.model);
+        let url = if let Some(base) = &self.sim_base_url {
+            format!(
+                "{}/cloud-sim/deepgram/v1/speak?model={}&encoding=linear16&sample_rate={sr}",
+                http_to_ws_url(base),
+                percent_encode(voice_model)
+            )
+        } else {
+            let ep = self.endpoint.as_deref().unwrap_or(PROD_DEEPGRAM_URL);
+            let root = ep.strip_suffix("/v1").unwrap_or(ep);
+            format!(
+                "{}/v1/speak?model={}&encoding=linear16&sample_rate={sr}&mip_opt_out=true",
+                http_to_ws_url(root),
+                percent_encode(voice_model)
+            )
+        };
+        let mut req = url.clone().into_client_request()?;
+        if self.sim_base_url.is_none() {
+            let key = self
+                .api_key
+                .as_deref()
+                .context("Missing DEEPGRAM_API_KEY for Deepgram Aura-2 WS TTS")?;
+            req.headers_mut().insert(
+                "Authorization",
+                reqwest::header::HeaderValue::from_str(&format!("Token {key}"))?,
+            );
+        }
+        let (mut ws, _) = connect_async(req)
+            .await
+            .with_context(|| format!("Deepgram Aura-2 WS connect failed: {url}"))?;
+
+        ws.send(Message::Text(
+            json!({"type": "Speak", "text": text}).to_string().into(),
+        ))
+        .await?;
+        ws.send(Message::Text(json!({"type": "Flush"}).to_string().into()))
+            .await?;
+
+        let mut first_pcm_ms: Option<f64> = None;
+        let mut pcm_bytes_pushed = 0usize;
+        let mut cancelled = false;
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    cancelled = true;
+                    let _ = ws.send(Message::Text(json!({"type": "Clear"}).to_string().into())).await;
+                    break;
+                }
+                m = ws.next() => m
+            };
+            match msg {
+                Some(Ok(Message::Binary(bin))) => {
+                    if first_pcm_ms.is_none() && !bin.is_empty() {
+                        first_pcm_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    pcm_bytes_pushed += bin.len();
+                    if !writer.push_pcm16_le_backpressured(&bin).await {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                Some(Ok(Message::Text(txt))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                        && v["type"].as_str() == Some("Flushed")
+                    {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(e)) => return Err(anyhow!("Aura-2 WS error: {e}")),
+                _ => {}
+            }
+        }
+        let _ = ws
+            .send(Message::Text(json!({"type": "Close"}).to_string().into()))
+            .await;
+        let _ = ws.close(None).await;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let cost_usd = (text.len() as f64 / 1_000_000.0) * 30.0;
+        Ok(TtsStreamStats {
+            sample_rate: sr,
+            first_byte_ms: first_pcm_ms.unwrap_or(total_ms),
+            total_ms,
+            pcm_bytes_pushed,
+            cancelled,
+            cloud_cost_usd: cost_usd,
+        })
+    }
+
+    async fn stream_inworld_ws(
+        &self,
+        text: &str,
+        writer: &PcmPipeWriter,
+        cancel: CancellationToken,
+    ) -> Result<TtsStreamStats> {
+        let t0 = Instant::now();
+        let voice = self.voice.as_deref().unwrap_or("Dennis");
+        let url = if let Some(base) = &self.sim_base_url {
+            format!(
+                "{}/cloud-sim/inworld/tts/ws?model={}&voice={}",
+                http_to_ws_url(base),
+                percent_encode(&self.model),
+                percent_encode(voice)
+            )
+        } else {
+            let ep = self.endpoint.as_deref().unwrap_or(PROD_INWORLD_URL);
+            format!("{}/tts/ws", http_to_ws_url(ep))
+        };
+        let mut req = url.clone().into_client_request()?;
+        if self.sim_base_url.is_none() {
+            let key = self
+                .api_key
+                .as_deref()
+                .context("Missing INWORLD_API_KEY for Inworld WS TTS")?;
+            req.headers_mut().insert(
+                "Authorization",
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))?,
+            );
+        }
+        let (mut ws, _) = connect_async(req)
+            .await
+            .with_context(|| format!("Inworld WS connect failed: {url}"))?;
+
+        ws.send(Message::Text(
+            json!({
+                "type": "speak",
+                "model": self.model,
+                "voice": voice,
+                "text": text,
+                "flush": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+
+        let mut first_pcm_ms: Option<f64> = None;
+        let mut pcm_bytes_pushed = 0usize;
+        let mut cancelled = false;
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                m = ws.next() => m
+            };
+            match msg {
+                Some(Ok(Message::Binary(bin))) => {
+                    if first_pcm_ms.is_none() && !bin.is_empty() {
+                        first_pcm_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    pcm_bytes_pushed += bin.len();
+                    if !writer.push_pcm16_le_backpressured(&bin).await {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                Some(Ok(Message::Text(txt))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                        && (v["done"].as_bool() == Some(true)
+                            || v["type"].as_str() == Some("flushed"))
+                    {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(e)) => return Err(anyhow!("Inworld WS error: {e}")),
+                _ => {}
+            }
+        }
+        let _ = ws.close(None).await;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let cost_usd = (text.len() as f64 / 1_000_000.0) * 15.0;
+        Ok(TtsStreamStats {
+            sample_rate: 24_000,
+            first_byte_ms: first_pcm_ms.unwrap_or(total_ms),
+            total_ms,
+            pcm_bytes_pushed,
+            cancelled,
+            cloud_cost_usd: cost_usd,
+        })
+    }
+
+    fn build_http_req(
+        &self,
+        text: &str,
+        prefer_raw_pcm: bool,
+        sample_rate: u32,
+    ) -> Result<(reqwest::RequestBuilder, f64, bool)> {
+        if let Some(base) = &self.sim_base_url {
+            return match self.provider.as_str() {
+                "deepgram" | "deepgram-ws" => {
                     let url = format!("{base}/cloud-sim/deepgram-tts?model={}", self.model);
-                    (self.client.post(&url).json(&json!({ "text": text })), 30.0)
+                    Ok((
+                        self.client.post(&url).json(&json!({ "text": text })),
+                        30.0,
+                        false,
+                    ))
+                }
+                "openrouter" => {
+                    let url = format!("{base}/cloud-sim/openrouter/audio/speech");
+                    Ok((
+                        self.client.post(&url).json(&json!({
+                            "model": self.model,
+                            "voice": self.voice.as_deref().unwrap_or("Dennis"),
+                            "input": text,
+                            "response_format": if prefer_raw_pcm { "pcm" } else { "wav" },
+                        })),
+                        15.0,
+                        prefer_raw_pcm,
+                    ))
                 }
                 _ => {
                     let url = format!("{base}/cloud-sim/openai-tts");
-                    (
+                    Ok((
                         self.client.post(&url).json(&json!({
                             "model": self.model,
                             "voice": self.voice.as_deref().unwrap_or("Dennis"),
                             "input": text,
                         })),
                         15.0,
-                    )
+                        false,
+                    ))
                 }
+            };
+        }
+
+        match self.provider.as_str() {
+            "deepgram" | "deepgram-ws" => {
+                let key = self
+                    .api_key
+                    .as_deref()
+                    .context("Missing DEEPGRAM_API_KEY for Deepgram Aura-2 TTS")?;
+                let ep = self.endpoint.as_deref().unwrap_or(PROD_DEEPGRAM_URL);
+                let voice_model = self.voice.as_deref().unwrap_or(&self.model);
+                let (container, is_raw) = if prefer_raw_pcm {
+                    ("none", true)
+                } else {
+                    ("wav", false)
+                };
+                let url = format!(
+                    "{ep}/speak?model={}&encoding=linear16&container={container}&sample_rate={sample_rate}&mip_opt_out=true",
+                    percent_encode(voice_model)
+                );
+                Ok((
+                    self.client
+                        .post(&url)
+                        .header("Authorization", format!("Token {key}"))
+                        .json(&json!({ "text": text })),
+                    30.0,
+                    is_raw,
+                ))
             }
-        } else {
-            match self.provider.as_str() {
-                "deepgram" => {
-                    let key = self
-                        .api_key
-                        .as_deref()
-                        .context("Missing DEEPGRAM_API_KEY for Deepgram Aura-2 TTS")?;
-                    let ep = self.endpoint.as_deref().unwrap_or(PROD_DEEPGRAM_URL);
-                    let voice_model = self.voice.as_deref().unwrap_or(&self.model);
-                    let url = format!(
-                        "{ep}/speak?model={}&encoding=linear16&container=wav&sample_rate=24000&mip_opt_out=true",
-                        percent_encode(voice_model)
-                    );
-                    (
-                        self.client
-                            .post(&url)
-                            .header("Authorization", format!("Token {key}"))
-                            .json(&json!({ "text": text })),
-                        30.0,
-                    )
-                }
-                "inworld" => {
-                    let key = self
-                        .api_key
-                        .as_deref()
-                        .context("Missing INWORLD_API_KEY for Inworld TTS")?;
-                    let ep = self.endpoint.as_deref().unwrap_or(PROD_INWORLD_URL);
-                    let url = format!("{ep}/audio/speech");
-                    (
-                        self.client.post(&url).bearer_auth(key).json(&json!({
+            "openrouter" => {
+                let key = self
+                    .api_key
+                    .as_deref()
+                    .context("Missing OPENROUTER_API_KEY for OpenRouter /audio/speech TTS")?;
+                let ep = self.endpoint.as_deref().unwrap_or(PROD_OPENROUTER_URL);
+                let url = format!("{ep}/audio/speech");
+                Ok((
+                    self.client
+                        .post(&url)
+                        .bearer_auth(key)
+                        .header("HTTP-Referer", "https://github.com/Chaitanya045/pace")
+                        .header("X-OpenRouter-Title", "PACE Voice Coordinator")
+                        .header("X-OpenRouter-Categories", "cli-agent,personal-agent")
+                        .json(&json!({
                             "model": self.model,
                             "voice": self.voice.as_deref().unwrap_or("Dennis"),
                             "input": text,
-                            "response_format": "wav",
+                            "response_format": if prefer_raw_pcm { "pcm" } else { "wav" },
                         })),
-                        15.0,
-                    )
-                }
-                "fish" => {
-                    let key = self
-                        .api_key
-                        .as_deref()
-                        .context("Missing FISH_API_KEY for production Fish Audio TTS")?;
-                    let ep = self.endpoint.as_deref().unwrap_or(PROD_FISH_URL);
-                    let url = format!("{ep}/tts");
-                    let mut payload = json!({
-                        "text": text,
-                        "format": "wav",
-                        "latency": "low",
-                        "sample_rate": 24000,
-                    });
-                    if let Some(ref_id) = self.voice.as_deref()
-                        && !ref_id.is_empty()
-                        && ref_id != "alloy"
-                    {
-                        payload["reference_id"] = json!(ref_id);
-                    }
-                    (
-                        self.client
-                            .post(&url)
-                            .bearer_auth(key)
-                            .header("model", &self.model)
-                            .json(&payload),
-                        if self.model == "s3-pro-free" {
-                            0.0
-                        } else {
-                            15.0
-                        },
-                    )
-                }
-                "openai" => {
-                    let key = self
-                        .api_key
-                        .as_deref()
-                        .context("Missing OPENAI_API_KEY for production OpenAI TTS")?;
-                    let ep = self.endpoint.as_deref().unwrap_or(PROD_OPENAI_URL);
-                    let url = format!("{ep}/audio/speech");
-                    (
-                        self.client.post(&url).bearer_auth(key).json(&json!({
-                            "model": self.model,
-                            "voice": self.voice.as_deref().unwrap_or("alloy"),
-                            "input": text,
-                            "response_format": "wav",
-                        })),
-                        15.0,
-                    )
-                }
-                other => bail!(
-                    "Unsupported cloud TTS provider '{other}': expected deepgram|inworld|fish|openai"
-                ),
+                    15.0,
+                    prefer_raw_pcm,
+                ))
             }
-        };
+            "inworld" | "inworld-ws" => {
+                let key = self
+                    .api_key
+                    .as_deref()
+                    .context("Missing INWORLD_API_KEY for Inworld TTS")?;
+                let ep = self.endpoint.as_deref().unwrap_or(PROD_INWORLD_URL);
+                let url = format!("{ep}/audio/speech");
+                Ok((
+                    self.client.post(&url).bearer_auth(key).json(&json!({
+                        "model": self.model,
+                        "voice": self.voice.as_deref().unwrap_or("Dennis"),
+                        "input": text,
+                        "response_format": if prefer_raw_pcm { "pcm" } else { "wav" },
+                    })),
+                    15.0,
+                    prefer_raw_pcm,
+                ))
+            }
+            "fish" => {
+                let key = self
+                    .api_key
+                    .as_deref()
+                    .context("Missing FISH_API_KEY for production Fish Audio TTS")?;
+                let ep = self.endpoint.as_deref().unwrap_or(PROD_FISH_URL);
+                let url = format!("{ep}/tts");
+                let mut payload = json!({
+                    "text": text,
+                    "format": if prefer_raw_pcm { "pcm" } else { "wav" },
+                    "latency": "low",
+                    "sample_rate": 24000,
+                });
+                if let Some(ref_id) = self.voice.as_deref()
+                    && !ref_id.is_empty()
+                    && ref_id != "alloy"
+                {
+                    payload["reference_id"] = json!(ref_id);
+                }
+                Ok((
+                    self.client
+                        .post(&url)
+                        .bearer_auth(key)
+                        .header("model", &self.model)
+                        .json(&payload),
+                    if self.model == "s3-pro-free" {
+                        0.0
+                    } else {
+                        15.0
+                    },
+                    prefer_raw_pcm,
+                ))
+            }
+            "openai" => {
+                let key = self
+                    .api_key
+                    .as_deref()
+                    .context("Missing OPENAI_API_KEY for production OpenAI TTS")?;
+                let ep = self.endpoint.as_deref().unwrap_or(PROD_OPENAI_URL);
+                let url = format!("{ep}/audio/speech");
+                Ok((
+                    self.client.post(&url).bearer_auth(key).json(&json!({
+                        "model": self.model,
+                        "voice": self.voice.as_deref().unwrap_or("alloy"),
+                        "input": text,
+                        "response_format": if prefer_raw_pcm { "pcm" } else { "wav" },
+                    })),
+                    15.0,
+                    prefer_raw_pcm,
+                ))
+            }
+            other => bail!(
+                "Unsupported cloud TTS provider '{other}': expected deepgram|deepgram-ws|inworld|inworld-ws|openrouter|fish|openai"
+            ),
+        }
+    }
 
+    pub async fn synthesize_streaming(
+        &self,
+        text: &str,
+        cancel: CancellationToken,
+    ) -> Result<TtsResult> {
+        let t0 = Instant::now();
+        let (req, cost_per_m_chars, _) = self.build_http_req(text, false, 24_000)?;
         let cost_usd = (text.len() as f64 / 1_000_000.0) * cost_per_m_chars;
         let resp = tokio::select! {
             biased;
@@ -556,5 +1339,109 @@ mod tests {
             "Auth Middleware, Frontend UI"
         );
         assert_eq!(percent_encode("Auth Middleware"), "Auth%20Middleware");
+    }
+
+    #[test]
+    fn flux_event_parser_handles_configure_and_turn_events() {
+        let ev = parse_flux_event(
+            r#"{"type":"ConfigureSuccess","eot_threshold":0.8,"eager_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ev,
+            FluxEvent::ConfigureSuccess {
+                eot_threshold,
+                eager_enabled: false
+            } if (eot_threshold - 0.8).abs() < 1e-6
+        ));
+        let eager = parse_flux_event(
+            r#"{"type":"TurnInfo","event":"EagerEndOfTurn","turn_index":3,"transcript":"Check auth"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            eager,
+            FluxEvent::EagerEndOfTurn { turn_index: 3, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn deepgram_flux_and_nova3_ws_clients_roundtrip_on_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Flux WS session
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            ws.send(Message::Text(r#"{"type":"Connected"}"#.into()))
+                .await
+                .unwrap();
+            // Receive Configure
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                r#"{"type":"ConfigureSuccess","eot_threshold":0.8,"eager_enabled":false}"#.into(),
+            ))
+            .await
+            .unwrap();
+            // Receive PCM16 chunk + KeepAlive
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                r#"{"type":"TurnInfo","event":"EndOfTurn","turn_index":1,"transcript":"Approve once"}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            // 2. Nova-3 WS session
+            let (sock2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(sock2).await.unwrap();
+            let _ = ws2.next().await; // binary audio
+            let _ = ws2.next().await; // Finalize
+            ws2.send(Message::Text(
+                r#"{"type":"Results","channel":{"alternatives":[{"transcript":"Check auth"}]}}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let ws_base = format!("ws://{addr}");
+        let mut flux = DeepgramFluxClient::connect(
+            &ws_base,
+            None,
+            &["Auth Middleware".to_string()],
+            0.75,
+            Some(0.55),
+            true,
+        )
+        .await
+        .unwrap();
+        let (eot, eager) = flux.configure(true, &[]).await.unwrap();
+        assert!((eot - 0.8).abs() < 1e-6);
+        assert!(!eager);
+        flux.send_pcm16_chunk(&[0i16; 1_280]).await.unwrap();
+        flux.send_keepalive().await.unwrap();
+        assert_eq!(flux.audio_chunks_sent, 1);
+        assert_eq!(flux.keepalives_sent, 1);
+        let ev = flux
+            .try_next_event(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, FluxEvent::EndOfTurn { turn_index: 1, .. }));
+        flux.close().await;
+
+        let mut nova = DeepgramNova3WsClient::connect(
+            &ws_base,
+            None,
+            Some("en-IN"),
+            &["Auth Middleware".to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+        let (tx, _ms) = nova.transcribe_streamed(&[0i16; 480]).await.unwrap();
+        assert_eq!(tx, "Check auth");
+        nova.close().await;
+        server.await.unwrap();
     }
 }

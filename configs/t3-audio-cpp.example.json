@@ -5,13 +5,13 @@
     "turn": {
       "provider": "local",
       "engine": "smart-turn-v3.2",
-      "probe_ms": 300,
+      "probe_ms": 240,
       "fast_commit_ms": 600,
-      "walking_hold_ms": 1500
+      "walking_hold_ms": 1450
     },
     "stt": { "mode": "local", "provider": "t3-audio-cpp" },
     "tts": { "mode": "local", "provider": "t3-audio-cpp" },
-    "pocket_language": "english_18m_refl_2026-10",
+    "pocket_language": "english_2026-10_wer_rl",
     "t3_voice_url": "http://127.0.0.1:3773"
   },
   "brain": { "mode": "local", "provider": "deterministic-router" },

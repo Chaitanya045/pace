@@ -7,13 +7,14 @@ use ort::value::Tensor;
 use std::path::Path;
 use std::time::Instant;
 
-const PRE_ROLL_FRAMES: usize = 7; // 210 ms pre-roll
-const POST_ROLL_FRAMES: usize = 12; // 360 ms post-roll
+pub const PRE_ROLL_FRAMES: usize = 7; // 210 ms pre-roll
+pub const PROBE_TAIL_FRAMES: usize = 6; // 180 ms trailing silence kept in Smart Turn probe
+pub const POST_ROLL_FRAMES: usize = 5; // 150 ms post-roll
 
-/// Two-stage walking-safe turn detector combining Silero VAD v6 + Smart Turn v3.2.
-/// Probes at `probe_ms` (default 300 ms): commits at `fast_commit_ms` (600 ms) only when
-/// speech is at least 3.0 s long and end-of-turn confidence is >= 0.97, otherwise holds
-/// up to `walking_hold_ms` (1500 ms) so mid-sentence walking pauses never cut off.
+/// Calibrated 2-tier walking-safe turn detector combining Silero VAD v6 + Smart Turn v3.2:
+/// - Retains 180 ms of trailing silence inside the probe window (matches Smart Turn v3.2 training).
+/// - Tier 1 (Probe at `probe_ms`, default 240 ms): `p >= 0.96 && speech_ms >= 500` -> `fast_commit_ms` (600 ms).
+/// - Tier 2 (`p < 0.96` or incomplete linguistic tail): hold `walking_hold_ms` (1450 ms) + optional 400 ms recheck when `p < 0.35`.
 pub struct SmartTurnDetector {
     session: Session,
     mel: WhisperMelExtractor,
@@ -32,6 +33,8 @@ pub struct TurnCaptureResult {
     pub premature_cutoffs: usize,
 }
 
+pub type TailGuard<'a> = &'a mut dyn FnMut(&[i16]) -> bool;
+
 impl SmartTurnDetector {
     pub fn load(
         model_path: &Path,
@@ -46,8 +49,8 @@ impl SmartTurnDetector {
             probe_ms,
             fast_commit_ms,
             walking_hold_ms,
-            confident_eot_prob: 0.97,
-            min_fast_commit_samples: 3 * 16_000,
+            confident_eot_prob: 0.96,
+            min_fast_commit_samples: 500 * 16,
         })
     }
 
@@ -64,10 +67,24 @@ impl SmartTurnDetector {
         Ok((prob, t0.elapsed().as_secs_f64() * 1000.0))
     }
 
+    pub fn probe_slice<'a>(&self, captured: &'a [i16], last_speech_end: usize) -> &'a [i16] {
+        let end = (last_speech_end + PROBE_TAIL_FRAMES * FRAME_SAMPLES).min(captured.len());
+        &captured[..end]
+    }
+
     pub fn process_stream(
         &mut self,
         vad: &mut SileroVad,
         frames_30ms: &[Vec<i16>],
+    ) -> Result<TurnCaptureResult> {
+        self.process_stream_with_tail_guard(vad, frames_30ms, None)
+    }
+
+    pub fn process_stream_with_tail_guard(
+        &mut self,
+        vad: &mut SileroVad,
+        frames_30ms: &[Vec<i16>],
+        mut tail_is_incomplete: Option<TailGuard<'_>>,
     ) -> Result<TurnCaptureResult> {
         vad.reset();
         let mut vad_ms = 0.0f64;
@@ -79,10 +96,9 @@ impl SmartTurnDetector {
         let mut last_speech_sample_end = 0usize;
         let mut captured_pcm: Vec<i16> = Vec::new();
         let mut pre_roll: Vec<Vec<i16>> = Vec::with_capacity(PRE_ROLL_FRAMES + 1);
-        let mut probed_this_pause = false;
-        let mut rechecked_this_pause = false;
-        let mut hold_open = false;
-        let mut extra_hold_ms = 0usize;
+        let mut probe1_done = false;
+        let mut rechecked = false;
+        let mut commit_target_ms = self.walking_hold_ms;
         let mut premature_cutoffs = 0usize;
 
         for (idx, frame) in frames_30ms.iter().enumerate() {
@@ -109,10 +125,9 @@ impl SmartTurnDetector {
                     }
                     last_speech_sample_end = captured_pcm.len();
                     silence_ms = 0;
-                    probed_this_pause = false;
-                    rechecked_this_pause = false;
-                    hold_open = false;
-                    extra_hold_ms = 0;
+                    probe1_done = false;
+                    rechecked = false;
+                    commit_target_ms = self.walking_hold_ms;
                 }
             } else {
                 captured_pcm.extend_from_slice(frame);
@@ -120,41 +135,51 @@ impl SmartTurnDetector {
                     in_speech = true;
                     last_speech_sample_end = captured_pcm.len();
                     silence_ms = 0;
-                    probed_this_pause = false;
-                    rechecked_this_pause = false;
-                    hold_open = false;
-                    extra_hold_ms = 0;
+                    probe1_done = false;
+                    rechecked = false;
+                    commit_target_ms = self.walking_hold_ms;
                 } else {
                     in_speech = false;
                     silence_ms += FRAME_MS;
 
-                    if silence_ms >= self.probe_ms && !probed_this_pause {
-                        probed_this_pause = true;
-                        let prefix =
-                            &captured_pcm[..last_speech_sample_end.min(captured_pcm.len())];
+                    if silence_ms >= self.probe_ms && !probe1_done {
+                        probe1_done = true;
+                        let prefix = self.probe_slice(&captured_pcm, last_speech_sample_end);
                         let (p, ms) = self.predict_complete(prefix)?;
                         turn_detect_ms += ms;
-                        hold_open = !(last_speech_sample_end >= self.min_fast_commit_samples
-                            && p >= self.confident_eot_prob);
+                        let incomplete = tail_is_incomplete
+                            .as_mut()
+                            .is_some_and(|check| check(&captured_pcm[..last_speech_sample_end]));
+                        commit_target_ms = if !incomplete
+                            && last_speech_sample_end >= self.min_fast_commit_samples
+                            && p >= self.confident_eot_prob
+                        {
+                            self.fast_commit_ms
+                        } else {
+                            self.walking_hold_ms
+                        };
                     }
 
-                    let base_limit_ms = if hold_open {
-                        self.walking_hold_ms
-                    } else {
-                        self.fast_commit_ms
-                    };
-                    let limit_ms = base_limit_ms + extra_hold_ms;
-                    if silence_ms >= limit_ms {
-                        if hold_open && !rechecked_this_pause {
+                    if silence_ms >= commit_target_ms {
+                        if commit_target_ms >= self.walking_hold_ms && !rechecked {
                             let (p, ms) = self.predict_complete(&captured_pcm)?;
                             turn_detect_ms += ms;
-                            rechecked_this_pause = true;
-                            if p < 0.50 {
-                                extra_hold_ms = 500;
+                            rechecked = true;
+                            if p < 0.35 {
+                                commit_target_ms += 400;
                                 continue;
                             }
                         }
-                        if idx + 1 < frames_30ms.len() {
+                        // Count a premature cutoff only if speech actually resumes in trailing frames
+                        // (committing cleanly inside post-sentence silence before EOF is expected).
+                        let mut speech_resumes = false;
+                        for rem in &frames_30ms[idx + 1..] {
+                            if vad.process_frame_30ms(rem).unwrap_or(0.0) >= 0.45 {
+                                speech_resumes = true;
+                                break;
+                            }
+                        }
+                        if speech_resumes {
                             premature_cutoffs += 1;
                         }
                         break;
@@ -167,7 +192,7 @@ impl SmartTurnDetector {
             let post_roll_end =
                 (last_speech_sample_end + POST_ROLL_FRAMES * FRAME_SAMPLES).min(captured_pcm.len());
             captured_pcm.truncate(post_roll_end);
-            if !probed_this_pause {
+            if !probe1_done {
                 let (_, ms) = self.predict_complete(&captured_pcm)?;
                 turn_detect_ms += ms;
             }
@@ -183,5 +208,181 @@ impl SmartTurnDetector {
             turn_detect_ms,
             premature_cutoffs,
         })
+    }
+}
+
+/// Linguistic incomplete-clause tail guard: holds open when an interim STT partial ends on a
+/// dangling conjunction, preposition, or determiner (e.g., "Tell the frontend thread to").
+#[allow(dead_code)]
+pub fn ends_with_incomplete_clause_tail(partial: &str) -> bool {
+    let last = partial
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+        .to_ascii_lowercase();
+    matches!(
+        last.as_str(),
+        "to" | "and"
+            | "or"
+            | "but"
+            | "for"
+            | "with"
+            | "that"
+            | "about"
+            | "the"
+            | "a"
+            | "an"
+            | "in"
+            | "on"
+            | "of"
+            | "so"
+            | "then"
+            | "because"
+            | "if"
+            | "into"
+            | "from"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BargeInAction {
+    None,
+    Duck { volume_pct: u8 },
+    HardStop,
+    ResumeFullVolume,
+}
+
+/// Playback-aware Duck-and-Verify barge-in guard:
+/// - 180 ms sustained voice (`prob >= 0.72`, `rms >= 0.015`) -> soft duck to 12% volume.
+/// - 300 ms sustained voice -> hard cancel + truncate history to `played_ms`.
+/// - Brief cough/click stopping before 300 ms -> restore 100% volume after 700 ms silence.
+#[derive(Debug, Clone)]
+pub struct DuckAndVerifyGuard {
+    pub duck_threshold_ms: usize,
+    pub hard_stop_threshold_ms: usize,
+    pub resume_silence_ms: usize,
+    pub vad_prob_floor: f32,
+    pub rms_floor: f32,
+    speech_ms: usize,
+    silence_since_duck_ms: usize,
+    ducked: bool,
+    stopped: bool,
+}
+
+impl Default for DuckAndVerifyGuard {
+    fn default() -> Self {
+        Self {
+            duck_threshold_ms: 180,
+            hard_stop_threshold_ms: 300,
+            resume_silence_ms: 700,
+            vad_prob_floor: 0.72,
+            rms_floor: 0.015,
+            speech_ms: 0,
+            silence_since_duck_ms: 0,
+            ducked: false,
+            stopped: false,
+        }
+    }
+}
+
+impl DuckAndVerifyGuard {
+    pub fn reset(&mut self) {
+        self.speech_ms = 0;
+        self.silence_since_duck_ms = 0;
+        self.ducked = false;
+        self.stopped = false;
+    }
+
+    pub fn is_ducked(&self) -> bool {
+        self.ducked
+    }
+
+    pub fn on_playout_signal(&mut self, vad_prob: f32, rms: f32, frame_ms: usize) -> BargeInAction {
+        if self.stopped {
+            return BargeInAction::None;
+        }
+        let active_voice = vad_prob >= self.vad_prob_floor && rms >= self.rms_floor;
+        if active_voice {
+            self.speech_ms += frame_ms;
+            self.silence_since_duck_ms = 0;
+            if self.speech_ms >= self.hard_stop_threshold_ms {
+                self.stopped = true;
+                return BargeInAction::HardStop;
+            }
+            if !self.ducked && self.speech_ms >= self.duck_threshold_ms {
+                self.ducked = true;
+                return BargeInAction::Duck { volume_pct: 12 };
+            }
+        } else if self.ducked {
+            self.silence_since_duck_ms += frame_ms;
+            if self.silence_since_duck_ms >= self.resume_silence_ms {
+                self.ducked = false;
+                self.speech_ms = 0;
+                self.silence_since_duck_ms = 0;
+                return BargeInAction::ResumeFullVolume;
+            }
+        } else {
+            self.speech_ms = 0;
+        }
+        BargeInAction::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_clause_tail_catches_dangling_words() {
+        assert!(ends_with_incomplete_clause_tail(
+            "Tell the frontend thread to"
+        ));
+        assert!(ends_with_incomplete_clause_tail(
+            "Check auth middleware and,"
+        ));
+        assert!(!ends_with_incomplete_clause_tail("Check the auth thread."));
+        assert!(!ends_with_incomplete_clause_tail("Approve once."));
+    }
+
+    #[test]
+    fn duck_and_verify_resumes_false_click_and_hard_stops_sustained_speech() {
+        let mut g = DuckAndVerifyGuard::default();
+        // 90 ms click -> ignored
+        for _ in 0..3 {
+            assert_eq!(g.on_playout_signal(0.85, 0.025, 30), BargeInAction::None);
+        }
+        for _ in 0..4 {
+            assert_eq!(g.on_playout_signal(0.05, 0.002, 30), BargeInAction::None);
+        }
+        assert!(!g.is_ducked());
+
+        // 210 ms brief sound -> duck then silence 720 ms -> resume
+        let mut saw_duck = false;
+        for _ in 0..7 {
+            if matches!(
+                g.on_playout_signal(0.80, 0.025, 30),
+                BargeInAction::Duck { volume_pct: 12 }
+            ) {
+                saw_duck = true;
+            }
+        }
+        assert!(saw_duck);
+        let mut saw_resume = false;
+        for _ in 0..24 {
+            if g.on_playout_signal(0.05, 0.002, 30) == BargeInAction::ResumeFullVolume {
+                saw_resume = true;
+            }
+        }
+        assert!(saw_resume);
+
+        // 300 ms sustained speech -> HardStop
+        let mut saw_stop = false;
+        for _ in 0..10 {
+            if g.on_playout_signal(0.85, 0.030, 30) == BargeInAction::HardStop {
+                saw_stop = true;
+            }
+        }
+        assert!(saw_stop);
     }
 }

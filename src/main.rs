@@ -28,7 +28,7 @@ use speech::{
     init_ort, ort_dylib_filename,
     stt::load_local_stt,
     t3_audio_cpp::T3AudioCppAdapter,
-    tts::PocketTtsServer,
+    tts::{PhononTtsSidecar, PocketTtsServer},
     turn::SmartTurnDetector,
     vad::SileroVad,
 };
@@ -51,6 +51,11 @@ fn run_init(path: &Path, preset: &str, force: bool) -> Result<()> {
         );
     }
     let body = match preset {
+        "featherweight-cloud" => include_str!("../configs/featherweight-cloud.example.json"),
+        "hybrid-openrouter" => include_str!("../configs/hybrid-openrouter.example.json"),
+        "local-phonon" => include_str!("../configs/local-phonon.example.json"),
+        "local-pocket" => include_str!("../configs/local-pocket.example.json"),
+        "gemini-live" => include_str!("../configs/gemini-live.example.json"),
         "local" | "local-lightweight" => include_str!("../configs/local.example.json"),
         "local-smart" => include_str!("../configs/local-smart.example.json"),
         "hybrid" | "hybrid-groq" => include_str!("../configs/hybrid.example.json"),
@@ -59,7 +64,7 @@ fn run_init(path: &Path, preset: &str, force: bool) -> Result<()> {
         "cloud" => include_str!("../configs/cloud.example.json"),
         "t3-audio-cpp" => include_str!("../configs/t3-audio-cpp.example.json"),
         other => bail!(
-            "Unknown preset '{other}': expected local|local-smart|hybrid|hybrid-opencode-go|hybrid-deepgram|cloud|t3-audio-cpp"
+            "Unknown preset '{other}': expected featherweight-cloud|hybrid-openrouter|hybrid-opencode-go|local-phonon|local-pocket|gemini-live|local|local-smart|hybrid|hybrid-deepgram|cloud|t3-audio-cpp"
         ),
     };
     if let Some(parent) = path.parent()
@@ -100,6 +105,10 @@ async fn run_doctor(
         .models_dir
         .join("moonshine-tiny-en-int8/encode.int8.onnx")
         .is_file();
+    let moonshine_v2_ok = assets
+        .models_dir
+        .join("moonshine-v2-small/encoder.ort")
+        .is_file();
     let parakeet_ok = assets
         .models_dir
         .join("parakeet-tdt-0.6b-v2-int8/encoder-model.int8.onnx")
@@ -109,6 +118,15 @@ async fn run_doctor(
         .join("cohere-transcribe-2.0-nano-int8/encoder-model.int8.onnx")
         .is_file();
     let pocket_ok = assets.bin_dir.join("pocket-tts").is_file();
+    let pocket_wer_rl_ok = assets
+        .models_dir
+        .join("pocket-tts/english_2026-10_wer_rl.yaml")
+        .is_file();
+    let phonon_ok = assets.bin_dir.join("ptts").is_file()
+        && assets
+            .models_dir
+            .join("phonon-31m-en/model.q8.gguf")
+            .is_file();
 
     let t3_url = t3_url_override
         .map(String::from)
@@ -153,12 +171,16 @@ async fn run_doctor(
             "silero_vad_onnx": silero_ok,
             "smart_turn_v3_2_onnx": turn_ok,
             "moonshine_tiny_en_int8": moonshine_ok,
+            "moonshine_v2_small": moonshine_v2_ok,
             "parakeet_tdt_0_6b_v2_int8": parakeet_ok,
             "cohere_transcribe_2_0_nano_int8": cohere_ok,
-            "pocket_tts_bin": pocket_ok
+            "pocket_tts_bin": pocket_ok,
+            "pocket_wer_rl": pocket_wer_rl_ok,
+            "phonon_31m": phonon_ok
         },
         "secrets_present": {
             "OPENCODE_API_KEY": has_env("OPENCODE_API_KEY"),
+            "OPENROUTER_API_KEY": has_env("OPENROUTER_API_KEY"),
             "GROQ_API_KEY": has_env("GROQ_API_KEY"),
             "DEEPGRAM_API_KEY": has_env("DEEPGRAM_API_KEY"),
             "INWORLD_API_KEY": has_env("INWORLD_API_KEY"),
@@ -188,7 +210,8 @@ async fn run_doctor(
             cfg.effective_speech_mode(),
             cfg.brain_backend_label(),
             if ort_ok { "ort" } else { "missing-ort" },
-            if silero_ok && turn_ok && (parakeet_ok || cohere_ok || moonshine_ok) {
+            if silero_ok && turn_ok && (moonshine_v2_ok || parakeet_ok || cohere_ok || moonshine_ok)
+            {
                 "onnx"
             } else {
                 "missing-onnx"
@@ -303,14 +326,23 @@ async fn init_voice_pipeline(
     } else if cfg.uses_gemini_live_audio() {
         LiveTts::GeminiLiveBypass
     } else if cfg.speech.tts.mode == "local" {
-        LiveTts::Local(
-            PocketTtsServer::start(
-                &assets.bin_dir.join("pocket-tts"),
-                &assets.models_dir.join("hf-pocket-tts"),
-                &cfg.speech.pocket_language,
+        if matches!(cfg.speech.tts.provider.as_str(), "phonon" | "phonon-31m") {
+            LiveTts::LocalPhonon(PhononTtsSidecar::new(
+                &assets.bin_dir,
+                &assets.models_dir,
+                cfg.speech.tts.voice.as_deref(),
+            )?)
+        } else {
+            LiveTts::LocalPocket(
+                PocketTtsServer::start(
+                    &assets.bin_dir.join("pocket-tts"),
+                    &assets.models_dir.join("hf-pocket-tts"),
+                    &cfg.speech.pocket_language,
+                    cfg.speech.tts.voice.as_deref(),
+                )
+                .await?,
             )
-            .await?,
-        )
+        }
     } else {
         let env_k = tts_api_key_env(&cfg.speech.tts.provider);
         LiveTts::Cloud(CloudTtsClient::new(
@@ -335,8 +367,8 @@ async fn init_voice_pipeline(
         backend: t3_backend.clone(),
         vad,
         turn,
-        stt,
-        tts,
+        stt: Arc::new(Mutex::new(stt)),
+        tts: Arc::new(tts),
         brain,
         probe_ms: cfg.speech.turn.probe_ms,
         fast_commit_ms: cfg.speech.turn.fast_commit_ms,
@@ -403,9 +435,45 @@ async fn run_start(
                         _ = sd_bridge.cancelled() => break,
                         maybe_turn = turn_rx.recv() => {
                             let Some(turn) = maybe_turn else { break };
-                            if let Ok(pcmu) = sip_rtp::wav_bytes_to_pcmu_8k(&turn.wav_bytes) {
-                                let _ = sip_out_tx.send((pcmu, turn.cancel));
-                            }
+                            let tx = sip_out_tx.clone();
+                            tokio::spawn(async move {
+                                let cancel = turn.cancel;
+                                let sr = turn.sample_rate;
+                                let mut reader = turn.pipe_reader;
+                                let pcmu = tokio::task::spawn_blocking(move || {
+                                    use std::io::Read;
+                                    let mut raw_f32 = Vec::new();
+                                    let mut buf = [0u8; 4096];
+                                    loop {
+                                        match reader.read(&mut buf) {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => raw_f32.extend_from_slice(&buf[..n]),
+                                        }
+                                    }
+                                    let samples_i16: Vec<i16> = raw_f32
+                                        .chunks_exact(4)
+                                        .map(|c| {
+                                            let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                                            (f * 32_767.0).clamp(-32_768.0, 32_767.0) as i16
+                                        })
+                                        .collect();
+                                    if sr == 24_000 {
+                                        sip_rtp::pcm16_24k_to_pcmu_8k(&samples_i16)
+                                    } else {
+                                        let step = (sr / 8_000).max(1) as usize;
+                                        samples_i16
+                                            .iter()
+                                            .step_by(step)
+                                            .map(|&s| sip_rtp::linear_to_ulaw(s))
+                                            .collect()
+                                    }
+                                })
+                                .await
+                                .unwrap_or_default();
+                                if !pcmu.is_empty() && !cancel.is_cancelled() {
+                                    let _ = tx.send((pcmu, cancel));
+                                }
+                            });
                         }
                     }
                 }

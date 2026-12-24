@@ -4,8 +4,6 @@
 //! `RawAdapter` playback with instant `TrackHandle::stop()` barge-in, and companion text cards.
 
 #[cfg(feature = "discord-dave")]
-use crate::audio::WavAudio;
-#[cfg(feature = "discord-dave")]
 use crate::backend::AgentBackend;
 #[cfg(feature = "discord-dave")]
 use crate::backend::t3code::T3CodeDualBackend;
@@ -35,14 +33,12 @@ use songbird::{
     SerenityInit, TrackEvent,
     driver::{DecodeConfig, DecodeMode, MixMode},
     events::context_data::VoiceTick,
-    input::{Input, RawAdapter, core::io::ReadOnlySource},
+    input::{Input, RawAdapter},
     model::payload::{ClientDisconnect, Speaking},
     tracks::TrackHandle,
 };
 #[cfg(feature = "discord-dave")]
 use std::collections::HashSet;
-#[cfg(feature = "discord-dave")]
-use std::io::Cursor;
 #[cfg(feature = "discord-dave")]
 use std::num::NonZeroU8;
 #[cfg(feature = "discord-dave")]
@@ -769,38 +765,31 @@ pub async fn serve_discord_daemon(
                 _ = sd_out.cancelled() => break,
                 maybe_turn = out_rx.recv() => {
                     let Some(turn) = maybe_turn else { break };
-                    if let Some(note) = turn.companion_note
-                        && let Some(http) = http_out.lock().await.clone()
-                    {
+                    if let Some(http) = http_out.lock().await.clone() {
                         let dest_cid = comp_chan_out
                             .map(ChannelId::new)
                             .or_else(|| {
                                 active_ch_out.try_lock().ok().and_then(|g| g.map(|(_, c)| c))
                             });
                         if let Some(cid) = dest_cid {
+                            let note_rx = turn.companion_note_rx;
                             tokio::spawn(async move {
-                                let _ = post_companion_notice(&http, cid, note).await;
+                                if let Ok(Some(note)) = note_rx.await {
+                                    let _ = post_companion_notice(&http, cid, note).await;
+                                }
                             });
                         }
                     }
-                    if turn.wav_bytes.is_empty() || turn.cancel.is_cancelled() {
+                    if turn.cancel.is_cancelled() {
                         continue;
-                    }
-                    let Ok(wav) = WavAudio::from_wav_bytes(&turn.wav_bytes) else {
-                        continue;
-                    };
-                    let mut f32_bytes = Vec::with_capacity(wav.samples_i16.len() * 4);
-                    for s in wav.samples_i16 {
-                        let f = s as f32 / 32_768.0;
-                        f32_bytes.extend_from_slice(&f.to_le_bytes());
                     }
                     let target = *active_ch_out.lock().await;
                     let mgr = sb_out.lock().await.clone();
                     if let (Some((gid, _)), Some(manager)) = (target, mgr)
                         && let Some(call_lock) = manager.get(gid)
                     {
-                        let source = ReadOnlySource::new(Cursor::new(f32_bytes));
-                        let input: Input = RawAdapter::new(source, wav.sample_rate, 1).into();
+                        let sr = turn.sample_rate;
+                        let input: Input = RawAdapter::new(turn.pipe_reader, sr, 1).into();
                         let track_handle = {
                             let mut handler = call_lock.lock().await;
                             handler.play_only_input(input)
@@ -826,12 +815,29 @@ pub async fn serve_discord_daemon(
                         }
                         let stop_h = track_handle.clone();
                         let cancel_tok = turn.cancel;
+                        let mut vol_rx = turn.volume_rx;
+                        let tel = turn.telemetry;
                         tokio::spawn(async move {
-                            cancel_tok.cancelled().await;
-                            let _ = stop_h.stop();
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel_tok.cancelled() => {
+                                        tel.mark_stopped();
+                                        let _ = stop_h.stop();
+                                        break;
+                                    }
+                                    res = vol_rx.changed() => {
+                                        if res.is_err() {
+                                            break;
+                                        }
+                                        let v = *vol_rx.borrow();
+                                        let _ = stop_h.set_volume(v);
+                                    }
+                                }
+                            }
                         });
                         if verbose {
-                            eprintln!("[pace:discord] playing reply ({} Hz): {:?}", wav.sample_rate, turn.spoken_text);
+                            eprintln!("[pace:discord] streaming reply ({sr} Hz)");
                         }
                     }
                 }
@@ -842,7 +848,7 @@ pub async fn serve_discord_daemon(
     let songbird_cfg = SongbirdConfig::default()
         // Safe default on songbird 0.6.1 (avoids mono PLC bug #321).
         .decode_mode(DecodeMode::Decode(DecodeConfig::default()))
-        .playout_buffer_length(NonZeroU8::new(3).unwrap())
+        .playout_buffer_length(NonZeroU8::new(2).unwrap())
         .mix_mode(MixMode::Stereo);
 
     let handler = PaceDiscordHandler {
@@ -1043,7 +1049,8 @@ mod tests {
             let s = ((i as f32) * 0.05).sin() * 0.25;
             f32_bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let source = ReadOnlySource::new(Cursor::new(f32_bytes));
+        let source =
+            songbird::input::core::io::ReadOnlySource::new(std::io::Cursor::new(f32_bytes));
         let input: Input = RawAdapter::new(source, 24_000, 1).into();
         let playable = input
             .make_playable_async(

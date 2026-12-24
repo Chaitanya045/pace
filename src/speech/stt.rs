@@ -17,7 +17,7 @@ pub trait LocalSttEngine: Send {
 }
 
 /// Loads the requested local STT engine from `models_dir`.
-/// `auto` prefers `parakeet-v2`, then `cohere-nano`, then `moonshine-tiny`.
+/// `auto` prefers `parakeet-v2`, then `cohere-nano`, then `moonshine-v2-small`, then `moonshine-tiny`.
 pub fn load_local_stt(
     provider: &str,
     models_dir: &Path,
@@ -26,6 +26,7 @@ pub fn load_local_stt(
 ) -> Result<Box<dyn LocalSttEngine>> {
     let parakeet_dir = models_dir.join("parakeet-tdt-0.6b-v2-int8");
     let cohere_dir = models_dir.join("cohere-transcribe-2.0-nano-int8");
+    let moonshine_v2_dir = models_dir.join("moonshine-v2-small");
     let moonshine_dir = models_dir.join("moonshine-tiny-en-int8");
 
     match provider {
@@ -38,6 +39,12 @@ pub fn load_local_stt(
             actual_device,
             language.unwrap_or("en"),
         )?)),
+        "moonshine-v2" | "moonshine-v2-small" => Ok(Box::new(
+            crate::speech::moonshine_v2::MoonshineV2StreamingStt::load(
+                &moonshine_v2_dir,
+                actual_device,
+            )?,
+        )),
         "moonshine" | "moonshine-tiny" => {
             Ok(Box::new(MoonshineStt::load(&moonshine_dir, actual_device)?))
         }
@@ -53,12 +60,19 @@ pub fn load_local_stt(
                     actual_device,
                     language.unwrap_or("en"),
                 )?))
+            } else if moonshine_v2_dir.join("encoder.ort").is_file() {
+                Ok(Box::new(
+                    crate::speech::moonshine_v2::MoonshineV2StreamingStt::load(
+                        &moonshine_v2_dir,
+                        actual_device,
+                    )?,
+                ))
             } else {
                 Ok(Box::new(MoonshineStt::load(&moonshine_dir, actual_device)?))
             }
         }
         other => bail!(
-            "Unsupported local STT provider '{other}': expected parakeet-v2|cohere-nano|moonshine-tiny|auto"
+            "Unsupported local STT provider '{other}': expected parakeet-v2|cohere-nano|moonshine-v2-small|moonshine-tiny|auto"
         ),
     }
 }

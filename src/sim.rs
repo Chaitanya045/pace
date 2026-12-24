@@ -11,7 +11,7 @@ use crate::speech::{
     init_ort, ort_dylib_filename,
     stt::{LocalSttEngine, load_local_stt},
     t3_audio_cpp::T3AudioCppAdapter,
-    tts::{PocketTtsServer, TtsResult},
+    tts::{PhononTtsSidecar, PocketTtsServer, TtsResult},
     turn::SmartTurnDetector,
     vad::SileroVad,
 };
@@ -122,6 +122,7 @@ enum ActiveStt {
 
 enum ActiveTts {
     Local(PocketTtsServer),
+    LocalPhonon(PhononTtsSidecar),
     Cloud(CloudTtsClient),
     T3(Arc<T3AudioCppAdapter>),
     GeminiLiveBypass,
@@ -131,6 +132,7 @@ impl ActiveTts {
     async fn synthesize(&self, text: &str, cancel: CancellationToken) -> Result<TtsResult> {
         match self {
             ActiveTts::Local(s) => s.synthesize_streaming(text, cancel).await,
+            ActiveTts::LocalPhonon(s) => s.synthesize_streaming(text, cancel).await,
             ActiveTts::Cloud(c) => c.synthesize_streaming(text, cancel).await,
             ActiveTts::T3(t) => t.synthesize_streaming(text, cancel).await,
             ActiveTts::GeminiLiveBypass => Ok(TtsResult {
@@ -259,13 +261,23 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
     } else if cfg.uses_gemini_live_audio() {
         ActiveTts::GeminiLiveBypass
     } else if cfg.speech.tts.mode == "local" {
-        let srv = PocketTtsServer::start(
-            &args.assets.bin_dir.join("pocket-tts"),
-            &args.assets.models_dir.join("hf-pocket-tts"),
-            &cfg.speech.pocket_language,
-        )
-        .await?;
-        ActiveTts::Local(srv)
+        if matches!(cfg.speech.tts.provider.as_str(), "phonon" | "phonon-31m") {
+            let sidecar = PhononTtsSidecar::new(
+                &args.assets.bin_dir,
+                &args.assets.models_dir,
+                cfg.speech.tts.voice.as_deref(),
+            )?;
+            ActiveTts::LocalPhonon(sidecar)
+        } else {
+            let srv = PocketTtsServer::start(
+                &args.assets.bin_dir.join("pocket-tts"),
+                &args.assets.models_dir.join("hf-pocket-tts"),
+                &cfg.speech.pocket_language,
+                cfg.speech.tts.voice.as_deref(),
+            )
+            .await?;
+            ActiveTts::Local(srv)
+        }
     } else {
         let key = resolve_secret(tts_api_key_env(&cfg.speech.tts.provider), None, &secrets);
         ActiveTts::Cloud(CloudTtsClient::new(

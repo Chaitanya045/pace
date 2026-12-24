@@ -108,6 +108,7 @@ pub fn pcm16_24k_to_pcmu_8k(samples_24k: &[i16]) -> Vec<u8> {
         .collect()
 }
 
+#[allow(dead_code)]
 pub fn wav_bytes_to_pcmu_8k(wav: &[u8]) -> Result<Vec<u8>> {
     let parsed = WavAudio::from_wav_bytes(wav)?;
     match parsed.sample_rate {

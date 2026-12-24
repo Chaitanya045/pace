@@ -590,6 +590,8 @@ async def handle_cloud_groq_chat(request: web.Request) -> web.Response:
             break
     if "User said:" in last_user:
         last_user = last_user.split("User said:", 1)[1].strip()
+    elif "\nUser:" in last_user:
+        last_user = last_user.split("\nUser:", 1)[1].strip()
     await asyncio.sleep(0.26)  # realistic Groq TTFB + short generation
     reply, calls = _route_tool_calls(last_user)
     prompt_chars = sum(len(json.dumps(m)) for m in messages) + len(json.dumps(body.get("tools", [])))
@@ -686,6 +688,8 @@ async def handle_cloud_opencode_go_chat(request: web.Request) -> web.Response:
             break
     if "User said:" in last_user:
         last_user = last_user.split("User said:", 1)[1].strip()
+    elif "\nUser:" in last_user:
+        last_user = last_user.split("\nUser:", 1)[1].strip()
     await asyncio.sleep(0.22)
     reply, calls = _route_tool_calls(last_user)
     STATE.cloud_usage["groq_requests"] += 1
@@ -726,6 +730,67 @@ async def handle_cloud_openai_tts(request: web.Request) -> web.Response:
     return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
 
 
+async def handle_cloud_openrouter_chat(request: web.Request) -> web.Response:
+    """OpenRouter chat completions simulator with usage.cost tracking."""
+    body = await request.json()
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return web.json_response({"error": "messages array required"}, status=400)
+    last_user = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            last_user = str(m.get("content", ""))
+            break
+    if "User said:" in last_user:
+        last_user = last_user.split("User said:", 1)[1].strip()
+    elif "\nUser:" in last_user:
+        last_user = last_user.split("\nUser:", 1)[1].strip()
+    await asyncio.sleep(0.20)
+    reply, calls = _route_tool_calls(last_user)
+    prompt_chars = sum(len(json.dumps(m)) for m in messages) + len(json.dumps(body.get("tools", [])))
+    p_toks = max(120, prompt_chars // 4)
+    c_toks = max(20, len(reply) // 4 + len(calls) * 24)
+    cost = (p_toks / 1_000_000.0) * 0.06 + (c_toks / 1_000_000.0) * 0.16
+    STATE.cloud_usage["groq_requests"] += 1
+    STATE.cloud_usage["groq_prompt_tokens"] += p_toks
+    STATE.cloud_usage["groq_completion_tokens"] += c_toks
+    STATE.cloud_usage["estimated_cost_usd"] += cost
+    tool_calls_out = [
+        {"id": f"call_{i}", "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
+        for i, c in enumerate(calls)
+    ]
+    return web.json_response({
+        "id": f"chatcmpl-or-sim-{uuid.uuid4().hex[:8]}",
+        "model": body.get("model", "deepseek/deepseek-v4.1-flash-1214"),
+        "simulated_cloud": True,
+        "choices": [{
+            "index": 0,
+            "finish_reason": "tool_calls" if tool_calls_out else "stop",
+            "message": {"role": "assistant", "content": reply, "tool_calls": tool_calls_out},
+        }],
+        "usage": {
+            "prompt_tokens": p_toks,
+            "completion_tokens": c_toks,
+            "total_tokens": p_toks + c_toks,
+            "cost": round(cost, 8),
+        },
+    })
+
+
+async def handle_cloud_openrouter_speech(request: web.Request) -> web.Response:
+    """OpenRouter /audio/speech simulator (returns 24 kHz WAV or raw PCM16 when response_format=='pcm')."""
+    body = await request.json()
+    text = body.get("input", "")
+    fmt = body.get("response_format", "wav")
+    STATE.cloud_usage["openai_tts_chars"] += len(text)
+    STATE.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * RATES["openai_tts_per_1m_chars"]
+    await asyncio.sleep(0.18)
+    wav = make_sine_wav(max(0.5, min(3.5, len(text) * 0.045)), 24000, 340.0)
+    if fmt == "pcm":
+        return web.Response(body=wav[44:], content_type="application/octet-stream", headers={"X-Simulated-Cloud": "true"})
+    return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
+
+
 async def handle_cloud_gemini_live_ws(request: web.WebSocketResponse) -> web.WebSocketResponse:
     """Gemini Live BidiGenerateContent WS simulator supporting both v1beta audio+activityEnd and text."""
     ws = web.WebSocketResponse(heartbeat=20.0)
@@ -753,7 +818,7 @@ async def handle_cloud_gemini_live_ws(request: web.WebSocketResponse) -> web.Web
                     in_sec = pcm_in_bytes / (16000 * 2)
                     pcm_in_bytes = 0
                     await asyncio.sleep(0.30)
-                    user_text = request.headers.get("X-Sim-Transcript") or ""
+                    user_text = ri.get("simTranscript") or request.headers.get("X-Sim-Transcript") or ""
                     reply, calls = _route_tool_calls(user_text)
                     out_sec = max(1.0, len(reply) * 0.055)
                     STATE.cloud_usage["gemini_audio_in_sec"] += in_sec
@@ -840,6 +905,9 @@ def create_app() -> web.Application:
     app.router.add_post("/cloud-sim/deepgram-stt", handle_cloud_deepgram_stt)
     app.router.add_post("/cloud-sim/deepgram-tts", handle_cloud_deepgram_tts)
     app.router.add_post("/cloud-sim/openai-tts", handle_cloud_openai_tts)
+    app.router.add_post("/cloud-sim/openrouter/chat/completions", handle_cloud_openrouter_chat)
+    app.router.add_post("/cloud-sim/openrouter/audio/transcriptions", handle_cloud_groq_stt)
+    app.router.add_post("/cloud-sim/openrouter/audio/speech", handle_cloud_openrouter_speech)
     app.router.add_get("/cloud-sim/gemini-live", handle_cloud_gemini_live_ws)
     return app
 

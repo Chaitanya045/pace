@@ -133,10 +133,104 @@ pub fn assets_for_mode(stt_mode: &str, stt_provider: &str, tts_mode: &str) -> Ve
         && let Some(pocket) = pocket_tts_asset_for_host()
     {
         specs.push(pocket);
+        specs.extend([
+            AssetSpec {
+                id: "pocket-tts-wer-rl-yaml",
+                url: "https://raw.githubusercontent.com/kyutai-labs/pocket-tts/main/pocket_tts/config/english_2026-10_wer_rl.yaml",
+                sha256: Some("59b3c4d58316dfaf688a4e8279b76b31e4958ac862a7061b02a9ddac3e80b03b"),
+                dest_rel: "models/pocket-tts/english_2026-10_wer_rl.yaml",
+                archive_member_suffix: None,
+                executable: false,
+            },
+            AssetSpec {
+                id: "pocket-tts-voice-michael",
+                url: "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/embeddings_v3/michael.safetensors",
+                sha256: Some("20d3b5fc0ed11e35ac5e5bda0bfcf9f0881a2a8f1a16387165acc10494d87612"),
+                dest_rel: "models/pocket-tts/voices/michael.safetensors",
+                archive_member_suffix: None,
+                executable: false,
+            },
+            AssetSpec {
+                id: "pocket-tts-voice-eve",
+                url: "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/embeddings_v3/eve.safetensors",
+                sha256: Some("27f7bec5353e802a6530131418d8dd9bbaf4b512bdbee901d75fd2e8d5741e77"),
+                dest_rel: "models/pocket-tts/voices/eve.safetensors",
+                archive_member_suffix: None,
+                executable: false,
+            },
+        ]);
     }
 
     if stt_mode == "local" {
         match stt_provider {
+            "moonshine-v2" | "moonshine-v2-small" => {
+                specs.extend([
+                    AssetSpec {
+                        id: "moonshine-v2-small-adapter",
+                        url: "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/main/model/small-streaming-en/quantized_26_11_07/adapter.ort",
+                        sha256: Some("100d4806a3ba19b739fa9ae5c952e4d5267983090eea4a085e08d3e0bfd6875b"),
+                        dest_rel: "models/moonshine-v2-small/adapter.ort",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "moonshine-v2-small-cross-kv",
+                        url: "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/main/model/small-streaming-en/quantized_26_11_07/cross_kv.ort",
+                        sha256: Some("aa0ed033b7065ef744c36dce00228c708b43f2f2410e8ec782a960105c8595f7"),
+                        dest_rel: "models/moonshine-v2-small/cross_kv.ort",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "moonshine-v2-small-decoder-kv",
+                        url: "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/main/model/small-streaming-en/quantized_26_11_07/decoder_kv.ort",
+                        sha256: Some("e4fae3869851b861177b5e1619c77ec9262365b2747ec322298d11753e88b38d"),
+                        dest_rel: "models/moonshine-v2-small/decoder_kv.ort",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "moonshine-v2-small-encoder",
+                        url: "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/main/model/small-streaming-en/quantized_26_11_07/encoder.ort",
+                        sha256: Some("3d8f4b778135111f5c7653a7cc258e5809ef9fa9124bc85c03598c251460d012"),
+                        dest_rel: "models/moonshine-v2-small/encoder.ort",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "moonshine-v2-small-frontend-model",
+                        url: "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/main/model/small-streaming-en/quantized_26_11_07/frontend.model.ort",
+                        sha256: Some("4a8d5ef7e99a5e3011dbf09ffac4176056587f2aec20f885d606b9f55fbed408"),
+                        dest_rel: "models/moonshine-v2-small/frontend.model.ort",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "moonshine-v2-small-frontend-weights",
+                        url: "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/main/model/small-streaming-en/quantized_26_11_07/frontend.weights.ort",
+                        sha256: Some("5379f3dfebe849c6cbacf84f0aa7441956f9572efe1720d44aa267e7dff93056"),
+                        dest_rel: "models/moonshine-v2-small/frontend.weights.ort",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "moonshine-v2-small-config",
+                        url: "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/main/model/small-streaming-en/quantized_26_11_07/streaming_config.json",
+                        sha256: Some("26f02b6afb22d60871a5efd85c3d38e569cc0ddb6c5eb6e93d3260152ae8a47a"),
+                        dest_rel: "models/moonshine-v2-small/streaming_config.json",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                    AssetSpec {
+                        id: "moonshine-v2-small-tokenizer",
+                        url: "https://huggingface.co/moonshine-ai/moonshine-voice-assets/resolve/main/model/small-streaming-en/quantized_26_11_07/tokenizer.bin",
+                        sha256: Some("6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d"),
+                        dest_rel: "models/moonshine-v2-small/tokenizer.bin",
+                        archive_member_suffix: None,
+                        executable: false,
+                    },
+                ]);
+            }
             "parakeet" | "parakeet-v2" => {
                 specs.extend([
                     AssetSpec {
@@ -231,6 +325,43 @@ pub fn assets_for_mode(stt_mode: &str, stt_provider: &str, tts_mode: &str) -> Ve
     }
 
     specs
+}
+
+/// Optional Apache-2.0 Gradium Phonon 31M Q8 weights & US voices (`Easton`, `Zoey`).
+/// Only offered on x86_64 CPUs reporting AVX2+FMA at runtime (or non-x86 hosts).
+#[allow(dead_code)]
+pub fn phonon_31m_assets_if_supported() -> Vec<AssetSpec> {
+    #[cfg(target_arch = "x86_64")]
+    if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
+    {
+        return Vec::new();
+    }
+    vec![
+        AssetSpec {
+            id: "phonon-31m-en-q8",
+            url: "https://huggingface.co/gradium/phonon-31m-en/resolve/main/model.q8.gguf",
+            sha256: None,
+            dest_rel: "models/phonon-31m-en/model.q8.gguf",
+            archive_member_suffix: None,
+            executable: false,
+        },
+        AssetSpec {
+            id: "phonon-voice-easton",
+            url: "https://huggingface.co/gradium/phonon-voices/resolve/main/voices/LMDIYE0Oa377Qh6Z.safetensors",
+            sha256: None,
+            dest_rel: "models/phonon-voices/Easton.safetensors",
+            archive_member_suffix: None,
+            executable: false,
+        },
+        AssetSpec {
+            id: "phonon-voice-zoey",
+            url: "https://huggingface.co/gradium/phonon-voices/resolve/main/voices/NbpkqMVS3CJeq2j8.safetensors",
+            sha256: None,
+            dest_rel: "models/phonon-voices/Zoey.safetensors",
+            archive_member_suffix: None,
+            executable: false,
+        },
+    ]
 }
 
 fn ort_asset_for_host() -> Option<AssetSpec> {
