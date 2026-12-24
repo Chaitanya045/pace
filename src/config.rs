@@ -48,6 +48,16 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoordinatorConfig {
+    #[serde(default = "default_harness")]
+    pub harness: String,
+    #[serde(default)]
+    pub workspace_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
     #[serde(default)]
@@ -63,6 +73,11 @@ pub struct CoordinatorConfig {
 impl Default for CoordinatorConfig {
     fn default() -> Self {
         Self {
+            harness: default_harness(),
+            workspace_dir: None,
+            model: None,
+            command: None,
+            args: Vec::new(),
             thread_id: None,
             project_id: None,
             title: default_coordinator_title(),
@@ -265,6 +280,9 @@ pub struct CliOverrides<'a> {
     pub sim_port: Option<u16>,
     pub thread_id: Option<&'a str>,
     pub project: Option<&'a str>,
+    pub harness: Option<&'a str>,
+    pub workspace: Option<&'a Path>,
+    pub model: Option<&'a str>,
     pub approval_policy: Option<&'a str>,
     pub ack_policy: Option<&'a str>,
 }
@@ -303,8 +321,22 @@ impl Ipv4Cidr {
     }
 }
 
+fn default_harness() -> String {
+    "t3code".to_string()
+}
 fn default_coordinator_title() -> String {
     "PACE Voice".to_string()
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" {
+        return crate::skill::resolve_home_dir();
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return crate::skill::resolve_home_dir().join(rest);
+    }
+    path.to_path_buf()
 }
 fn default_auto() -> String {
     "auto".to_string()
@@ -558,6 +590,15 @@ impl AppConfig {
         if let Some(proj) = overrides.project {
             cfg.coordinator.project_id = Some(proj.to_string());
         }
+        if let Some(h) = overrides.harness {
+            cfg.coordinator.harness = h.to_string();
+        }
+        if let Some(ws) = overrides.workspace {
+            cfg.coordinator.workspace_dir = Some(ws.to_path_buf());
+        }
+        if let Some(m) = overrides.model {
+            cfg.coordinator.model = Some(m.to_string());
+        }
         if let Some(ap) = overrides.approval_policy {
             cfg.approval_policy = ApprovalPolicy::from_str(ap)?;
         }
@@ -655,6 +696,26 @@ impl AppConfig {
                 "Invalid transport.mode='{}': expected sim|sip|discord",
                 self.transport.mode
             );
+        }
+        if !matches!(
+            self.coordinator.harness.as_str(),
+            "t3code" | "claude" | "codex" | "opencode" | "custom-cli"
+        ) {
+            bail!(
+                "Invalid coordinator.harness='{}': expected t3code|claude|codex|opencode|custom-cli",
+                self.coordinator.harness
+            );
+        }
+        if self.coordinator.harness == "custom-cli"
+            && self
+                .coordinator
+                .command
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            bail!("coordinator.command is required when coordinator.harness='custom-cli'");
         }
         for cidr in &self.sip.allowed_cidrs {
             Ipv4Cidr::parse(cidr)?;
@@ -770,11 +831,33 @@ mod tests {
         assert_eq!(cfg.speech.tts.mode, "local");
         assert_eq!(cfg.effective_speech_mode(), "hybrid");
         assert_eq!(cfg.approval_policy, ApprovalPolicy::NotifyOnly);
-        assert_eq!(cfg.ack_policy, AckPolicy::None);
+        assert_eq!(cfg.ack_policy, AckPolicy::Earcon);
+        assert_eq!(cfg.coordinator.harness, "t3code");
         assert_eq!(cfg.coordinator.title, "PACE Voice");
         assert_eq!(cfg.backends.len(), 1);
         assert_eq!(cfg.backends[0].id, "t3code");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_harness_validation_and_tilde_expansion() {
+        let mut cfg = AppConfig::default();
+        cfg.coordinator.harness = "opencode".to_string();
+        assert!(cfg.validate().is_ok());
+
+        cfg.coordinator.harness = "unknown-agent".to_string();
+        assert!(cfg.validate().is_err());
+
+        cfg.coordinator.harness = "custom-cli".to_string();
+        cfg.coordinator.command = None;
+        assert!(cfg.validate().is_err());
+
+        cfg.coordinator.command = Some("my-agent".to_string());
+        assert!(cfg.validate().is_ok());
+
+        let expanded = expand_tilde(Path::new("~/projects/demo"));
+        assert!(expanded.ends_with("projects/demo"));
+        assert_ne!(expanded, Path::new("~/projects/demo"));
     }
 
     #[cfg(unix)]

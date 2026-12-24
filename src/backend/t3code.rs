@@ -23,8 +23,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use uuid::Uuid;
 
+#[cfg(test)]
 pub const DEFAULT_COORDINATOR_TITLE: &str = "PACE Voice";
-pub const COORDINATOR_AGENTS_MD: &str = include_str!("../../configs/coordinator-agents.md");
 const FALLBACK_APPROVAL_PROMPT: &str = "a pending command (inspect in T3 UI)";
 
 #[derive(Debug, Clone)]
@@ -33,6 +33,7 @@ pub struct T3CoordinatorConfig {
     pub token: Option<String>,
     pub explicit_thread_id: Option<String>,
     pub explicit_project_id: Option<String>,
+    pub workspace_dir: Option<PathBuf>,
     pub coordinator_title: String,
     pub state_file: PathBuf,
     pub model_selection: Option<Value>,
@@ -57,6 +58,8 @@ pub struct BindingState {
     pub thread_id: String,
     pub title: String,
     pub last_seen_sequence: u64,
+    #[serde(default)]
+    pub skill_primed: bool,
 }
 
 pub fn load_binding_state(path: &Path) -> Option<BindingState> {
@@ -79,39 +82,26 @@ pub fn save_binding_state_atomic(path: &Path, state: &BindingState) -> Result<()
     Ok(())
 }
 
-/// Ensures `~/.local/share/pace/voice-coordinator/AGENTS.md` exists and best-effort registers
-/// it as a T3 Code project titled `"PACE Voice"` when local `t3` CLI is available.
-pub fn ensure_coordinator_workspace(cli_path: Option<&Path>) -> Result<PathBuf> {
-    let dir = crate::assets::default_data_dir().join("voice-coordinator");
-    ensure_coordinator_workspace_at(&dir, cli_path)
-}
-
-pub fn ensure_coordinator_workspace_at(dir: &Path, cli_path: Option<&Path>) -> Result<PathBuf> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("Failed to create coordinator dir {}", dir.display()))?;
-    let agents_md = dir.join("AGENTS.md");
-    let needs_write = !agents_md.is_file()
-        || fs::metadata(&agents_md)
-            .map(|m| m.len() == 0)
-            .unwrap_or(true);
-    if needs_write {
-        fs::write(&agents_md, COORDINATOR_AGENTS_MD)
-            .with_context(|| format!("Failed to write {}", agents_md.display()))?;
+/// Best-effort registers a user-chosen workspace directory with T3 Code via `t3 project add`.
+/// Never creates or modifies `AGENTS.md` inside that directory.
+pub fn register_t3_project(dir: &Path, title: Option<&str>, cli_path: Option<&Path>) -> Result<()> {
+    let bin = resolve_t3_cli_path(cli_path)?;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["project", "add"]);
+    if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
+        cmd.args(["--title", t]);
     }
-    if let Ok(bin) = resolve_t3_cli_path(cli_path) {
-        let _ = std::process::Command::new(bin)
-            .args([
-                "project",
-                "add",
-                "--title",
-                DEFAULT_COORDINATOR_TITLE,
-                &dir.to_string_lossy(),
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    let dir_str = dir.to_string_lossy();
+    cmd.arg(dir_str.as_ref())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let status = cmd
+        .status()
+        .with_context(|| format!("Failed to invoke t3 project add for {}", dir.display()))?;
+    if !status.success() {
+        bail!("t3 project add exited with {status} for {}", dir.display());
     }
-    Ok(dir.to_path_buf())
+    Ok(())
 }
 
 /// Resolves the T3 CLI binary matching the running daemon version from
@@ -1082,6 +1072,8 @@ pub struct T3CoordinatorBackend {
     registry: Arc<Mutex<SessionRegistry>>,
     filter: Arc<Mutex<ThreadStreamFilter>>,
     suppress_commentary_for_turn: Arc<AtomicBool>,
+    skill_primed: Arc<AtomicBool>,
+    binding_state: Arc<Mutex<Option<BindingState>>>,
     connected: Mutex<Option<ConnectedState>>,
     shell_sequence: Arc<AtomicU64>,
 }
@@ -1096,6 +1088,8 @@ impl T3CoordinatorBackend {
             registry,
             filter: Arc::new(Mutex::new(ThreadStreamFilter::default())),
             suppress_commentary_for_turn: Arc::new(AtomicBool::new(false)),
+            skill_primed: Arc::new(AtomicBool::new(false)),
+            binding_state: Arc::new(Mutex::new(None)),
             connected: Mutex::new(None),
             shell_sequence: Arc::new(AtomicU64::new(0)),
         })
@@ -1116,11 +1110,13 @@ impl T3CoordinatorBackend {
 
     async fn resolve_and_bind_coordinator(&self, client: &T3WsClient) -> Result<String> {
         let seq = self.shell_sequence.load(Ordering::Relaxed);
+        let saved_state = load_binding_state(&self.cfg.state_file);
         enum BindPlan {
             Existing {
                 tid: String,
                 project_id: String,
                 persist: bool,
+                skill_primed: bool,
             },
             Launch {
                 project_id: String,
@@ -1130,6 +1126,8 @@ impl T3CoordinatorBackend {
 
         let plan = {
             let reg = self.registry.lock().await;
+            let has_explicit_target =
+                self.cfg.explicit_project_id.is_some() || self.cfg.workspace_dir.is_some();
             let target_project_res = self.resolve_target_project_id(&reg);
 
             // 1. Explicit override (--thread-id / PACE_COORDINATOR_THREAD_ID / config).
@@ -1145,23 +1143,34 @@ impl T3CoordinatorBackend {
                         "Explicit coordinator thread '{tid}' is not active in T3 Code; refusing to spawn an orphan thread"
                     );
                 };
+                let primed = saved_state.as_ref().is_some_and(|s| {
+                    s.server_url == self.cfg.server_url && s.thread_id == tid && s.skill_primed
+                });
                 BindPlan::Existing {
                     tid,
                     project_id: thr.project_id.clone(),
                     persist: true,
+                    skill_primed: primed,
                 }
-            } else if let Some(saved) = load_binding_state(&self.cfg.state_file).filter(|s| {
-                s.server_url == self.cfg.server_url
+            } else if let Some(saved) = saved_state.as_ref().filter(|s| {
+                let project_ok = !has_explicit_target
+                    || target_project_res
+                        .as_ref()
+                        .ok()
+                        .is_some_and(|pid| &s.project_id == pid);
+                project_ok
+                    && s.server_url == self.cfg.server_url
                     && reg
                         .threads
                         .get(&s.thread_id)
                         .is_some_and(ThreadInfo::is_active)
             }) {
-                // 2. Persisted binding verified against both server_url and active shell snapshot.
+                // 2. Persisted binding verified against server_url, optional target project, and active snapshot.
                 BindPlan::Existing {
-                    tid: saved.thread_id,
-                    project_id: saved.project_id,
+                    tid: saved.thread_id.clone(),
+                    project_id: saved.project_id.clone(),
                     persist: false,
+                    skill_primed: saved.skill_primed,
                 }
             } else if let Some(found) = reg
                 .threads
@@ -1169,7 +1178,7 @@ impl T3CoordinatorBackend {
                 .filter(|t| {
                     t.is_active()
                         && t.title == self.cfg.coordinator_title
-                        && (self.cfg.explicit_project_id.is_none()
+                        && (!has_explicit_target
                             || target_project_res.as_ref().ok() == Some(&t.project_id))
                 })
                 .max_by(|a, b| {
@@ -1180,10 +1189,14 @@ impl T3CoordinatorBackend {
                 })
             {
                 // 3. Most recently updated active thread titled "PACE Voice" in target project.
+                let primed = saved_state.as_ref().is_some_and(|s| {
+                    s.server_url == self.cfg.server_url && s.thread_id == found.id && s.skill_primed
+                });
                 BindPlan::Existing {
                     tid: found.id.clone(),
                     project_id: found.project_id.clone(),
                     persist: true,
+                    skill_primed: primed,
                 }
             } else {
                 let fallback_model_selection = reg
@@ -1205,18 +1218,19 @@ impl T3CoordinatorBackend {
             }
         };
 
-        let (tid, project_id, persist) = match plan {
+        let (tid, project_id, persist, skill_primed) = match plan {
             BindPlan::Existing {
                 tid,
                 project_id,
                 persist,
-            } => (tid, project_id, persist),
+                skill_primed,
+            } => (tid, project_id, persist, skill_primed),
             BindPlan::Launch {
                 project_id,
                 fallback_model_selection,
             } => {
-                // 4. Fresh launchThread (omit threadId and reuseExistingThread; omit initialMessage
-                // so workspace AGENTS.md does not trigger an unsolicited startup LLM turn).
+                // 4. Fresh launchThread (omit initialMessage so startup does not trigger an
+                // unsolicited LLM turn; turn 1 primes the global pace-voice skill once).
                 let model_sel = if let Some(cfg_sel) = &self.cfg.model_selection {
                     cfg_sel.clone()
                 } else if let Ok(server_cfg) = client.get_server_config().await
@@ -1231,22 +1245,23 @@ impl T3CoordinatorBackend {
                 let tid = client
                     .launch_thread(&project_id, &self.cfg.coordinator_title, model_sel, None)
                     .await?;
-                (tid, project_id, true)
+                (tid, project_id, true, false)
             }
         };
 
+        let state = BindingState {
+            server_url: self.cfg.server_url.clone(),
+            project_id,
+            thread_id: tid.clone(),
+            title: self.cfg.coordinator_title.clone(),
+            last_seen_sequence: seq,
+            skill_primed,
+        };
         if persist {
-            save_binding_state_atomic(
-                &self.cfg.state_file,
-                &BindingState {
-                    server_url: self.cfg.server_url.clone(),
-                    project_id,
-                    thread_id: tid.clone(),
-                    title: self.cfg.coordinator_title.clone(),
-                    last_seen_sequence: seq,
-                },
-            )?;
+            save_binding_state_atomic(&self.cfg.state_file, &state)?;
         }
+        self.skill_primed.store(skill_primed, Ordering::Relaxed);
+        *self.binding_state.lock().await = Some(state);
 
         Ok(tid)
     }
@@ -1256,13 +1271,38 @@ impl T3CoordinatorBackend {
             if reg.projects.contains_key(explicit) {
                 return Ok(explicit.clone());
             }
+            let explicit_canon =
+                fs::canonicalize(crate::config::expand_tilde(Path::new(explicit))).ok();
             if let Some(p) = reg.projects.values().find(|p| {
                 p.title.eq_ignore_ascii_case(explicit)
                     || p.workspace_root.as_deref() == Some(explicit.as_str())
+                    || (explicit_canon.is_some()
+                        && p.workspace_root
+                            .as_deref()
+                            .and_then(|r| fs::canonicalize(r).ok())
+                            == explicit_canon)
             }) {
                 return Ok(p.id.clone());
             }
             return Ok(explicit.clone());
+        }
+        if let Some(ws) = &self.cfg.workspace_dir {
+            let expanded = crate::config::expand_tilde(ws);
+            let target_canon = fs::canonicalize(&expanded).unwrap_or_else(|_| expanded.clone());
+            if let Some(p) = reg.projects.values().find(|p| {
+                p.workspace_root.as_deref().is_some_and(|root| {
+                    let root_p = Path::new(root);
+                    fs::canonicalize(root_p).unwrap_or_else(|_| root_p.to_path_buf())
+                        == target_canon
+                })
+            }) {
+                return Ok(p.id.clone());
+            }
+            bail!(
+                "Workspace '{}' is not registered in T3 Code; run `t3 project add \"{}\"` or re-run `pace setup`",
+                expanded.display(),
+                expanded.display()
+            );
         }
         if let Some(p) = reg
             .projects
@@ -1273,14 +1313,11 @@ impl T3CoordinatorBackend {
         }
         let mut sorted: Vec<&Project> = reg.projects.values().collect();
         sorted.sort_by(|a, b| a.id.cmp(&b.id));
-        sorted
-            .first()
-            .map(|p| p.id.clone())
-            .ok_or_else(|| {
-                anyhow!(
-                    "No projects registered in T3 Code; run `t3 project add --title \"PACE Voice\" <dir>` or pass --project"
-                )
-            })
+        sorted.first().map(|p| p.id.clone()).ok_or_else(|| {
+            anyhow!(
+                "No projects registered in T3 Code; run `t3 project add <dir>` or pass --project"
+            )
+        })
     }
 }
 
@@ -1586,7 +1623,7 @@ impl ConversationBackend for T3CoordinatorBackend {
 
         let (shell_sid, mut shell_rx) = client.subscribe_shell(0).await?;
         let mut initial_approvals = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             while let Some(item) = shell_rx.recv().await {
                 let mut reg = self.registry.lock().await;
                 match apply_shell_item(&item, &mut reg, &self.shell_sequence, None) {
@@ -1642,7 +1679,7 @@ impl ConversationBackend for T3CoordinatorBackend {
 
         let (thread_sid, mut thread_rx) = client.subscribe_thread(&coordinator_tid, 0).await?;
         // Wait for initial thread snapshot + synchronized marker so historical_ids are populated.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(item) = thread_rx.recv().await {
                 let mut flt = self.filter.lock().await;
                 if matches!(flt.apply(&item, false), ThreadFilterEvent::Synchronized) {
@@ -1822,7 +1859,16 @@ impl ConversationBackend for T3CoordinatorBackend {
         self.suppress_commentary_for_turn
             .store(opts.already_acknowledged.is_some(), Ordering::Relaxed);
 
-        let formatted_text = format_turn_text(text, &opts);
+        let formatted_body = format_turn_text(text, &opts);
+        let should_prime_skill = !self.skill_primed.load(Ordering::Relaxed);
+        let formatted_text = if should_prime_skill {
+            format!(
+                "{}\n{formatted_body}",
+                crate::skill::first_turn_skill_directive()
+            )
+        } else {
+            formatted_body
+        };
         let dispatch_mode = match (opts.delivery_intent.as_str(), active_run_id.as_deref()) {
             ("steer", Some(rid)) => json!({ "type": "steer_active", "targetRunId": rid }),
             ("restart", Some(rid)) => json!({ "type": "restart_active", "targetRunId": rid }),
@@ -1847,6 +1893,14 @@ impl ConversationBackend for T3CoordinatorBackend {
                 10,
             )
             .await?;
+
+        if should_prime_skill && !self.skill_primed.swap(true, Ordering::Relaxed) {
+            let mut guard = self.binding_state.lock().await;
+            if let Some(st) = guard.as_mut() {
+                st.skill_primed = true;
+                let _ = save_binding_state_atomic(&self.cfg.state_file, st);
+            }
+        }
 
         if is_steer_or_restart {
             let seq = val.get("sequence").and_then(Value::as_u64).unwrap_or(0);
@@ -2266,11 +2320,65 @@ mod tests {
             thread_id: "thr-pace-voice-proj-pace".into(),
             title: DEFAULT_COORDINATOR_TITLE.into(),
             last_seen_sequence: 42,
+            skill_primed: false,
         };
         save_binding_state_atomic(&path, &st).unwrap();
         let loaded = load_binding_state(&path).unwrap();
         assert_eq!(loaded, st);
         assert_ne!(loaded.server_url, "http://127.0.0.1:3773");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_target_project_matches_canonical_workspace_dir_and_rejects_unregistered() {
+        let dir = std::env::temp_dir().join(format!("pace-ws-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+
+        let mut reg = SessionRegistry::new(0);
+        reg.apply_event(ShellEvent::Snapshot {
+            projects: vec![Project {
+                id: "proj-user".into(),
+                title: "My App".into(),
+                workspace_root: Some(canon.to_string_lossy().into_owned()),
+            }],
+            threads: vec![],
+        });
+
+        let backend = T3CoordinatorBackend::new(T3CoordinatorConfig {
+            server_url: "http://127.0.0.1:18825".into(),
+            token: None,
+            explicit_thread_id: None,
+            explicit_project_id: None,
+            workspace_dir: Some(dir.clone()),
+            coordinator_title: DEFAULT_COORDINATOR_TITLE.into(),
+            state_file: dir.join("state.json"),
+            model_selection: None,
+            coalesce_ms: 0,
+            verbose: false,
+        });
+        assert_eq!(
+            backend.resolve_target_project_id(&reg).unwrap(),
+            "proj-user"
+        );
+
+        let miss = T3CoordinatorBackend::new(T3CoordinatorConfig {
+            server_url: "http://127.0.0.1:18825".into(),
+            token: None,
+            explicit_thread_id: None,
+            explicit_project_id: None,
+            workspace_dir: Some(dir.join("missing-project")),
+            coordinator_title: DEFAULT_COORDINATOR_TITLE.into(),
+            state_file: dir.join("state.json"),
+            model_selection: None,
+            coalesce_ms: 0,
+            verbose: false,
+        });
+        let err = miss
+            .resolve_target_project_id(&reg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("t3 project add"));
         let _ = fs::remove_dir_all(&dir);
     }
 

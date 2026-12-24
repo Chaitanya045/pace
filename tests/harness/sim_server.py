@@ -574,7 +574,11 @@ class SimState:
         # doesn't hijack subsequent user turns.
         user_part = low
         for line in low.splitlines():
-            if not line.startswith("[recent voice notices:") and not line.startswith("[already told user:"):
+            if (
+                not line.startswith("[recent voice notices:")
+                and not line.startswith("[already told user:")
+                and not line.startswith("[use the pace-voice skill")
+            ):
                 user_part = line.strip()
         if "skip docs" in user_part and "api-server" in user_part:
             return (

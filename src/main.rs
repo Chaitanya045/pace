@@ -7,14 +7,16 @@ mod registry;
 mod repl;
 mod setup;
 mod sim;
+mod skill;
 mod speech;
 mod transport;
 mod voice_loop;
 
 use anyhow::{Context, Result, bail};
 use backend::{
-    ConversationBackend,
-    t3code::{T3CoordinatorBackend, T3CoordinatorConfig, probe_ws_handshake},
+    ConversationBackend, build_conversation_backend,
+    cli_harness::{default_binary_for_harness, resolve_binary_on_path},
+    t3code::probe_ws_handshake,
 };
 use clap::Parser;
 use cli::{Cli, Commands};
@@ -51,13 +53,16 @@ fn run_init(path: &Path, preset: &str, force: bool) -> Result<()> {
     let body = match preset {
         "local" | "local-pocket" => include_str!("../configs/local-pocket.example.json"),
         "local-phonon" => include_str!("../configs/local-phonon.example.json"),
+        "hybrid-openrouter" | "openrouter" => {
+            include_str!("../configs/hybrid-openrouter.example.json")
+        }
         "hybrid-deepgram" => include_str!("../configs/hybrid-deepgram.example.json"),
         "featherweight-cloud" | "cloud" => {
             include_str!("../configs/featherweight-cloud.example.json")
         }
         "t3-audio-cpp" => include_str!("../configs/t3-audio-cpp.example.json"),
         other => bail!(
-            "Unknown preset '{other}': expected local-pocket|local-phonon|hybrid-deepgram|featherweight-cloud|t3-audio-cpp"
+            "Unknown preset '{other}': expected local-pocket|local-phonon|hybrid-openrouter|hybrid-deepgram|featherweight-cloud|t3-audio-cpp"
         ),
     };
     if let Some(parent) = path.parent()
@@ -123,10 +128,33 @@ async fn run_doctor(
         )
     });
 
-    let t3_ws_probe = match probe_ws_handshake(&t3_url, t3_token.as_deref()).await {
-        Ok(()) => json!({ "reachable": true, "url": t3_url }),
-        Err(e) => json!({ "reachable": false, "url": t3_url, "error": e.to_string() }),
+    let t3_ws_probe = if cfg.coordinator.harness == "t3code" || t3_url_override.is_some() {
+        match probe_ws_handshake(&t3_url, t3_token.as_deref()).await {
+            Ok(()) => json!({ "reachable": true, "url": t3_url }),
+            Err(e) => json!({ "reachable": false, "url": t3_url, "error": e.to_string() }),
+        }
+    } else {
+        json!({ "reachable": false, "url": t3_url, "skipped": true })
     };
+
+    let cli_binary = if cfg.coordinator.harness == "t3code" {
+        None
+    } else {
+        let req_bin = cfg
+            .coordinator
+            .command
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| default_binary_for_harness(&cfg.coordinator.harness));
+        req_bin.and_then(resolve_binary_on_path)
+    };
+    let harness_ready = if cfg.coordinator.harness == "t3code" {
+        t3_ws_probe["reachable"].as_bool() == Some(true)
+    } else {
+        cli_binary.is_some()
+    };
+    let skill_installed = skill::is_pace_voice_skill_installed();
+    let skill_path = skill::canonical_skill_path();
 
     let t3_voice_url = t3_url_override
         .map(String::from)
@@ -162,12 +190,19 @@ async fn run_doctor(
         "speech_mode": cfg.effective_speech_mode(),
         "speech_backend_label": cfg.speech_backend_label(),
         "coordinator": {
+            "harness": cfg.coordinator.harness,
+            "workspace_dir": cfg.coordinator.workspace_dir,
+            "model": cfg.coordinator.model,
             "title": cfg.coordinator.title,
             "thread_id": cfg.coordinator.thread_id,
             "project_id": cfg.coordinator.project_id,
             "state_file": cfg.effective_coordinator_state_file(),
             "approval_policy": cfg.approval_policy.to_string(),
             "ack_policy": cfg.ack_policy.to_string(),
+            "skill_installed": skill_installed,
+            "skill_path": skill_path,
+            "cli_binary": cli_binary,
+            "harness_ready": harness_ready,
             "t3_ws_probe": t3_ws_probe
         },
         "assets": {
@@ -189,6 +224,8 @@ async fn run_doctor(
         "secrets_present": {
             "DEEPGRAM_API_KEY": has_env("DEEPGRAM_API_KEY"),
             "INWORLD_API_KEY": has_env("INWORLD_API_KEY"),
+            "OPENROUTER_API_KEY": has_env("OPENROUTER_API_KEY"),
+            "OPENCODE_API_KEY": has_env("OPENCODE_API_KEY"),
             "GROQ_API_KEY": has_env("GROQ_API_KEY"),
             "OPENAI_API_KEY": has_env("OPENAI_API_KEY"),
             "FISH_API_KEY": has_env("FISH_API_KEY"),
@@ -210,10 +247,12 @@ async fn run_doctor(
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "PACE {} | speech={} | coordinator={} (approval={}, ack={}) | local_assets={}/{}/{} | sip_pw={} | discord_dave={}",
+            "PACE {} | speech={} | harness={} (ready={}, skill={}) | approval={} ack={} | local_assets={}/{}/{} | sip_pw={} | discord_dave={}",
             env!("CARGO_PKG_VERSION"),
             cfg.effective_speech_mode(),
-            cfg.coordinator.title,
+            cfg.coordinator.harness,
+            harness_ready,
+            skill_installed,
             cfg.approval_policy,
             cfg.ack_policy,
             if ort_ok { "ort" } else { "missing-ort" },
@@ -252,34 +291,19 @@ async fn init_voice_pipeline(
         cfg.speech.turn.walking_hold_ms,
     )?;
 
-    let t3_cfg = cfg
+    let (backend, _session_label) = build_conversation_backend(cfg, secrets, None, verbose).await?;
+
+    let t3_token = cfg
         .backends
         .iter()
         .find(|b| b.id == "t3code")
-        .context("Missing t3code backend configuration")?;
-    let t3_token = resolve_secret(
-        t3_cfg.token_env.as_deref().unwrap_or("PACE_T3_TOKEN"),
-        t3_cfg.token.as_deref(),
-        secrets,
-    );
-    let t3_backend = T3CoordinatorBackend::new(T3CoordinatorConfig {
-        server_url: t3_cfg.url.clone(),
-        token: t3_token.clone(),
-        explicit_thread_id: cfg.coordinator.thread_id.clone(),
-        explicit_project_id: cfg.coordinator.project_id.clone(),
-        coordinator_title: cfg.coordinator.title.clone(),
-        state_file: cfg.effective_coordinator_state_file(),
-        model_selection: cfg.coordinator.model_selection.clone(),
-        coalesce_ms: cfg.effective_coalesce_ms(),
-        verbose,
-    });
-    t3_backend.connect().await.with_context(|| {
-        format!(
-            "Failed to connect to T3 Code backend at {} (set PACE_T3_TOKEN if required)",
-            t3_cfg.url
-        )
-    })?;
-    let backend: Arc<dyn ConversationBackend> = t3_backend;
+        .and_then(|t3_cfg| {
+            resolve_secret(
+                t3_cfg.token_env.as_deref().unwrap_or("PACE_T3_TOKEN"),
+                t3_cfg.token.as_deref(),
+                secrets,
+            )
+        });
 
     let shared_t3_audio = if cfg.speech.backend == "t3" {
         Some(Arc::new(T3AudioCppAdapter::new(
@@ -364,6 +388,9 @@ async fn init_voice_pipeline(
 async fn run_start(
     config: Option<&Path>,
     transport_override: Option<&str>,
+    harness: Option<&str>,
+    workspace: Option<&Path>,
+    model: Option<&str>,
     thread_id: Option<&str>,
     project: Option<&str>,
     approval_policy: Option<&str>,
@@ -374,6 +401,9 @@ async fn run_start(
     let mut cfg = AppConfig::load(
         config,
         CliOverrides {
+            harness,
+            workspace,
+            model,
             thread_id,
             project,
             approval_policy,
@@ -474,10 +504,11 @@ async fn run_start(
             ));
 
             println!(
-                "PACE SIP/RTP daemon listening on {} (rtp={}:{}, codec=PCMU/8000, speech={}, approval={}, ack={}, device={})",
+                "PACE SIP/RTP daemon listening on {} (rtp={}:{}, codec=PCMU/8000, harness={}, speech={}, approval={}, ack={}, device={})",
                 cfg.sip.bind_addr,
                 cfg.sip.advertise_ip,
                 cfg.sip.rtp_port,
+                cfg.coordinator.harness,
                 cfg.speech_backend_label(),
                 cfg.approval_policy,
                 cfg.ack_policy,
@@ -541,7 +572,8 @@ async fn run_start(
                 ));
 
                 println!(
-                    "PACE Discord Voice DAVE daemon starting (speech={}, approval={}, ack={}, device={}, allowed_users={})",
+                    "PACE Discord Voice DAVE daemon starting (harness={}, speech={}, approval={}, ack={}, device={}, allowed_users={})",
+                    cfg.coordinator.harness,
                     cfg.speech_backend_label(),
                     cfg.approval_policy,
                     cfg.ack_policy,
@@ -587,6 +619,9 @@ async fn main() -> Result<()> {
             non_interactive,
             transport,
             preset,
+            harness,
+            workspace,
+            model,
             skip_download,
             config,
             assets_dir,
@@ -595,11 +630,22 @@ async fn main() -> Result<()> {
                 non_interactive,
                 transport: transport.as_deref(),
                 preset: preset.as_deref(),
+                harness: harness.as_deref(),
+                workspace: workspace.as_deref(),
+                model: model.as_deref(),
                 skip_download,
                 config_path: config.as_deref(),
                 assets_dir: assets_dir.as_deref(),
             })
             .await
+        }
+        Commands::InstallSkill { harness, dir } => {
+            let extra = dir.into_iter().collect::<Vec<_>>();
+            let installed = skill::install_pace_voice_skill(harness.as_deref(), &extra)?;
+            for p in &installed {
+                println!("Installed pace-voice skill: {}", p.display());
+            }
+            Ok(())
         }
         Commands::Init {
             path,
@@ -628,6 +674,9 @@ async fn main() -> Result<()> {
         Commands::Start {
             config,
             transport,
+            harness,
+            workspace,
+            model,
             thread_id,
             project,
             approval_policy,
@@ -649,6 +698,9 @@ async fn main() -> Result<()> {
             run_start(
                 config.as_deref(),
                 transport.as_deref(),
+                harness.as_deref(),
+                workspace.as_deref(),
+                model.as_deref(),
                 thread_id.as_deref(),
                 project.as_deref(),
                 approval_policy.as_deref(),
@@ -662,6 +714,9 @@ async fn main() -> Result<()> {
             config,
             sim_port,
             cloud_base_url,
+            harness,
+            workspace,
+            model,
             thread_id,
             project,
             approval_policy,
@@ -671,6 +726,9 @@ async fn main() -> Result<()> {
                 config_path: config.as_deref(),
                 sim_port,
                 cloud_base_url: cloud_base_url.as_deref(),
+                harness: harness.as_deref(),
+                workspace: workspace.as_deref(),
+                model: model.as_deref(),
                 thread_id: thread_id.as_deref(),
                 project: project.as_deref(),
                 approval_policy: approval_policy.as_deref(),

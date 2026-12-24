@@ -1,11 +1,11 @@
 ---
 name: verify-pace
-description: "Verify PACE v0.4.0 (pace-voice / pace CLI) end to end: launch the isolated T3 Code v2 simulator, run read-only doctor checks, drive setup, init, Discord Voice DAVE guards, SIP loopback, coordinator thread binding, approval hydration and policies, and local/hybrid/cloud/T3 audio.cpp speech modes, capture proof artifacts, and tear down cleanly. Use when modifying PACE CLI, setup, assets, speech pipelines, approval rules, coordinator backend, Discord voice, or SIP transport."
+description: "Verify PACE v0.4.0 (pace-voice / pace CLI) end to end: launch the isolated T3 Code v2 simulator, run read-only doctor checks, drive setup, install-skill, init, Discord Voice DAVE guards, SIP loopback, multi-harness backend checks, coordinator thread binding, approval hydration and policies, and local/hybrid/cloud/T3 audio.cpp speech modes, capture proof artifacts, and tear down cleanly. Use when modifying PACE CLI, setup, skills, assets, speech pipelines, approval rules, coordinator or CLI harness backends, Discord voice, or SIP transport."
 ---
 
 # Verify PACE
 
-PACE is a single-binary Rust CLI and voice bridge (`pace`, built from crate `pace-voice` v0.4.0) that connects hands-free audio over Discord Voice DAVE E2EE (`songbird 0.6.1`, `davey`, and `serenity 0.12.5`, enabled by default) or embedded RFC 3261 SIP/RTP to one `PACE Voice` coordinator thread in T3 Code v2. Primary user surfaces are `pace setup`, `pace init`, `pace doctor`, `pace start`, `pace repl`, `pace sim`, and `pace sip-selftest`.
+PACE is a single-binary Rust CLI and voice bridge (`pace`, built from crate `pace-voice` v0.4.0) that connects hands-free audio over Discord Voice DAVE E2EE (`songbird 0.6.1`, `davey`, and `serenity 0.12.5`, enabled by default) or embedded RFC 3261 SIP/RTP to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or a custom CLI coding agent, guided by the portable `pace-voice` Agent Skill. Primary user surfaces are `pace setup`, `pace install-skill`, `pace init`, `pace doctor`, `pace start`, `pace repl`, `pace sim`, and `pace sip-selftest`.
 
 ## Launch
 
@@ -47,9 +47,11 @@ Read [features/README.md](./features/README.md) first, then follow the matching 
 
 ```sh
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sip-selftest
-.cursor/skills/verify-pace/scripts/control-pace.sh cli -- setup --non-interactive --transport discord --preset local-pocket --skip-download --config /tmp/pace-verify-proof/setup-discord.json --assets-dir /tmp/pace-verify-proof/assets
-.cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --config /tmp/pace-verify-proof/setup-discord.json --json
+HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- install-skill
+HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- setup --non-interactive --transport discord --preset hybrid-openrouter --harness opencode --workspace /tmp/pace-verify-proof/ws --skip-download --config /tmp/pace-verify-proof/setup-discord.json --assets-dir /tmp/pace-verify-proof/assets
+HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --config /tmp/pace-verify-proof/setup-discord.json --json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --speech-mode local --out /tmp/pace-verify-proof/sim-local.json
+.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid-openrouter.example.json --out /tmp/pace-verify-proof/sim-hybrid-openrouter.json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid-deepgram.example.json --out /tmp/pace-verify-proof/sim-hybrid-deepgram.json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/featherweight-cloud.example.json --out /tmp/pace-verify-proof/sim-featherweight-cloud.json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --speech-backend t3 --out /tmp/pace-verify-proof/sim-t3-audio.json

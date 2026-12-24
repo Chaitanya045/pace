@@ -26,10 +26,11 @@
     "t3_voice_url": "http://127.0.0.1:3773"
   },
   "coordinator": {
+    "harness": "t3code",
     "title": "PACE Voice"
   },
   "approval_policy": "notify-only",
-  "ack_policy": "none",
+  "ack_policy": "earcon",
   "transport": { "mode": "discord" },
   "discord": {
     "bot_token_env": "DISCORD_BOT_TOKEN",

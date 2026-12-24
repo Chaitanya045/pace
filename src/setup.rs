@@ -1,11 +1,19 @@
-//! Interactive 4-step `pace setup` wizard (MIT `cliclack`) plus `--non-interactive` mode.
+//! Interactive 5-step `pace setup` wizard (MIT `cliclack`) plus `--non-interactive` mode.
 
 use crate::assets::{
     assets_for_mode, default_config_path, default_data_dir, default_secrets_path,
     download_verified_asset, load_manifest_lock, save_manifest_lock, write_secrets_0600,
 };
-use crate::backend::{ApprovalPolicy, t3code::ensure_coordinator_workspace};
-use crate::config::{AppConfig, BackendEndpointConfig, stt_api_key_env, tts_api_key_env};
+use crate::backend::{
+    AckPolicy, ApprovalPolicy,
+    cli_harness::{default_binary_for_harness, resolve_binary_on_path},
+    t3code::register_t3_project,
+};
+use crate::config::{
+    AppConfig, BackendEndpointConfig, expand_tilde, load_secrets_map, stt_api_key_env,
+    tts_api_key_env,
+};
+use crate::skill::{canonical_skill_path, install_pace_voice_skill};
 use crate::speech::{
     init_ort, ort_dylib_filename, tts::PocketTtsServer, turn::SmartTurnDetector, vad::SileroVad,
 };
@@ -24,6 +32,9 @@ pub struct SetupArgs<'a> {
     pub non_interactive: bool,
     pub transport: Option<&'a str>,
     pub preset: Option<&'a str>,
+    pub harness: Option<&'a str>,
+    pub workspace: Option<&'a Path>,
+    pub model: Option<&'a str>,
     pub skip_download: bool,
     pub config_path: Option<&'a Path>,
     pub assets_dir: Option<&'a Path>,
@@ -46,7 +57,13 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         .unwrap_or_else(default_secrets_path);
 
     let mut cfg = AppConfig::default();
-    let mut secrets: HashMap<String, String> = HashMap::new();
+    // Preserve existing secrets when re-running `pace setup`.
+    let mut secrets: HashMap<String, String> = if secrets_path.is_file() {
+        load_secrets_map(&secrets_path).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     let http = Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -78,11 +95,11 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         )?;
     }
 
-    // Step 1: Transport
+    // Step 1/5: Transport
     let transport = if let Some(t) = args.transport {
         t.to_string()
     } else if interactive {
-        cliclack::select("Step 1/4: How will you talk to PACE from your phone?")
+        cliclack::select("Step 1/5: How will you talk to PACE from your phone?")
             .item(
                 "discord",
                 "Discord Voice (Recommended)",
@@ -100,44 +117,6 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
     };
     cfg.transport.mode = transport.clone();
 
-    // Step 2: Speech preset (zero brain API keys — T3 Code coordinator handles all reasoning)
-    let preset = if let Some(p) = args.preset {
-        p.to_string()
-    } else if interactive {
-        cliclack::select("Step 2/4: Choose your Speech stack (T3 Code handles reasoning):")
-            .item(
-                "local-pocket",
-                "100% Local Pocket wer_rl (Recommended, $0 offline)",
-                "Moonshine v2 Small INT8 STT + Pocket 100M wer_rl TTS (zero API keys)",
-            )
-            .item(
-                "local-phonon",
-                "100% Local Phonon 31M ($0 offline, fast)",
-                "Moonshine v2 Small INT8 STT + Phonon 31M Q8 TTS (AVX2+FMA)",
-            )
-            .item(
-                "hybrid-deepgram",
-                "Hybrid Deepgram STT + Local Pocket TTS",
-                "Deepgram Nova-3 STT (en-IN) + Local Pocket 100M wer_rl TTS",
-            )
-            .item(
-                "featherweight-cloud",
-                "Featherweight Cloud Speech (~75 MB RAM)",
-                "Deepgram Nova-3 STT + Inworld TTS-2 Flash WS",
-            )
-            .item(
-                "t3-audio-cpp",
-                "T3 Audio.cpp Local Speech",
-                "Reuse T3 Code's built-in /api/voice local STT + TTS",
-            )
-            .interact()?
-            .to_string()
-    } else {
-        "local-pocket".to_string()
-    };
-    apply_preset(&mut cfg, &preset)?;
-
-    // Step 3: Transport, speech keys, and T3 Code coordinator settings
     if transport == "discord" {
         if interactive {
             cliclack::note(
@@ -146,12 +125,15 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
                  2. Bot -> Reset Token -> copy token (optional: turn Public Bot OFF)\n\
                  3. Paste token below; PACE auto-discovers your Application ID and User ID",
             )?;
-            let existing = std::env::var("DISCORD_BOT_TOKEN").ok();
+            let existing = std::env::var("DISCORD_BOT_TOKEN")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| secrets.get("DISCORD_BOT_TOKEN").cloned());
             let token_in: String = if let Some(tok) = existing {
-                let use_env = cliclack::confirm("Use DISCORD_BOT_TOKEN from environment?")
+                let use_existing = cliclack::confirm("Use existing DISCORD_BOT_TOKEN?")
                     .initial_value(true)
                     .interact()?;
-                if use_env {
+                if use_existing {
                     tok
                 } else {
                     cliclack::password("Discord Bot Token")
@@ -226,8 +208,10 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
             cfg.sip.advertise_ip = ip.clone();
             cfg.sip.bind_addr = format!("{ip}:5060");
         }
-        let pw = format!("pace-{}", uuid::Uuid::new_v4().simple());
-        secrets.insert(cfg.sip.password_env.clone(), pw);
+        if !secrets.contains_key(&cfg.sip.password_env) {
+            let pw = format!("pace-{}", uuid::Uuid::new_v4().simple());
+            secrets.insert(cfg.sip.password_env.clone(), pw);
+        }
         if interactive {
             cliclack::note(
                 "Linphone SIP fields",
@@ -241,7 +225,71 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         }
     }
 
+    // Step 2/5: Speech stack (local or cloud including OpenRouter) + ack chime
+    let preset = if let Some(p) = args.preset {
+        p.to_string()
+    } else if interactive {
+        cliclack::select("Step 2/5: Choose your Speech stack (local or cloud):")
+            .item(
+                "local-pocket",
+                "100% Local Pocket wer_rl (Recommended, $0 offline)",
+                "Moonshine v2 Small INT8 STT + Pocket 100M wer_rl TTS (zero API keys)",
+            )
+            .item(
+                "local-phonon",
+                "100% Local Phonon 31M ($0 offline, fast)",
+                "Moonshine v2 Small INT8 STT + Phonon 31M Q8 TTS (AVX2+FMA)",
+            )
+            .item(
+                "hybrid-openrouter",
+                "Hybrid OpenRouter STT + Local Pocket TTS",
+                "OpenRouter Deepgram Nova-3 / Whisper STT + Local Pocket 100M wer_rl TTS",
+            )
+            .item(
+                "hybrid-deepgram",
+                "Hybrid Deepgram STT + Local Pocket TTS",
+                "Direct Deepgram Nova-3 STT (en-IN) + Local Pocket 100M wer_rl TTS",
+            )
+            .item(
+                "featherweight-cloud",
+                "Featherweight Cloud Speech (~75 MB RAM)",
+                "Deepgram Nova-3 STT + Inworld TTS-2 Flash WS",
+            )
+            .item(
+                "t3-audio-cpp",
+                "T3 Audio.cpp Local Speech",
+                "Reuse T3 Code's built-in /api/voice local STT + TTS",
+            )
+            .interact()?
+            .to_string()
+    } else {
+        "local-pocket".to_string()
+    };
+    apply_preset(&mut cfg, &preset)?;
+
     if interactive {
+        if cfg.speech.stt.provider == "openrouter" {
+            let stt_model = cliclack::select("OpenRouter STT model:")
+                .item(
+                    "deepgram/nova-3",
+                    "deepgram/nova-3 (Recommended)",
+                    "Best Indian-English & accent accuracy (~$0.0043/min)",
+                )
+                .item(
+                    "openai/whisper-large-v3-turbo",
+                    "openai/whisper-large-v3-turbo",
+                    "Ultra low cost (~$0.0002/min)",
+                )
+                .interact()?;
+            cfg.speech.stt.model = Some(stt_model.to_string());
+
+            let stt_lang = cliclack::select("STT language:")
+                .item("en-IN", "en-IN (Indian English)", "")
+                .item("en", "en (General English)", "")
+                .interact()?;
+            cfg.speech.stt.language = Some(stt_lang.to_string());
+        }
+
         let mut needed_keys: Vec<&'static str> = Vec::new();
         if cfg.speech.stt.mode == "cloud" {
             let k = stt_api_key_env(&cfg.speech.stt.provider);
@@ -256,50 +304,197 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
             }
         }
         for key_name in needed_keys {
-            if let Ok(val) = std::env::var(key_name)
-                && !val.is_empty()
-            {
-                secrets.insert(key_name.to_string(), val);
-                cliclack::log::success(format!("Detected {key_name} in environment"))?;
-                continue;
-            }
-            let entered: String = cliclack::password(format!("Enter {key_name}"))
-                .mask('*')
-                .interact()?;
-            if !entered.trim().is_empty() {
-                secrets.insert(key_name.to_string(), entered.trim().to_string());
-            }
+            prompt_secret_if_missing(key_name, &mut secrets)?;
         }
 
-        let proj_in: String = cliclack::input(
-            "Step 3/4: Optional T3 Code project ID/title for PACE Voice (blank for dedicated workspace):",
-        )
-        .required(false)
-        .interact()?;
-        if !proj_in.trim().is_empty() {
-            cfg.coordinator.project_id = Some(proj_in.trim().to_string());
-        }
-
-        let appr_choice = cliclack::select("Command approval policy:")
+        let ack_choice = cliclack::select("Acknowledgment sound before agent replies:")
             .item(
-                "notify-only",
-                "Notify Only (Recommended)",
-                "Speak hydrated command aloud; approve via Discord buttons or T3 UI",
+                "earcon",
+                "Subtle chime (Recommended)",
+                "Warm 90 ms earcon if the agent stays quiet for 350 ms",
             )
+            .item("none", "None", "Agent narration only (zero chime)")
             .item(
-                "voice-strict",
-                "Voice Strict (Hands-free walking)",
-                "Allow explicit 'approve once' / 'decline' for <=160-char hydrated commands",
+                "reflex-ack",
+                "Spoken filler",
+                "Immediate local spoken acknowledgment before agent replies",
             )
             .interact()?;
-        cfg.approval_policy = if appr_choice == "voice-strict" {
-            ApprovalPolicy::VoiceStrict
-        } else {
-            ApprovalPolicy::NotifyOnly
+        cfg.ack_policy = match ack_choice {
+            "none" => AckPolicy::None,
+            "reflex-ack" => AckPolicy::ReflexAck,
+            _ => AckPolicy::Earcon,
         };
     }
 
+    // Step 3/5: Coding agent harness, user-chosen workspace, optional model, and skill install
     let t3_ok = probe_http_ok(&http, "http://127.0.0.1:3773").await;
+    let harness = if let Some(h) = args.harness {
+        h.to_string()
+    } else if interactive {
+        let t3_desc = if t3_ok {
+            "Detected at :3773 (cross-project coordinator + voice approvals)"
+        } else {
+            "Not running at :3773 (start T3 Code before running pace start)"
+        };
+        let status_desc = |bin: &str, base: &str| {
+            if resolve_binary_on_path(bin).is_some() {
+                format!("{base} (detected)")
+            } else {
+                format!("{base} (not found on PATH)")
+            }
+        };
+        let oc_desc = status_desc("opencode", "OpenRouter, OpenCode Go, Ollama local");
+        let cl_desc = status_desc("claude", "Anthropic Claude Code CLI");
+        let cx_desc = status_desc("codex", "OpenAI Codex CLI");
+        cliclack::select("Step 3/5: Which coding agent harness should PACE talk to?")
+            .item("t3code", "T3 Code", t3_desc)
+            .item("opencode", "OpenCode CLI", &oc_desc)
+            .item("claude", "Claude Code CLI", &cl_desc)
+            .item("codex", "Codex CLI", &cx_desc)
+            .item(
+                "custom-cli",
+                "Custom CLI command",
+                "Bring any CLI coding agent",
+            )
+            .interact()?
+            .to_string()
+    } else {
+        "t3code".to_string()
+    };
+    cfg.coordinator.harness = harness.clone();
+
+    let default_ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workspace_dir = if let Some(ws) = args.workspace {
+        expand_tilde(ws)
+    } else if interactive {
+        let default_str = default_ws.to_string_lossy().into_owned();
+        let ws_in: String = cliclack::input("Workspace directory for this agent session:")
+            .default_input(&default_str)
+            .interact()?;
+        expand_tilde(Path::new(ws_in.trim()))
+    } else {
+        default_ws
+    };
+    cfg.coordinator.workspace_dir = Some(workspace_dir.clone());
+
+    if let Some(m) = args.model {
+        cfg.coordinator.model = Some(m.to_string());
+    } else if interactive {
+        match harness.as_str() {
+            "t3code" => {
+                let proj_in: String = cliclack::input(
+                    "Optional T3 Code project ID/title (blank to match workspace directory):",
+                )
+                .required(false)
+                .interact()?;
+                if !proj_in.trim().is_empty() {
+                    cfg.coordinator.project_id = Some(proj_in.trim().to_string());
+                }
+            }
+            "opencode" | "claude" | "codex" => {
+                let model_preset = cliclack::select("Agent model preference:")
+                    .item(
+                        "default",
+                        "Harness default (Recommended)",
+                        "Use CLI's own configured model",
+                    )
+                    .item(
+                        "openrouter",
+                        "OpenRouter cloud model",
+                        "openrouter/deepseek/deepseek-v4.1-flash-1214",
+                    )
+                    .item(
+                        "opencode-go",
+                        "OpenCode Go model",
+                        "opencode-go/deepseek-v4.1-flash-fast",
+                    )
+                    .item("ollama", "Local Ollama model", "ollama/qwen3:8b")
+                    .item(
+                        "custom",
+                        "Custom model string",
+                        "Type any provider/model slug",
+                    )
+                    .interact()?;
+                match model_preset {
+                    "openrouter" => {
+                        cfg.coordinator.model =
+                            Some("openrouter/deepseek/deepseek-v4.1-flash-1214".to_string());
+                        prompt_secret_if_missing("OPENROUTER_API_KEY", &mut secrets)?;
+                    }
+                    "opencode-go" => {
+                        cfg.coordinator.model =
+                            Some("opencode-go/deepseek-v4.1-flash-fast".to_string());
+                        prompt_secret_if_missing("OPENCODE_API_KEY", &mut secrets)?;
+                    }
+                    "ollama" => {
+                        cfg.coordinator.model = Some("ollama/qwen3:8b".to_string());
+                    }
+                    "custom" => {
+                        let m_in: String = cliclack::input("Model slug (provider/model):")
+                            .required(false)
+                            .interact()?;
+                        if !m_in.trim().is_empty() {
+                            cfg.coordinator.model = Some(m_in.trim().to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "custom-cli" => {
+                let cmd_in: String =
+                    cliclack::input("Custom CLI executable path or name:").interact()?;
+                cfg.coordinator.command = Some(cmd_in.trim().to_string());
+                let args_in: String = cliclack::input(
+                    "Arguments (optional; supports {prompt}, {workspace}, {session_id}, {model}):",
+                )
+                .required(false)
+                .interact()?;
+                cfg.coordinator.args = args_in.split_whitespace().map(str::to_string).collect();
+            }
+            _ => {}
+        }
+    }
+
+    // Install portable `pace-voice` skill globally (never writes workspace AGENTS.md).
+    let installed_skills = install_pace_voice_skill(Some(&harness), &[]).unwrap_or_default();
+
+    // Register user's chosen workspace directory with T3 Code only when `t3code` is selected.
+    if harness == "t3code" {
+        let _ = register_t3_project(&workspace_dir, None, None);
+    }
+
+    // Step 4/5: Approval policy
+    if interactive {
+        if harness == "t3code" {
+            let appr_choice = cliclack::select("Step 4/5: Command approval policy:")
+                .item(
+                    "notify-only",
+                    "Notify Only (Recommended)",
+                    "Speak hydrated command aloud; approve via Discord buttons or T3 UI",
+                )
+                .item(
+                    "voice-strict",
+                    "Voice Strict (Hands-free walking)",
+                    "Allow explicit 'approve once' / 'decline' for <=160-char hydrated commands",
+                )
+                .interact()?;
+            cfg.approval_policy = if appr_choice == "voice-strict" {
+                ApprovalPolicy::VoiceStrict
+            } else {
+                ApprovalPolicy::NotifyOnly
+            };
+        } else {
+            cfg.approval_policy = ApprovalPolicy::NotifyOnly;
+            cliclack::note(
+                "Step 4/5: Approval policy",
+                format!(
+                    "Set to notify-only. Interactive command approvals are managed directly by {harness}."
+                ),
+            )?;
+        }
+    }
+
     cfg.backends = vec![BackendEndpointConfig {
         id: "t3code".to_string(),
         url: "http://127.0.0.1:3773".to_string(),
@@ -307,21 +502,36 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         token_env: Some("PACE_T3_TOKEN".to_string()),
         cli_path: None,
     }];
+    cfg.validate()?;
 
-    // Seed dedicated ~/.local/share/pace/voice-coordinator/AGENTS.md only during `pace setup`.
-    let seeded_dir = ensure_coordinator_workspace(None).ok();
     if interactive {
-        let seed_note = seeded_dir
-            .as_ref()
-            .map(|p| format!("\nCoordinator skill: {}", p.join("AGENTS.md").display()))
-            .unwrap_or_default();
+        let bin_note = default_binary_for_harness(&harness)
+            .map(|b| {
+                if resolve_binary_on_path(b).is_some() {
+                    format!("{b} detected")
+                } else {
+                    format!("{b} missing from PATH")
+                }
+            })
+            .unwrap_or_else(|| {
+                if harness == "t3code" {
+                    if t3_ok {
+                        "T3 Code reachable (:3773)".to_string()
+                    } else {
+                        "T3 Code not running (:3773)".to_string()
+                    }
+                } else {
+                    "custom-cli configured".to_string()
+                }
+            });
         cliclack::note(
-            "T3 Code Coordinator",
+            "Agent Harness Ready",
             format!(
-                "T3 Code (:3773): {}\nApproval policy: {}{}",
-                if t3_ok { "reachable" } else { "not running" },
-                cfg.approval_policy,
-                seed_note
+                "Harness: {harness} ({bin_note})\nWorkspace: {}\nSkill: {}\nAck: {} | Approval: {}",
+                workspace_dir.display(),
+                canonical_skill_path().display(),
+                cfg.ack_policy,
+                cfg.approval_policy
             ),
         )?;
     }
@@ -337,7 +547,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
     }
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg)?)?;
 
-    // Step 4: Asset download & live smoke checks
+    // Step 5/5: Asset download & live smoke checks
     if !args.skip_download {
         let specs = assets_for_mode(
             &cfg.speech.stt.mode,
@@ -373,16 +583,49 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
             cfg_path.display()
         ))?;
     } else {
+        let skill_summary = installed_skills
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| canonical_skill_path().display().to_string());
         println!(
-            "PACE setup complete: config={} transport={} speech={}/{} approval_policy={}",
+            "PACE setup complete: config={} transport={} speech={}/{} harness={} workspace={} approval_policy={} ack_policy={} skill={}",
             cfg_path.display(),
             cfg.transport.mode,
             cfg.speech.stt.mode,
             cfg.speech.stt.provider,
-            cfg.approval_policy
+            cfg.coordinator.harness,
+            workspace_dir.display(),
+            cfg.approval_policy,
+            cfg.ack_policy,
+            skill_summary
         );
     }
 
+    Ok(())
+}
+
+fn prompt_secret_if_missing(key_name: &str, secrets: &mut HashMap<String, String>) -> Result<()> {
+    if let Ok(val) = std::env::var(key_name)
+        && !val.is_empty()
+    {
+        secrets.insert(key_name.to_string(), val);
+        cliclack::log::success(format!("Detected {key_name} in environment"))?;
+        return Ok(());
+    }
+    if secrets.get(key_name).is_some_and(|v| !v.is_empty()) {
+        let keep = cliclack::confirm(format!("Keep existing {key_name} from secrets.json?"))
+            .initial_value(true)
+            .interact()?;
+        if keep {
+            return Ok(());
+        }
+    }
+    let entered: String = cliclack::password(format!("Enter {key_name}"))
+        .mask('*')
+        .interact()?;
+    if !entered.trim().is_empty() {
+        secrets.insert(key_name.to_string(), entered.trim().to_string());
+    }
     Ok(())
 }
 
@@ -413,6 +656,19 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
             cfg.speech.tts.provider = "phonon".to_string();
             cfg.speech.tts.model = None;
             cfg.speech.tts.voice = Some("Easton".to_string());
+        }
+        "hybrid-openrouter" | "openrouter" => {
+            cfg.speech.backend = "auto".to_string();
+            cfg.speech.stt.mode = "cloud".to_string();
+            cfg.speech.stt.provider = "openrouter".to_string();
+            cfg.speech.stt.model = Some("deepgram/nova-3".to_string());
+            cfg.speech.stt.language = Some("en-IN".to_string());
+            cfg.speech.stt.hotwords_enabled = Some(true);
+            cfg.speech.tts.mode = "local".to_string();
+            cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.model = None;
+            cfg.speech.tts.voice = Some("michael".to_string());
+            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
         }
         "hybrid-deepgram" => {
             cfg.speech.backend = "auto".to_string();
@@ -445,7 +701,7 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
             cfg.speech.tts.provider = "t3-audio-cpp".to_string();
         }
         other => bail!(
-            "Unknown preset '{other}': expected local-pocket|local-phonon|hybrid-deepgram|featherweight-cloud|t3-audio-cpp"
+            "Unknown preset '{other}': expected local-pocket|local-phonon|hybrid-openrouter|hybrid-deepgram|featherweight-cloud|t3-audio-cpp"
         ),
     }
     Ok(())
@@ -648,7 +904,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preset_mapping_covers_all_five_speech_presets() {
+    fn preset_mapping_covers_all_six_speech_presets() {
         let mut cfg = AppConfig::default();
 
         apply_preset(&mut cfg, "local-pocket").unwrap();
@@ -660,6 +916,14 @@ mod tests {
         assert_eq!(cfg.speech.stt.provider, "moonshine-v2-small");
         assert_eq!(cfg.speech.tts.provider, "phonon");
         assert_eq!(cfg.speech.tts.voice.as_deref(), Some("Easton"));
+
+        apply_preset(&mut cfg, "hybrid-openrouter").unwrap();
+        assert_eq!(cfg.speech.stt.mode, "cloud");
+        assert_eq!(cfg.speech.stt.provider, "openrouter");
+        assert_eq!(cfg.speech.stt.model.as_deref(), Some("deepgram/nova-3"));
+        assert_eq!(cfg.speech.stt.language.as_deref(), Some("en-IN"));
+        assert_eq!(cfg.speech.tts.mode, "local");
+        assert_eq!(cfg.speech.tts.provider, "pocket");
 
         apply_preset(&mut cfg, "hybrid-deepgram").unwrap();
         assert_eq!(cfg.speech.stt.mode, "cloud");

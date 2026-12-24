@@ -1,18 +1,17 @@
 # PACE
 
-PACE (Pocket Agent Control Engine) is a single-binary Rust voice bridge for T3 Code v2. Keep your phone locked in a pocket with Bluetooth earbuds over Discord Voice DAVE E2EE or SIP/RTP over Tailscale to talk to one `PACE Voice` coordinator thread in T3 Code.
+PACE (Pocket Agent Control Engine) is a single-binary Rust voice bridge for coding agents. Keep your phone locked in a pocket with Bluetooth earbuds over Discord Voice DAVE E2EE or SIP/RTP over Tailscale to talk to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or any custom CLI coding agent in the workspace directory you choose.
 
-PACE v0.4.0 removes the custom LLM brain and extra LLM API keys. T3 Code's coordinator thread runs all reasoning and cross-project orchestration, and the full conversation stays visible in the T3 Code UI.
+PACE runs zero custom LLM brain. Your chosen coding agent handles all reasoning and tools, guided by a portable `pace-voice` Agent Skill (`skills/pace-voice/SKILL.md`) that PACE installs globally without modifying `AGENTS.md` in any workspace.
 
-## What changed in v0.4.0
+## Highlights
 
-- Single-coordinator-thread T3 Code v2 bridge (`T3CoordinatorBackend`) over `@effect/rpc` WebSocket with ticket auth, strict 1-to-1 `Ack` framing, and `ConversationBackend` isolation.
-- Zero custom LLM brain and zero extra LLM API keys. The `PACE Voice` thread uses T3 Code's own orchestration tools (`t3_thread_list`, `t3_thread_search`, `t3_thread_read`, `t3_thread_send`, `t3_thread_launch`, `t3_thread_interrupt`, and `t3_pending_request`).
-- Four-step idempotent coordinator binding (`--thread-id`, `~/.config/pace/coordinator-state.json`, active `PACE Voice` title lookup, or deterministic `orchestration.launchThread` with `reuseExistingThread: true`) plus a seeded voice skill at `~/.local/share/pace/voice-coordinator/AGENTS.md`.
-- Stream filtering (`ThreadStreamFilter`) with UTF-16 offset validation that blocks `plan`, `reasoning`, and `proposed_plan` from speech output and suppresses stale deltas on barge-in.
-- Five speech presets covering local ONNX and Pocket TTS, local Phonon 31M Q8, hybrid Deepgram STT, featherweight cloud speech, and T3 `audio.cpp`.
-- Two-mode `ApprovalPolicy` (`notify-only` default, opt-in `voice-strict`) with `orchestration.getThreadProjection` command hydration and automatic `notify-only` downgrade for commands over 160 characters.
-- Configurable `AckPolicy` (`none` default so the coordinator agent narrates what it is doing directly, plus opt-in `earcon` and `reflex-ack`).
+- Multi-harness `ConversationBackend` support: `t3code` (T3 Code v2 `@effect/rpc` WebSocket coordinator thread), `opencode` (`opencode run --format json`), `claude` (`claude -p --output-format stream-json`), `codex` (`codex exec --json`), and `custom-cli`.
+- Portable `pace-voice` Agent Skill (`skills/pace-voice/SKILL.md`) installed automatically by `pace setup` or on demand with `pace install-skill` into `~/.agents/skills/pace-voice/SKILL.md` and existing harness skill directories, primed once on turn 1 of a new session.
+- User-chosen workspace directory (`coordinator.workspace_dir` or `--workspace`) on your machine with zero dummy projects and zero `AGENTS.md` edits.
+- Six speech presets covering local ONNX and Pocket TTS, local Phonon 31M Q8, hybrid OpenRouter STT (`deepgram/nova-3` or `openai/whisper-large-v3-turbo`), hybrid Deepgram STT, featherweight cloud speech, and T3 `audio.cpp`.
+- Two-mode `ApprovalPolicy` for T3 Code (`notify-only` default, opt-in `voice-strict`) with `orchestration.getThreadProjection` command hydration and automatic `notify-only` downgrade for commands over 160 characters.
+- Configurable `AckPolicy` (`earcon` default warm 90 ms chime, plus opt-in `none` and `reflex-ack`), paired with immediate pre-tool clause flushing so agent progress sentences speak before slow tools finish.
 
 ## Quickstart
 
@@ -24,17 +23,17 @@ cargo binstall pace-voice
 cargo build --release --features discord-dave-bundled-opus
 ```
 
-Run the 4-step interactive setup wizard. It configures Discord Voice or SIP over Tailscale, selects one of the 5 speech presets, seeds `~/.local/share/pace/voice-coordinator/AGENTS.md`, downloads SHA-256-verified speech assets into `~/.local/share/pace`, and runs local smoke checks.
+Run the 5-step interactive setup wizard. It configures Discord Voice or SIP over Tailscale, chooses local or cloud speech (including OpenRouter), selects your coding agent harness and workspace directory, installs the global `pace-voice` skill, downloads SHA-256-verified speech assets into `~/.local/share/pace`, and runs local smoke checks.
 
 ```sh
 pace setup
 ```
 
-Connect to your local T3 Code server by issuing a scoped orchestration token and registering the coordinator workspace if `pace setup` could not reach the `t3` CLI.
+If you choose T3 Code, issue a scoped orchestration token and register your chosen workspace directory if `pace setup` could not invoke the `t3` CLI.
 
 ```sh
 export PACE_T3_TOKEN="$(t3 auth session issue --scope orchestration:read --scope orchestration:operate --ttl 30d --label pace-voice --token-only)"
-t3 project add --title "PACE Voice" ~/.local/share/pace/voice-coordinator
+t3 project add /path/to/your/workspace
 ```
 
 Start PACE and join your Discord voice channel, or call over Tailscale with Linphone in SIP mode.
@@ -53,78 +52,84 @@ PACE single binary (Rust)
   - Silero VAD v6.3 + 2-tier Smart Turn v3.2 (240 ms probe, 600 ms fast commit, 1450 ms walking hold)
   - Duck-and-Verify barge-in + CancelAwarePcmPipe (<25 ms cutoff) + SmartClauseChunker
   - STT: Local (Moonshine v2 Small, Parakeet TDT v2, Cohere Nano, Moonshine Tiny, T3 audio.cpp)
-         OR Cloud (Deepgram Nova-3, Groq, OpenRouter, OpenCode Go, Mistral, OpenAI)
+         OR Cloud (OpenRouter Deepgram Nova-3 / Whisper, Deepgram Nova-3, Groq, OpenCode Go, Mistral, OpenAI)
   - TTS: Local (Kyutai Pocket 100M wer_rl, Phonon 31M Q8, T3 audio.cpp)
          OR Cloud (Inworld TTS-2 Flash WS, Deepgram Aura-2 WS, OpenRouter, Fish, OpenAI)
   - Host safety: getThreadProjection approval hydration, 160-char voice cap,
                  negation-first classifier, acceptAlways and acceptForSession ban, owner allowlist
-  - Proactive burst coalescer (zero coordinator dispatches) + AckPolicy (earcon, reflex-ack, none)
+  - AckPolicy (earcon default, none, reflex-ack) + portable pace-voice skill priming
   v
-T3 Code v2 server (:3773, @effect/rpc WebSocket)
-  - One "PACE Voice" coordinator thread (visible in T3 Code UI)
-  - Cross-project orchestration tools manage all worker threads across projects
+Coding agent harness (in your chosen workspace directory)
+  - T3 Code v2 (:3773, @effect/rpc WebSocket coordinator thread)
+  - OpenCode CLI (opencode run --format json)
+  - Claude Code CLI (claude -p --output-format stream-json)
+  - Codex CLI (codex exec --json)
+  - Custom CLI (configured command and args)
 ```
 
 ## Speech presets
 
-Every preset uses T3 Code's coordinator thread for reasoning, so zero LLM brain keys are needed. Choose a preset in `pace setup` or `pace init --preset <name>`.
+Choose a preset in `pace setup` or `pace init --preset <name>`.
 
 | Preset | Alias | STT | TTS | Speech keys | Notes |
 |---|---|---|---|---|---|
 | `local-pocket` | `local` | Local `moonshine-v2-small` (`en`) | Local Pocket 100M `wer_rl` (`michael`) | 0 | Recommended default, 100% offline, `$0` |
 | `local-phonon` | | Local `moonshine-v2-small` (`en`) | Local Phonon 31M Q8 (`Easton`) | 0 | Offline, AVX2+FMA `ptts` sidecar, `$0` |
+| `hybrid-openrouter` | `openrouter` | OpenRouter `deepgram/nova-3` (`en-IN`) | Local Pocket 100M `wer_rl` (`michael`) | 1 | `OPENROUTER_API_KEY`, switchable to `openai/whisper-large-v3-turbo` |
 | `hybrid-deepgram` | | Deepgram `nova-3` (`en-IN`) | Local Pocket 100M `wer_rl` (`michael`) | 1 | `DEEPGRAM_API_KEY`, accent-tuned STT |
 | `featherweight-cloud` | `cloud` | Deepgram `nova-3` (`en-IN`) | Inworld `inworld-tts-2-flash` WS (`Dennis`) | 2 | `DEEPGRAM_API_KEY` + `INWORLD_API_KEY`, ~75 MB RAM |
 | `t3-audio-cpp` | | T3 Code `/api/voice` local STT | T3 Code `/api/voice` local TTS | 0 | Reuses T3 Code's built-in `audio.cpp` endpoints |
 
-Starter examples for all 5 presets live in `configs/`.
+Starter examples for all 6 presets live in `configs/`.
 
-## Coordinator thread binding
+## Coding agent harnesses and the `pace-voice` skill
 
-PACE binds to one active `"PACE Voice"` coordinator thread on startup and reconnects to the same thread across restarts without spawning orphans. Resolution follows 4 steps in order.
+Set `coordinator.harness` in config (or pass `--harness <name> --workspace <dir> [--model <slug>]`) to pick any supported harness:
 
-1. Explicit override via `--thread-id`, `PACE_COORDINATOR_THREAD_ID`, or `coordinator.thread_id`. Startup fails closed if that thread is not active.
-2. Persisted binding in `~/.config/pace/coordinator-state.json` (override with `coordinator.state_file`), verified against both `server_url` and the active T3 shell snapshot.
-3. Most recently updated active thread titled `PACE Voice` (or `coordinator.title`) in the target project. Select a project with `--project` or `coordinator.project_id` using its ID, title, or workspace root.
-4. Deterministic `orchestration.launchThread` with `threadId: "thr-pace-voice-<projectId>"`, `reuseExistingThread: true`, and the voice skill from `configs/coordinator-agents.md` as the initial message.
+- `t3code` (default): Connects over `@effect/rpc` WebSocket to one persistent coordinator thread. Resolves binding via `--thread-id`, `coordinator-state.json`, active `PACE Voice` title lookup (matching `coordinator.workspace_dir` or `coordinator.project_id` when set), or a fresh `orchestration.launchThread` call. Fails loudly with an actionable `t3 project add` hint if `workspace_dir` is not yet registered in T3 Code.
+- `opencode`: Spawns `opencode run --format json --dir <workspace>` and resumes the saved `session_id` across turns (works with OpenRouter, OpenCode Go, or local Ollama models).
+- `claude`: Spawns `claude -p --output-format stream-json --verbose --include-partial-messages` in `<workspace>` and resumes with `--resume <session_id>`.
+- `codex`: Spawns `codex exec --json --skip-git-repo-check` in `<workspace>` and resumes with `codex exec resume --json --skip-git-repo-check <session_id> -` (without `-C`).
+- `custom-cli`: Spawns `coordinator.command` with `coordinator.args` (supporting `{prompt}`, `{workspace}`, `{session_id}`, `{model}` placeholders and `PACE_WORKSPACE`, `PACE_SESSION_ID`, `PACE_MODEL` env vars).
 
-`pace setup` writes the voice skill to `~/.local/share/pace/voice-coordinator/AGENTS.md` and registers that directory as the `PACE Voice` project when the `t3` CLI is available. By default, PACE launches the coordinator thread with a fast, low-reasoning model selection (`antigravity` / `gemini-4-neon` with `thought_level: "low"`), which you can override via `coordinator.model_selection`.
+`pace setup` and `pace install-skill` write `skills/pace-voice/SKILL.md` atomically to `~/.agents/skills/pace-voice/SKILL.md` and mirror it into existing harness skill folders (`~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.cursor/skills`, `~/.gemini/config/skills`, and `~/.t3/userdata/providers/antigravity/*/config/skills`, deduplicating symlinks). On turn 1 of a new thread or CLI session, PACE prepends a one-line skill directive once and persists `skill_primed: true` in `coordinator-state.json`. PACE never creates or modifies `AGENTS.md` in any workspace.
 
 ## Approval and acknowledgment policies
 
 ### Approval policy (`approval_policy`)
 
-Real T3 Code shell events omit command details on pending runtime requests. When a worker thread requests command approval, PACE calls `orchestration.getThreadProjection` to hydrate the exact `requestId` prompt before announcing anything aloud.
+For `t3code`, shell events omit command details on pending runtime requests. PACE calls `orchestration.getThreadProjection` to hydrate the exact `requestId` prompt before announcing anything aloud.
 
-- `notify-only` (default): PACE speaks the hydrated command aloud, posts Discord `Approve Once` and `Decline` buttons in the companion channel, and refuses spoken approval locally without sending a wire decision. Approve or decline from Discord buttons or the T3 Code UI.
-- `voice-strict` (opt-in via `--approval-policy voice-strict` or config): Allows spoken `approve once` (sends `decision: "accept"`) or `decline` (sends `decision: "decline"`) for the exact FIFO `requestId`. Any command longer than 160 characters or missing a hydrated prompt automatically downgrades to `notify-only`.
+- `notify-only` (default): PACE speaks the hydrated command aloud, posts Discord `Approve Once` and `Decline` buttons in the companion channel, and refuses spoken approval locally without sending a wire decision. CLI harnesses always run in `notify-only` mode and manage command approvals themselves.
+- `voice-strict` (opt-in for `t3code` via `--approval-policy voice-strict` or config): Allows spoken `approve once` (sends `decision: "accept"`) or `decline` (sends `decision: "decline"`) for the exact FIFO `requestId`. Any command longer than 160 characters or missing a hydrated prompt automatically downgrades to `notify-only`.
 
-The host-side classifier intercepts approval utterances before the coordinator thread sees them. It rejects filler (`yeah`, `okay`, `uh-huh`), rejects mixed filler (`yeah approve once`), bans `acceptAlways`, `accept_always`, `acceptForSession`, and `accept_for_session` in both the classifier and the wire validator, and gives negation (`don't`, `do not`, `never`, `no`, `cancel`, `decline`) strict precedence over `approve once`. Normal follow-up questions pass through to the coordinator.
+The host-side classifier intercepts approval utterances before the coordinator sees them, rejects filler (`yeah`, `okay`, `uh-huh`) and mixed filler (`yeah approve once`), bans `acceptAlways`, `accept_always`, `acceptForSession`, and `accept_for_session` at both classifier and wire boundaries, and gives negation strict precedence over `approve once`.
 
 ### Acknowledgment policy (`ack_policy`)
 
-- `none` (default): No canned chime or filler. The coordinator thread itself emits a brief, specific spoken sentence describing what it is doing before calling tools, and PACE flushes that sentence to TTS immediately.
-- `earcon` (opt-in via `--ack-policy earcon` or config): Plays a cached 90 ms warm earcon if the coordinator stays silent for 350 ms after turn commit.
-- `reflex-ack` (opt-in via `--ack-policy reflex-ack` or config): Speaks a short local acknowledgment immediately for substantive requests, prepends `[Already told user: "..."]` to the coordinator turn, and suppresses coordinator `commentary` deltas so you do not hear duplicate progress cues. Skips greetings, stop words, pending approvals, and barge-in pivots.
+- `earcon` (default): Plays a cached 90 ms warm chime if the agent stays silent for 350 ms after turn commit.
+- `none` (opt-in via `--ack-policy none` or config): Silent until the agent emits its own spoken narration sentence before running tools.
+- `reflex-ack` (opt-in via `--ack-policy reflex-ack` or config): Speaks a short local acknowledgment immediately for substantive requests, prepends `[Already told user: "..."]`, and suppresses coordinator `commentary` deltas.
 
 ## Safety rules
 
 - Spoken output strips raw internal IDs (`thr-`, `proj-`, `req-`) and UUIDs.
-- `ThreadStreamFilter` drops `plan`, `reasoning`, and `proposed_plan` items so internal chain-of-thought is never spoken aloud.
+- Stream parsers drop `plan`, `reasoning`, `thinking`, and `proposed_plan` items so internal chain-of-thought is never spoken aloud.
 - Discord Voice maps each SSRC to a Discord user ID and drops audio packets, slash commands, and button clicks from anyone outside `discord.allowed_user_ids`.
 - Secret files are written atomically with Unix `0600` permissions (`mode & 0o077 == 0`). Environment variables override `secrets_file`, which overrides inline config fields.
 - Deepgram STT requests always send `mip_opt_out=true`.
-- Proactive worker completions and failures coalesce locally (`coalesce_ms`, default `2500 ms`) with zero coordinator dispatches, exclude the coordinator thread itself, and attach `[Recent voice notices: "..."]` to your next turn.
+- CLI harnesses only receive explicit provider env keys when unset in the parent environment, and barge-in kills the active child immediately.
 
 ## Useful commands
 
 ```sh
-pace setup [--non-interactive] [--transport discord|sip] [--preset <name>] [--skip-download]
+pace setup [--non-interactive] [--transport discord|sip] [--preset <name>] [--harness <name>] [--workspace <dir>] [--model <slug>] [--skip-download]
+pace install-skill [--harness <name>] [--dir <path>]
 pace init --preset <name> --path pace.json [--force]
 pace doctor --config ~/.config/pace/pace.json --json
 pace sip-selftest
-pace start --config ~/.config/pace/pace.json [--transport discord|sip] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none]
-pace repl [--config ~/.config/pace/pace.json] [--sim-port 18770] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict]
+pace start --config ~/.config/pace/pace.json [--transport discord|sip] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none]
+pace repl [--config ~/.config/pace/pace.json] [--sim-port 18770] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict]
 pace sim --sim-port 18770 [--config <file>] [--speech-mode local|cloud] [--speech-backend t3] [--out <file>]
 ```
 

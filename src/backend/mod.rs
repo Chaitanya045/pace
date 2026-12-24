@@ -1,10 +1,14 @@
+pub mod cli_harness;
 pub mod t3code;
 
-use anyhow::{Result, bail};
+use crate::config::{AppConfig, expand_tilde, resolve_secret};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,9 +136,9 @@ impl FromStr for ApprovalPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AckPolicy {
+    #[default]
     Earcon,
     ReflexAck,
-    #[default]
     None,
 }
 
@@ -211,7 +215,82 @@ pub enum ConversationEvent {
     VocabularyUpdated(Vec<String>),
 }
 
-/// Minimal single-session conversation backend boundary (T3 Code v2 coordinator thread today).
+/// Builds and connects the configured `ConversationBackend` (`t3code`, `claude`, `codex`,
+/// `opencode`, or `custom-cli`), returning the backend handle and a human-readable session label.
+pub async fn build_conversation_backend(
+    cfg: &AppConfig,
+    secrets: &HashMap<String, String>,
+    sim_port: Option<u16>,
+    verbose: bool,
+) -> Result<(Arc<dyn ConversationBackend>, String)> {
+    let state_file = if let Some(port) = sim_port {
+        std::env::temp_dir().join(format!("pace-repl-state-{port}.json"))
+    } else {
+        cfg.effective_coordinator_state_file()
+    };
+
+    match cfg.coordinator.harness.as_str() {
+        "t3code" => {
+            let t3_cfg = cfg
+                .backends
+                .iter()
+                .find(|b| b.id == "t3code")
+                .context("Missing t3code backend configuration")?;
+            let token = resolve_secret(
+                t3_cfg.token_env.as_deref().unwrap_or("PACE_T3_TOKEN"),
+                t3_cfg.token.as_deref(),
+                secrets,
+            )
+            .or_else(|| sim_port.map(|_| "test-token".to_string()));
+            let backend = t3code::T3CoordinatorBackend::new(t3code::T3CoordinatorConfig {
+                server_url: t3_cfg.url.clone(),
+                token,
+                explicit_thread_id: cfg.coordinator.thread_id.clone(),
+                explicit_project_id: cfg.coordinator.project_id.clone(),
+                workspace_dir: cfg.coordinator.workspace_dir.clone(),
+                coordinator_title: cfg.coordinator.title.clone(),
+                state_file,
+                model_selection: cfg.coordinator.model_selection.clone(),
+                coalesce_ms: cfg.effective_coalesce_ms(),
+                verbose,
+            });
+            backend.connect().await.with_context(|| {
+                format!(
+                    "Failed to connect to T3 Code backend at {} (set PACE_T3_TOKEN if required)",
+                    t3_cfg.url
+                )
+            })?;
+            let label = backend.coordinator_thread_id().await.unwrap_or_default();
+            Ok((backend, label))
+        }
+        "claude" | "codex" | "opencode" | "custom-cli" => {
+            let workspace_dir = cfg
+                .coordinator
+                .workspace_dir
+                .as_deref()
+                .map(expand_tilde)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let backend = cli_harness::CliAgentBackend::new(cli_harness::CliHarnessConfig {
+                harness: cfg.coordinator.harness.clone(),
+                workspace_dir: workspace_dir.clone(),
+                title: cfg.coordinator.title.clone(),
+                state_file,
+                model: cfg.coordinator.model.clone(),
+                command: cfg.coordinator.command.clone(),
+                args: cfg.coordinator.args.clone(),
+                secrets: secrets.clone(),
+                verbose,
+            });
+            backend.connect().await?;
+            let label = format!("{}:{}", cfg.coordinator.harness, workspace_dir.display());
+            Ok((backend, label))
+        }
+        other => bail!("Unsupported coordinator.harness '{other}'"),
+    }
+}
+
+/// Minimal single-session conversation backend boundary (T3 Code v2 or CLI coding agent).
 #[async_trait]
 pub trait ConversationBackend: Send + Sync {
     async fn connect(&self) -> Result<()>;

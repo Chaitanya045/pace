@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[command(
     name = "pace",
     version,
-    about = "PACE (Pocket Agent Control Engine): hands-free walking voice bridge for T3 Code"
+    about = "PACE (Pocket Agent Control Engine): hands-free walking voice bridge for any coding agent"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -14,7 +14,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Interactive 4-step onboarding wizard (Discord/SIP, speech preset, coordinator, assets).
+    /// Interactive 5-step onboarding wizard (transport, speech, harness & workspace, approvals, assets).
     Setup {
         #[arg(long, default_value_t = false)]
         non_interactive: bool,
@@ -22,12 +22,25 @@ pub enum Commands {
         transport: Option<String>,
         #[arg(long)]
         preset: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long, default_value_t = false)]
         skip_download: bool,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
         assets_dir: Option<PathBuf>,
+    },
+    /// Install the portable `pace-voice` Agent Skill into global coding-agent skill directories.
+    InstallSkill {
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
     /// Write a starter PACE configuration file.
     Init {
@@ -62,6 +75,12 @@ pub enum Commands {
         #[arg(long)]
         transport: Option<String>,
         #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
         thread_id: Option<String>,
         #[arg(long)]
         project: Option<String>,
@@ -80,7 +99,7 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         verbose: bool,
     },
-    /// Interactive text REPL against a running T3 Code coordinator thread or simulator.
+    /// Interactive text REPL against a configured coding-agent harness or simulator.
     Repl {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -88,6 +107,12 @@ pub enum Commands {
         sim_port: Option<u16>,
         #[arg(long)]
         cloud_base_url: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long)]
         thread_id: Option<String>,
         #[arg(long)]

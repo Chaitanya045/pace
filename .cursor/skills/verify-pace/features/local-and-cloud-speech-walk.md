@@ -6,13 +6,13 @@ PACE runs Silero VAD v6.3 and calibrated 2-tier Smart Turn v3.2 (`240 ms` probe,
 
 - `speech-local-pocket` runs local ONNX INT8 STT (`moonshine-v2-small` under `--speech-mode local` or `configs/local-pocket.example.json`) and supervised Kyutai Pocket TTS 100M `wer_rl` at `$0`.
 - `speech-local-phonon` pairs local `moonshine-v2-small` STT with the optional AVX2+FMA Gradium Phonon 31M Q8 (`ptts`) TTS sidecar (`configs/local-phonon.example.json`) at `$0`.
-- `speech-hybrid-and-cloud` routes cloud STT and optional cloud TTS through `/cloud-sim/deepgram-stt`, `/cloud-sim/inworld/tts/ws`, or `/cloud-sim/deepgram/v1/speak` (`configs/hybrid-deepgram.example.json` and `configs/featherweight-cloud.example.json`, `simulated_cloud: true`, `measured_sim_cloud_run_usd > 0`).
+- `speech-hybrid-and-cloud` routes cloud STT and optional cloud TTS through `/cloud-sim/openrouter/audio/transcriptions`, `/cloud-sim/deepgram-stt`, `/cloud-sim/inworld/tts/ws`, or `/cloud-sim/deepgram/v1/speak` (`configs/hybrid-openrouter.example.json`, `configs/hybrid-deepgram.example.json`, and `configs/featherweight-cloud.example.json`, `simulated_cloud: true`).
 - `speech-pause-and-barge-in` survives the `1.10 s` mid-sentence pause in `s2_pause_mid_sentence.wav` and cuts off `CancelAwarePcmPipe` playout in under `25 ms` on `s5_barge_in.wav`.
 - `speech-t3-audio-cpp-and-cpu-fallback` exercises 30-bit LE framing and single-slot queuing on `/api/voice/*` (`--speech-backend t3` or `configs/t3-audio-cpp.example.json`), and reports honest build-time CPU fallback on `--device cuda`.
 
 ## How to get to it (user POV)
 
-- Pass any of the 5 preset configs in `configs/`: `local-pocket.example.json`, `local-phonon.example.json`, `hybrid-deepgram.example.json`, `featherweight-cloud.example.json`, or `t3-audio-cpp.example.json`.
+- Pass any of the 6 preset configs in `configs/`: `local-pocket.example.json`, `local-phonon.example.json`, `hybrid-openrouter.example.json`, `hybrid-deepgram.example.json`, `featherweight-cloud.example.json`, or `t3-audio-cpp.example.json`.
 - Override speech and policy flags on `pace sim` with `--speech-mode`, `--speech-backend t3`, `--approval-policy`, `--ack-policy`, `--device`, `--cloud-base-url`, `--coalesce-ms`, or asset-dir flags.
 
 ## Driving it with control-pace
@@ -23,6 +23,7 @@ Preconditions:
 - Assets resolve via `PACE_ASSETS_DIR` (or `PACE_MODELS_DIR`, `PACE_BIN_DIR`, `PACE_LIB_DIR`), `./models/silero_vad.onnx`, or XDG `~/.local/share/pace`, and `PACE_FIXTURES_DIR` points at `s1_multi_intent.wav` through `s5_barge_in.wav`.
 
 - **Local Pocket walk.** Run `.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --speech-mode local --out /tmp/pace-verify-proof/sim-local.json`. Verify `version: "0.4.0"`, `simulated_cloud: false`, `speech_mode: "local"`, `speech_backend_used: "silero-v6+smart-turn-v3.2+moonshine-v2-small-streaming-int8+pocket"`, `coordinator_thread_id` is non-null, `measured_sim_cloud_run_usd: 0`, `device_actual: "cpu"`, and `device_fallback_reason: null`.
+- **Hybrid OpenRouter walk.** Run `.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid-openrouter.example.json --out /tmp/pace-verify-proof/sim-hybrid-openrouter.json`. Verify `simulated_cloud: true`, `speech_mode: "hybrid"`, and `speech_backend_used: "silero-v6+smart-turn-v3.2+cloud-openrouter+pocket-tts-v4-100m-wer-rl-q8"`.
 - **Hybrid Deepgram walk.** Run `.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid-deepgram.example.json --out /tmp/pace-verify-proof/sim-hybrid-deepgram.json`. Verify `simulated_cloud: true`, `speech_mode: "hybrid"`, `speech_backend_used: "silero-v6+smart-turn-v3.2+cloud-deepgram+pocket-tts-v4-100m-wer-rl-q8"`, and `measured_sim_cloud_run_usd > 0`.
 - **Featherweight Cloud walk.** Run `.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/featherweight-cloud.example.json --out /tmp/pace-verify-proof/sim-featherweight-cloud.json`. Verify `simulated_cloud: true`, `speech_mode: "cloud"`, `speech_backend_used: "silero-v6+smart-turn-v3.2+cloud-deepgram+cloud-inworld-ws"`, and `measured_sim_cloud_run_usd > 0`.
 - **T3 `audio.cpp` walk.** Run `.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --speech-backend t3 --out /tmp/pace-verify-proof/sim-t3-audio.json`. Verify `simulated_cloud: false`, `speech_mode: "t3-local"`, `speech_backend_used: "silero-v6+smart-turn-v3.2+t3-audio-cpp-stt+t3-audio-cpp-tts"`, and `t3_audio_cpp_queue` is non-null.

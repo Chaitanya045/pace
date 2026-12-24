@@ -361,6 +361,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         token: Some(t3_token),
         explicit_thread_id: None,
         explicit_project_id: None,
+        workspace_dir: cfg.coordinator.workspace_dir.clone(),
         coordinator_title: cfg.coordinator.title.clone(),
         state_file: temp_state_file.clone(),
         model_selection: cfg.coordinator.model_selection.clone(),
