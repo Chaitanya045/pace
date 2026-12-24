@@ -14,7 +14,11 @@
     "pocket_language": "english_2026-10_wer_rl",
     "t3_voice_url": "http://127.0.0.1:3773"
   },
-  "brain": { "mode": "local", "provider": "deterministic-router" },
+  "coordinator": {
+    "title": "PACE Voice"
+  },
+  "approval_policy": "notify-only",
+  "ack_policy": "earcon",
   "transport": { "mode": "sip" },
   "sip": {
     "bind_addr": "127.0.0.1:5060",

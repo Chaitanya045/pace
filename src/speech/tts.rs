@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TtsResult {
     pub audio_bytes: Vec<u8>,
@@ -558,6 +559,7 @@ impl PhononTtsSidecar {
         })
     }
 
+    #[allow(dead_code)]
     pub async fn synthesize_streaming(
         &self,
         text: &str,

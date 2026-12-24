@@ -4,13 +4,9 @@
 //! `RawAdapter` playback with instant `TrackHandle::stop()` barge-in, and companion text cards.
 
 #[cfg(feature = "discord-dave")]
-use crate::backend::AgentBackend;
-#[cfg(feature = "discord-dave")]
-use crate::backend::t3code::T3CodeDualBackend;
+use crate::backend::{ConversationBackend, ConversationEvent, HydratedApproval};
 #[cfg(feature = "discord-dave")]
 use crate::config::DiscordConfig;
-#[cfg(feature = "discord-dave")]
-use crate::registry::SessionRegistry;
 #[cfg(feature = "discord-dave")]
 use crate::voice_loop::{CompanionNotice, OutboundTurn};
 #[cfg(feature = "discord-dave")]
@@ -38,7 +34,7 @@ use songbird::{
     tracks::TrackHandle,
 };
 #[cfg(feature = "discord-dave")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "discord-dave")]
 use std::num::NonZeroU8;
 #[cfg(feature = "discord-dave")]
@@ -377,8 +373,8 @@ struct PaceDiscordHandler {
     active_track: Arc<Mutex<Option<TrackHandle>>>,
     ingress_tx: mpsc::Sender<AudioIngressEvent>,
     call_started_tx: mpsc::UnboundedSender<()>,
-    registry: Arc<Mutex<SessionRegistry>>,
-    backend: Arc<T3CodeDualBackend>,
+    pending_approvals: Arc<Mutex<HashMap<String, HydratedApproval>>>,
+    backend: Arc<dyn ConversationBackend>,
     http_slot: Arc<Mutex<Option<Arc<serenity::http::Http>>>>,
     songbird_slot: Arc<Mutex<Option<Arc<songbird::Songbird>>>>,
     verbose: bool,
@@ -557,7 +553,11 @@ impl SerenityEventHandler for PaceDiscordHandler {
                             "Not in a server.".to_string()
                         }
                     }
-                    "status" => self.registry.lock().await.list_threads_summary(),
+                    "status" => self
+                        .backend
+                        .status_summary()
+                        .await
+                        .unwrap_or_else(|e| format!("Status unavailable: {e}")),
                     _ => "Unknown command.".to_string(),
                 };
                 let _ = cmd
@@ -591,22 +591,16 @@ impl SerenityEventHandler for PaceDiscordHandler {
                 } else {
                     return;
                 };
-                let appr_opt = {
-                    let reg = self.registry.lock().await;
-                    reg.approval_queue
-                        .iter()
-                        .find(|a| a.request_id == req_id)
-                        .cloned()
-                };
+                let appr_opt = self.pending_approvals.lock().await.get(req_id).cloned();
                 let msg = match appr_opt {
                     Some(appr) => {
                         match self
                             .backend
-                            .respond_runtime_request(&appr.thread_id, &appr.request_id, decision)
+                            .respond_approval(&appr.thread_id, &appr.request_id, decision)
                             .await
                         {
-                            Ok(_) => {
-                                self.registry.lock().await.pop_approval(&appr.request_id);
+                            Ok(()) => {
+                                self.pending_approvals.lock().await.remove(&appr.request_id);
                                 if decision == "accept" {
                                     format!("Approved once for **{}**.", appr.thread_title)
                                 } else {
@@ -643,8 +637,7 @@ pub async fn serve_discord_daemon(
     in_tx: mpsc::UnboundedSender<Vec<i16>>,
     mut out_rx: mpsc::UnboundedReceiver<OutboundTurn>,
     call_started_tx: mpsc::UnboundedSender<()>,
-    registry: Arc<Mutex<SessionRegistry>>,
-    backend: Arc<T3CodeDualBackend>,
+    backend: Arc<dyn ConversationBackend>,
     verbose: bool,
 ) -> Result<()> {
     if cfg.allowed_user_ids.is_empty() {
@@ -659,6 +652,38 @@ pub async fn serve_discord_daemon(
     let active_track: Arc<Mutex<Option<TrackHandle>>> = Arc::new(Mutex::new(None));
     let http_slot: Arc<Mutex<Option<Arc<serenity::http::Http>>>> = Arc::new(Mutex::new(None));
     let songbird_slot: Arc<Mutex<Option<Arc<songbird::Songbird>>>> = Arc::new(Mutex::new(None));
+    let initial_pending: HashMap<String, HydratedApproval> = backend
+        .pending_approvals()
+        .await
+        .into_iter()
+        .map(|a| (a.request_id.clone(), a))
+        .collect();
+    let pending_approvals: Arc<Mutex<HashMap<String, HydratedApproval>>> =
+        Arc::new(Mutex::new(initial_pending));
+
+    let appr_task = {
+        let mut ev_rx = backend.subscribe_events();
+        let pa = pending_approvals.clone();
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    ev = ev_rx.recv() => match ev {
+                        Ok(ConversationEvent::ApprovalPending(appr)) => {
+                            pa.lock().await.insert(appr.request_id.clone(), appr);
+                        }
+                        Ok(ConversationEvent::ApprovalCleared { request_id }) => {
+                            pa.lock().await.remove(&request_id);
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        })
+    };
 
     // Dedicated audio ingress task: anti-aliased resampling, synthetic silence feeding, DAVE watchdog.
     let in_tx_bg = in_tx.clone();
@@ -858,7 +883,7 @@ pub async fn serve_discord_daemon(
         active_track,
         ingress_tx,
         call_started_tx,
-        registry,
+        pending_approvals,
         backend,
         http_slot,
         songbird_slot,
@@ -879,6 +904,7 @@ pub async fn serve_discord_daemon(
     });
 
     let res = client.start().await.map_err(Into::into);
+    appr_task.abort();
     ingress_task.abort();
     egress_task.abort();
     res

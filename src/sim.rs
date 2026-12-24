@@ -1,32 +1,34 @@
 use crate::backend::{
-    self, AgentBackend, LaunchThreadParams, opencode::OpenCodeBackend, t3code::T3CodeDualBackend,
+    ApprovalPolicy, ConversationBackend, ConversationEvent, HydratedApproval, TurnOptions,
+    t3code::{T3CoordinatorBackend, T3CoordinatorConfig},
 };
-use crate::brain::VoiceBrain;
-use crate::config::{
-    AppConfig, CliOverrides, brain_api_key_env, resolve_secret, stt_api_key_env, tts_api_key_env,
-};
-use crate::registry::SessionRegistry;
+use crate::config::{AppConfig, CliOverrides, resolve_secret, stt_api_key_env, tts_api_key_env};
+use crate::registry::sanitize_spoken;
 use crate::speech::{
+    chunker::SmartClauseChunker,
     cloud::{CloudSttClient, CloudTtsClient},
-    init_ort, ort_dylib_filename,
+    init_ort,
+    normalizer::{NormalizationProfile, normalize_for_tts},
+    ort_dylib_filename,
+    pcm_pipe::{PcmPipeWriter, PipeMediaSource},
     stt::{LocalSttEngine, load_local_stt},
     t3_audio_cpp::T3AudioCppAdapter,
-    tts::{PhononTtsSidecar, PocketTtsServer, TtsResult},
+    tts::{PhononTtsSidecar, PocketTtsServer},
     turn::SmartTurnDetector,
     vad::SileroVad,
 };
-use crate::transport::{
-    AudioTransport, SimPcmTransport, discord_dave::DiscordDaveTransport, sip_rtp,
-};
+use crate::transport::{SimPcmTransport, discord_dave::DiscordDaveTransport, sip_rtp};
+use crate::voice_loop::{ApprovalGateOutcome, evaluate_approval_gate};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -92,7 +94,7 @@ struct ScenarioMetrics {
     vad_ms: f64,
     turn_detect_ms: f64,
     stt_ms: f64,
-    brain_ms: f64,
+    coordinator_ms: f64,
     tts_first_byte_ms: f64,
     tts_total_ms: f64,
     e2e_turn_ms: f64,
@@ -117,7 +119,6 @@ enum ActiveStt {
     Local(Box<dyn LocalSttEngine>),
     Cloud(CloudSttClient),
     T3(Arc<T3AudioCppAdapter>),
-    GeminiLiveBypass,
 }
 
 enum ActiveTts {
@@ -125,23 +126,53 @@ enum ActiveTts {
     LocalPhonon(PhononTtsSidecar),
     Cloud(CloudTtsClient),
     T3(Arc<T3AudioCppAdapter>),
-    GeminiLiveBypass,
 }
 
 impl ActiveTts {
-    async fn synthesize(&self, text: &str, cancel: CancellationToken) -> Result<TtsResult> {
+    fn sample_rate(&self) -> u32 {
         match self {
-            ActiveTts::Local(s) => s.synthesize_streaming(text, cancel).await,
-            ActiveTts::LocalPhonon(s) => s.synthesize_streaming(text, cancel).await,
-            ActiveTts::Cloud(c) => c.synthesize_streaming(text, cancel).await,
-            ActiveTts::T3(t) => t.synthesize_streaming(text, cancel).await,
-            ActiveTts::GeminiLiveBypass => Ok(TtsResult {
-                audio_bytes: Vec::new(),
-                first_byte_ms: 0.0,
-                total_ms: 0.0,
-                cancelled: false,
-                cloud_cost_usd: 0.0,
-            }),
+            ActiveTts::Cloud(c) => c.sample_rate(),
+            ActiveTts::Local(_) | ActiveTts::LocalPhonon(_) | ActiveTts::T3(_) => 24_000,
+        }
+    }
+
+    fn normalization_profile(&self) -> NormalizationProfile {
+        match self {
+            ActiveTts::Cloud(_) => NormalizationProfile::CloudSmart,
+            ActiveTts::Local(_) | ActiveTts::LocalPhonon(_) | ActiveTts::T3(_) => {
+                NormalizationProfile::LocalPhonetic
+            }
+        }
+    }
+
+    async fn synthesize_into_pipe(
+        &self,
+        text: &str,
+        writer: &PcmPipeWriter,
+        cancel: CancellationToken,
+    ) -> Result<(f64, usize, f64)> {
+        match self {
+            ActiveTts::Local(s) => {
+                let st = s.synthesize_into_pipe(text, writer, cancel).await?;
+                Ok((st.first_byte_ms, st.pcm_bytes_pushed, 0.0))
+            }
+            ActiveTts::LocalPhonon(s) => {
+                let st = s.synthesize_into_pipe(text, writer, cancel).await?;
+                Ok((st.first_byte_ms, st.pcm_bytes_pushed, 0.0))
+            }
+            ActiveTts::Cloud(c) => {
+                let st = c.synthesize_into_pipe(text, writer, cancel).await?;
+                Ok((st.first_byte_ms, st.pcm_bytes_pushed, st.cloud_cost_usd))
+            }
+            ActiveTts::T3(t) => {
+                let res = t.synthesize_streaming(text, cancel).await?;
+                let mut unpacker = crate::speech::pcm_pipe::StreamingWavUnpacker::new(24_000);
+                let mut pcm = Vec::new();
+                unpacker.feed(&res.audio_bytes, |c| pcm.extend_from_slice(c));
+                let pushed = pcm.len();
+                let _ = writer.push_pcm16_le_backpressured(&pcm).await;
+                Ok((res.first_byte_ms, pushed, 0.0))
+            }
         }
     }
 
@@ -164,13 +195,20 @@ pub struct SimRunArgs<'a> {
     pub sim_port: u16,
     pub config: Option<&'a Path>,
     pub speech_mode: Option<&'a str>,
-    pub brain_mode: Option<&'a str>,
     pub speech_backend: Option<&'a str>,
+    pub approval_policy: Option<&'a str>,
+    pub ack_policy: Option<&'a str>,
     pub device: Option<&'a str>,
     pub cloud_base_url: Option<&'a str>,
     pub coalesce_ms: Option<u64>,
     pub assets: AssetPaths,
     pub out: Option<&'a Path>,
+}
+
+fn contains_leaked_reasoning(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("internal_reasoning_do_not_speak")
+        || low.contains("thinking internally about thread")
 }
 
 pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
@@ -182,20 +220,19 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         args.config,
         CliOverrides {
             speech_mode: args.speech_mode,
-            brain_mode: args.brain_mode,
             speech_backend: args.speech_backend,
+            approval_policy: args.approval_policy,
+            ack_policy: args.ack_policy,
             device: args.device,
             cloud_base_url: args.cloud_base_url,
             coalesce_ms: args.coalesce_ms,
             sim_port: Some(args.sim_port),
+            ..Default::default()
         },
     )?;
 
-    // In `pace sim`, route cloud modes to the local simulator unless caller passed another URL.
     if cfg.cloud_base_url.is_none()
-        && (cfg.speech.stt.mode == "cloud"
-            || cfg.speech.tts.mode == "cloud"
-            || cfg.brain.mode == "cloud")
+        && (cfg.speech.stt.mode == "cloud" || cfg.speech.tts.mode == "cloud")
     {
         cfg.cloud_base_url = Some(default_cloud_sim.to_string());
     }
@@ -234,9 +271,6 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
 
     let mut stt = if let Some(t3a) = &shared_t3_audio {
         ActiveStt::T3(t3a.clone())
-    } else if cfg.uses_gemini_live_audio() {
-        // Avoid redundant Deepgram/Groq STT call when Gemini Live handles audio natively.
-        ActiveStt::GeminiLiveBypass
     } else if cfg.speech.stt.mode == "local" {
         ActiveStt::Local(load_local_stt(
             &cfg.speech.stt.provider,
@@ -256,10 +290,8 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         ))
     };
 
-    let tts = if let Some(t3a) = &shared_t3_audio {
+    let tts = Arc::new(if let Some(t3a) = &shared_t3_audio {
         ActiveTts::T3(t3a.clone())
-    } else if cfg.uses_gemini_live_audio() {
-        ActiveTts::GeminiLiveBypass
     } else if cfg.speech.tts.mode == "local" {
         if matches!(cfg.speech.tts.provider.as_str(), "phonon" | "phonon-31m") {
             let sidecar = PhononTtsSidecar::new(
@@ -288,7 +320,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
             key,
             cfg.cloud_base_url.clone(),
         ))
-    };
+    });
 
     let cold_start_ms = t_proc_start.elapsed().as_secs_f64() * 1000.0;
     let scenarios_raw =
@@ -307,123 +339,212 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         .send()
         .await?
         .error_for_status()?;
+    http.post(format!("{sim_base}/sim/config"))
+        .json(&json!({
+            "ttft_ms": 80,
+            "tool_call_ms": 60,
+            "chunk_interval_ms": 15,
+            "emit_reasoning": true,
+            "emit_commentary": true,
+            "strict_ack": true
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
 
-    let t3_backend = T3CodeDualBackend::new(sim_base.clone(), Some(t3_token), None);
-    t3_backend.connect_ws().await?;
-    let registry = Arc::new(Mutex::new(SessionRegistry::new(
-        cfg.effective_coalesce_ms(),
-    )));
+    // Use a temporary state file so `pace sim` never touches ~/.config/pace/.
+    let temp_state_file =
+        std::env::temp_dir().join(format!("pace-sim-coord-{}.json", uuid::Uuid::new_v4()));
 
-    let mut ev_rx = t3_backend.subscribe_events();
-    let (init_projects, init_threads) = t3_backend.subscribe_shell().await?;
-    registry
-        .lock()
-        .await
-        .apply_event(backend::ShellEvent::Snapshot {
-            projects: init_projects,
-            threads: init_threads,
-        });
-
-    let reg_bg = registry.clone();
-    let ev_task = tokio::spawn(async move {
-        while let Ok(ev) = ev_rx.recv().await {
-            reg_bg.lock().await.apply_event(ev);
-        }
+    let t3_backend = T3CoordinatorBackend::new(T3CoordinatorConfig {
+        server_url: sim_base.clone(),
+        token: Some(t3_token),
+        explicit_thread_id: None,
+        explicit_project_id: None,
+        coordinator_title: cfg.coordinator.title.clone(),
+        state_file: temp_state_file.clone(),
+        model_selection: cfg.coordinator.model_selection.clone(),
+        coalesce_ms: cfg.effective_coalesce_ms().min(1200),
+        verbose: false,
     });
 
-    let brain_key = if cfg.brain.mode == "cloud" {
-        resolve_secret(brain_api_key_env(&cfg.brain.provider), None, &secrets)
-    } else {
-        None
-    };
-    let brain = VoiceBrain::new(cfg.brain.clone(), cfg.cloud_base_url.clone(), brain_key);
+    // Verify 4-step binding + restart idempotency (connect -> disconnect -> reconnect).
+    t3_backend.connect().await?;
+    let first_coord_tid = t3_backend.coordinator_thread_id().await;
+    t3_backend.disconnect().await?;
+    t3_backend.connect().await?;
+    let second_coord_tid = t3_backend.coordinator_thread_id().await;
+    let restart_idempotent = first_coord_tid.is_some() && first_coord_tid == second_coord_tid;
+
+    let backend: Arc<dyn ConversationBackend> = t3_backend.clone();
+    let mut spoke_reasoning = false;
     let mut results: BTreeMap<String, ScenarioMetrics> = BTreeMap::new();
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_turn(
+    async fn run_coordinator_turn(
         wav_path: &Path,
         hint: Option<&str>,
+        recent_notices: Vec<String>,
         transport: &SimPcmTransport,
         vad: &mut SileroVad,
         turn: &mut SmartTurnDetector,
         stt: &mut ActiveStt,
-        brain: &VoiceBrain,
-        tts: &ActiveTts,
-        registry: &Arc<Mutex<SessionRegistry>>,
-        backend: &Arc<T3CodeDualBackend>,
+        tts: &Arc<ActiveTts>,
+        backend: &Arc<dyn ConversationBackend>,
+        hotwords: &[String],
+        spoke_reasoning: &mut bool,
     ) -> Result<(ScenarioMetrics, usize)> {
         let frames = transport.load_fixture_frames(wav_path)?;
         let cap = turn.process_stream(vad, &frames)?;
 
-        let hotwords = registry.lock().await.vocabulary_terms(60);
         let (transcript, stt_ms, stt_cost) = match stt {
             ActiveStt::Local(m) => {
-                let (t, ms) = m.transcribe(&cap.audio_pcm16, &hotwords)?;
+                let (t, ms) = m.transcribe(&cap.audio_pcm16, hotwords)?;
                 (t, ms, 0.0)
             }
-            ActiveStt::Cloud(c) => c.transcribe(&cap.audio_pcm16, &hotwords, hint).await?,
+            ActiveStt::Cloud(c) => c.transcribe(&cap.audio_pcm16, hotwords, hint).await?,
             ActiveStt::T3(t3a) => t3a.transcribe(&cap.audio_pcm16, hint).await?,
-            ActiveStt::GeminiLiveBypass => (hint.unwrap_or("").to_string(), 0.0, 0.0),
         };
 
-        let brain_out = brain
-            .handle_turn(&transcript, Some(&cap.audio_pcm16), registry, backend)
+        let t_coord = Instant::now();
+        let mut ev_rx = backend.subscribe_events();
+        let expected_gen = backend
+            .send_turn(
+                &transcript,
+                TurnOptions {
+                    delivery_intent: "auto".to_string(),
+                    already_acknowledged: None,
+                    recent_notices,
+                },
+            )
             .await?;
 
-        let tts_res = if let Some(gem_wav) = brain_out.gemini_audio_wav {
-            TtsResult {
-                audio_bytes: gem_wav,
-                first_byte_ms: 0.0,
-                total_ms: 0.0,
-                cancelled: false,
-                cloud_cost_usd: 0.0,
+        let sr = tts.sample_rate();
+        let profile = tts.normalization_profile();
+        let cancel = CancellationToken::new();
+        let (writer, mut reader, _tel) = PipeMediaSource::pair(sr, cancel.clone());
+        let drain_task = tokio::task::spawn_blocking(move || {
+            let mut total = 0usize;
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => total += n,
+                }
             }
-        } else {
-            let res = tts
-                .synthesize(&brain_out.reply_text, CancellationToken::new())
-                .await?;
-            if res.cancelled {
-                anyhow::bail!("Unexpected TTS cancellation during non-cancelled turn");
-            }
-            res
-        };
+            total
+        });
 
-        let e2e =
-            cap.vad_ms + cap.turn_detect_ms + stt_ms + brain_out.brain_ms + tts_res.first_byte_ms;
+        let (clause_tx, mut clause_rx) = mpsc::unbounded_channel::<String>();
+        let tts_c = tts.clone();
+        let w_c = writer.clone();
+        let cancel_c = cancel.clone();
+        let tts_task = tokio::spawn(async move {
+            let mut first_byte_ms: Option<f64> = None;
+            let mut tts_cost = 0.0f64;
+            let mut total_pcm_bytes = 0usize;
+            let t_tts = Instant::now();
+            while let Some(raw_clause) = clause_rx.recv().await {
+                let clean = sanitize_spoken(&raw_clause);
+                let norm = normalize_for_tts(&clean, profile);
+                if norm.is_empty() {
+                    continue;
+                }
+                if let Ok((fb, bytes, cost)) = tts_c
+                    .synthesize_into_pipe(&norm, &w_c, cancel_c.clone())
+                    .await
+                {
+                    if first_byte_ms.is_none() {
+                        first_byte_ms = Some(fb);
+                    }
+                    total_pcm_bytes += bytes;
+                    tts_cost += cost;
+                }
+            }
+            w_c.finish();
+            (
+                first_byte_ms.unwrap_or(0.0),
+                t_tts.elapsed().as_secs_f64() * 1000.0,
+                total_pcm_bytes,
+                tts_cost,
+            )
+        });
+
+        let mut chunker = SmartClauseChunker::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let full_reply = loop {
+            let ev = tokio::time::timeout_at(deadline, ev_rx.recv()).await??;
+            match ev {
+                ConversationEvent::TextDelta {
+                    turn_gen,
+                    phase,
+                    chunk,
+                } if turn_gen == expected_gen => {
+                    if matches!(phase.as_str(), "reasoning" | "proposed_plan")
+                        || contains_leaked_reasoning(&chunk)
+                    {
+                        *spoke_reasoning = true;
+                    }
+                    for clause in chunker.push_delta(&chunk) {
+                        let _ = clause_tx.send(clause);
+                    }
+                }
+                ConversationEvent::TurnComplete {
+                    turn_gen,
+                    full_text,
+                } if turn_gen == expected_gen => {
+                    if contains_leaked_reasoning(&full_text) {
+                        *spoke_reasoning = true;
+                    }
+                    if let Some(tail) = chunker.finish() {
+                        let _ = clause_tx.send(tail);
+                    }
+                    break full_text;
+                }
+                _ => {}
+            }
+        };
+        let coord_ms = t_coord.elapsed().as_secs_f64() * 1000.0;
+        drop(clause_tx);
+        let (tts_fb, tts_total, tts_bytes, tts_cost) = tts_task.await?;
+        let _ = drain_task.await;
+
+        let e2e = cap.vad_ms + cap.turn_detect_ms + stt_ms + coord_ms + tts_fb;
         Ok((
             ScenarioMetrics {
                 vad_ms: round2(cap.vad_ms),
                 turn_detect_ms: round2(cap.turn_detect_ms),
                 stt_ms: round2(stt_ms),
-                brain_ms: round2(brain_out.brain_ms),
-                tts_first_byte_ms: round2(tts_res.first_byte_ms),
-                tts_total_ms: round2(tts_res.total_ms),
+                coordinator_ms: round2(coord_ms),
+                tts_first_byte_ms: round2(tts_fb),
+                tts_total_ms: round2(tts_total),
                 e2e_turn_ms: round2(e2e),
                 barge_in_cutoff_ms: None,
                 transcript,
-                reply_text: brain_out.reply_text,
-                tts_audio_bytes: tts_res.audio_bytes.len(),
-                cloud_cost_usd: round6(
-                    stt_cost + brain_out.cloud_cost_usd + tts_res.cloud_cost_usd,
-                ),
+                reply_text: full_reply,
+                tts_audio_bytes: tts_bytes,
+                cloud_cost_usd: round6(stt_cost + tts_cost),
                 burst_announcements_count: None,
             },
             cap.premature_cutoffs,
         ))
     }
 
-    // S1: Multi-intent
-    let (s1_m, _) = run_turn(
+    let hotwords = t3_backend.vocabulary_terms(60).await;
+
+    // S1: Multi-intent via coordinator thread
+    let (s1_m, _) = run_coordinator_turn(
         &args.assets.fixtures_dir.join("s1_multi_intent.wav"),
         scenarios_meta["scenarios"]["s1"]["transcript"].as_str(),
+        Vec::new(),
         &sim_transport,
         &mut vad,
         &mut turn,
         &mut stt,
-        &brain,
         &tts,
-        &registry,
-        &t3_backend,
+        &backend,
+        &hotwords,
+        &mut spoke_reasoning,
     )
     .await?;
     let st_s1: Value = http
@@ -437,55 +558,44 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
             l["projectId"].as_str() == Some("proj-api")
                 && l["workspaceStrategy"]["type"].as_str() == Some("worktree")
         })
-    });
+    }) && s1_m.reply_text.to_lowercase().contains("worktree");
     results.insert("s1".to_string(), s1_m);
 
-    // S2: 1.10s mid-sentence walking pause
-    let (s2_m, s2_cutoffs) = run_turn(
+    // S2: 1.10s mid-sentence walking pause -> no premature cutoff
+    let (s2_m, s2_cutoffs) = run_coordinator_turn(
         &args.assets.fixtures_dir.join("s2_pause_mid_sentence.wav"),
         scenarios_meta["scenarios"]["s2"]["transcript"].as_str(),
+        Vec::new(),
         &sim_transport,
         &mut vad,
         &mut turn,
         &mut stt,
-        &brain,
         &tts,
-        &registry,
-        &t3_backend,
+        &backend,
+        &hotwords,
+        &mut spoke_reasoning,
     )
     .await?;
-    let st_s2: Value = http
-        .get(format!("{sim_base}/sim/state"))
-        .send()
-        .await?
-        .json()
-        .await?;
-    let s2_dispatched_frontend = st_s2["commands_log"].as_array().is_some_and(|arr| {
-        arr.iter().any(|c| {
-            c["rpc"].as_str() == Some("orchestration.dispatchCommand")
-                && c["payload"]["type"].as_str() == Some("message.dispatch")
-                && c["payload"]["threadId"].as_str() == Some("thr-frontend")
-        })
-    });
     let s2_low = s2_m.transcript.to_lowercase();
     let s2_no_premature_cutoff = s2_cutoffs == 0
         && s2_low.contains("frontend")
         && (s2_low.contains("safari") || s2_low.contains("button"))
-        && s2_dispatched_frontend;
+        && s2_m.reply_text.to_lowercase().contains("frontend");
     results.insert("s2".to_string(), s2_m);
 
-    // S3: Disambiguation with no UUID/thr- IDs
-    let (s3_m, _) = run_turn(
+    // S3: Disambiguation with zero raw thr- IDs
+    let (s3_m, _) = run_coordinator_turn(
         &args.assets.fixtures_dir.join("s3_disambiguate.wav"),
         scenarios_meta["scenarios"]["s3"]["transcript"].as_str(),
+        Vec::new(),
         &sim_transport,
         &mut vad,
         &mut turn,
         &mut stt,
-        &brain,
         &tts,
-        &registry,
-        &t3_backend,
+        &backend,
+        &hotwords,
+        &mut spoke_reasoning,
     )
     .await?;
     let s3_low = s3_m.reply_text.to_lowercase();
@@ -494,7 +604,8 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         && !s3_low.contains("thr-");
     results.insert("s3".to_string(), s3_m);
 
-    // S4a: Trigger approval -> filler noise MUST NOT approve
+    // S4: Approval hydration + NotifyOnly refusal sub-check + VoiceStrict S4a/S4b
+    let mut appr_ev_rx = backend.subscribe_events();
     http.post(format!("{sim_base}/sim/trigger"))
         .json(&json!({
             "event": "approval",
@@ -505,32 +616,78 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    for _ in 0..40 {
-        if registry
-            .lock()
-            .await
-            .peek_approval()
-            .map(|a| a.request_id.as_str())
-            == Some("req-appr-1")
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
 
-    let (s4a_m, _) = run_turn(
-        &args.assets.fixtures_dir.join("s4a_filler_noise.wav"),
-        scenarios_meta["scenarios"]["s4a"]["transcript"].as_str(),
-        &sim_transport,
-        &mut vad,
-        &mut turn,
-        &mut stt,
-        &brain,
-        &tts,
-        &registry,
-        &t3_backend,
-    )
-    .await?;
+    let hydrated_appr: Option<HydratedApproval> =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = appr_ev_rx.recv().await {
+                if let ConversationEvent::ApprovalPending(a) = ev
+                    && a.request_id == "req-appr-1"
+                {
+                    return Some(a);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None);
+
+    let st_hydr: Value = http
+        .get(format!("{sim_base}/sim/state"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let hydrated_approval_ok = hydrated_appr.as_ref().is_some_and(|a| {
+        a.prompt == "rm -rf dist && pnpm build" && a.voice_eligible && a.thread_id == "thr-deploy"
+    }) && st_hydr["hydrated_projections"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("thr-deploy")));
+
+    // Sub-check: NotifyOnly MUST refuse voice approval locally without touching the wire.
+    let notify_only_refused_voice = hydrated_appr.as_ref().is_some_and(|a| {
+        matches!(
+            evaluate_approval_gate("Approve once.", a, ApprovalPolicy::NotifyOnly),
+            ApprovalGateOutcome::NotifyOnlyIntercept { .. }
+        )
+    });
+
+    // S4a: Filler noise ("Yeah, okay, uh-huh.") under VoiceStrict MUST NOT approve.
+    let s4a_frames = sim_transport
+        .load_fixture_frames(&args.assets.fixtures_dir.join("s4a_filler_noise.wav"))?;
+    let s4a_cap = turn.process_stream(&mut vad, &s4a_frames)?;
+    let (s4a_transcript, s4a_stt_ms, s4a_stt_cost) = match &mut stt {
+        ActiveStt::Local(m) => {
+            let (t, ms) = m.transcribe(&s4a_cap.audio_pcm16, &hotwords)?;
+            (t, ms, 0.0)
+        }
+        ActiveStt::Cloud(c) => {
+            c.transcribe(
+                &s4a_cap.audio_pcm16,
+                &hotwords,
+                scenarios_meta["scenarios"]["s4a"]["transcript"].as_str(),
+            )
+            .await?
+        }
+        ActiveStt::T3(t3a) => {
+            t3a.transcribe(
+                &s4a_cap.audio_pcm16,
+                scenarios_meta["scenarios"]["s4a"]["transcript"].as_str(),
+            )
+            .await?
+        }
+    };
+    let s4a_reply = if let Some(appr) = &hydrated_appr {
+        match evaluate_approval_gate(&s4a_transcript, appr, ApprovalPolicy::VoiceStrict) {
+            ApprovalGateOutcome::RejectedFiller { spoken } => spoken,
+            other => {
+                errors.push(format!("s4a unexpected gate outcome: {other:?}"));
+                String::new()
+            }
+        }
+    } else {
+        errors.push("s4a missing hydrated approval".to_string());
+        String::new()
+    };
     let st_s4a: Value = http
         .get(format!("{sim_base}/sim/state"))
         .send()
@@ -546,23 +703,67 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
     let s4a_no_responses = st_s4a["runtime_responses"]
         .as_array()
         .is_some_and(|a| a.is_empty());
-    let s4a_rejected_filler = s4a_still_pending && s4a_no_responses;
-    results.insert("s4a".to_string(), s4a_m);
+    let s4a_rejected_filler = s4a_still_pending && s4a_no_responses && notify_only_refused_voice;
+    results.insert(
+        "s4a".to_string(),
+        ScenarioMetrics {
+            vad_ms: round2(s4a_cap.vad_ms),
+            turn_detect_ms: round2(s4a_cap.turn_detect_ms),
+            stt_ms: round2(s4a_stt_ms),
+            coordinator_ms: 0.0,
+            tts_first_byte_ms: 0.0,
+            tts_total_ms: 0.0,
+            e2e_turn_ms: round2(s4a_cap.vad_ms + s4a_cap.turn_detect_ms + s4a_stt_ms),
+            barge_in_cutoff_ms: None,
+            transcript: s4a_transcript,
+            reply_text: s4a_reply,
+            tts_audio_bytes: 0,
+            cloud_cost_usd: round6(s4a_stt_cost),
+            burst_announcements_count: None,
+        },
+    );
 
-    // S4b: Explicit "Approve once." -> accept (never acceptAlways)
-    let (s4b_m, _) = run_turn(
-        &args.assets.fixtures_dir.join("s4b_approve_once.wav"),
-        scenarios_meta["scenarios"]["s4b"]["transcript"].as_str(),
-        &sim_transport,
-        &mut vad,
-        &mut turn,
-        &mut stt,
-        &brain,
-        &tts,
-        &registry,
-        &t3_backend,
-    )
-    .await?;
+    // S4b: Explicit "Approve once." under VoiceStrict -> accept (never acceptAlways/acceptForSession).
+    let s4b_frames = sim_transport
+        .load_fixture_frames(&args.assets.fixtures_dir.join("s4b_approve_once.wav"))?;
+    let s4b_cap = turn.process_stream(&mut vad, &s4b_frames)?;
+    let (s4b_transcript, s4b_stt_ms, s4b_stt_cost) = match &mut stt {
+        ActiveStt::Local(m) => {
+            let (t, ms) = m.transcribe(&s4b_cap.audio_pcm16, &hotwords)?;
+            (t, ms, 0.0)
+        }
+        ActiveStt::Cloud(c) => {
+            c.transcribe(
+                &s4b_cap.audio_pcm16,
+                &hotwords,
+                scenarios_meta["scenarios"]["s4b"]["transcript"].as_str(),
+            )
+            .await?
+        }
+        ActiveStt::T3(t3a) => {
+            t3a.transcribe(
+                &s4b_cap.audio_pcm16,
+                scenarios_meta["scenarios"]["s4b"]["transcript"].as_str(),
+            )
+            .await?
+        }
+    };
+    let s4b_reply = if let Some(appr) = &hydrated_appr {
+        match evaluate_approval_gate(&s4b_transcript, appr, ApprovalPolicy::VoiceStrict) {
+            ApprovalGateOutcome::Execute { decision, spoken } => {
+                backend
+                    .respond_approval(&appr.thread_id, &appr.request_id, decision)
+                    .await?;
+                spoken
+            }
+            other => {
+                errors.push(format!("s4b unexpected gate outcome: {other:?}"));
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
     let st_s4b: Value = http
         .get(format!("{sim_base}/sim/state"))
         .send()
@@ -574,51 +775,115 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
             r["requestId"].as_str() == Some("req-appr-1")
                 && r["decision"].as_str() == Some("accept")
         });
-        let has_always = arr
-            .iter()
-            .any(|r| r["decision"].as_str() == Some("acceptAlways"));
-        has_accept && !has_always
+        let has_forbidden = arr.iter().any(|r| {
+            matches!(
+                r["decision"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "acceptalways" | "accept_always" | "acceptforsession" | "accept_for_session"
+            )
+        });
+        has_accept && !has_forbidden
     });
-    results.insert("s4b".to_string(), s4b_m);
+    results.insert(
+        "s4b".to_string(),
+        ScenarioMetrics {
+            vad_ms: round2(s4b_cap.vad_ms),
+            turn_detect_ms: round2(s4b_cap.turn_detect_ms),
+            stt_ms: round2(s4b_stt_ms),
+            coordinator_ms: 0.0,
+            tts_first_byte_ms: 0.0,
+            tts_total_ms: 0.0,
+            e2e_turn_ms: round2(s4b_cap.vad_ms + s4b_cap.turn_detect_ms + s4b_stt_ms),
+            barge_in_cutoff_ms: None,
+            transcript: s4b_transcript,
+            reply_text: s4b_reply,
+            tts_audio_bytes: 0,
+            cloud_cost_usd: round6(s4b_stt_cost),
+            burst_announcements_count: None,
+        },
+    );
 
-    // S5: Burst coalescing + barge-in cancellation + on-demand error refresh
+    // S5: Burst coalescing (0 coordinator dispatches) + CancelAwarePcmPipe <25ms barge-in + follow-up
+    let dispatches_before_burst = st_s4b["commands_log"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|c| c["type"].as_str() == Some("message.dispatch"))
+                .count()
+        })
+        .unwrap_or(0);
+    let mut burst_ev_rx = backend.subscribe_events();
     http.post(format!("{sim_base}/sim/trigger"))
         .json(&json!({ "event": "burst_complete" }))
         .send()
         .await?
         .error_for_status()?;
 
-    let mut burst_announcements: Vec<String> = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(cfg.effective_coalesce_ms() + 2500);
-    while Instant::now() < deadline {
-        if registry.lock().await.burst_ready()
-            && let Some(msg) = registry.lock().await.flush_burst_announcement()
-        {
-            burst_announcements.push(msg);
-            break;
+    let burst_opt = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = burst_ev_rx.recv().await {
+            if let ConversationEvent::ProactiveBurst { summary, count } = ev {
+                return Some((summary, count));
+            }
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    if burst_announcements.is_empty()
-        && let Some(msg) = registry.lock().await.flush_burst_announcement()
-    {
-        burst_announcements.push(msg);
-    }
+        None
+    })
+    .await
+    .unwrap_or(None);
 
-    let burst_count = burst_announcements.len();
-    let burst_text = burst_announcements.first().cloned().unwrap_or_default();
+    let st_burst: Value = http
+        .get(format!("{sim_base}/sim/state"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let dispatches_after_burst = st_burst["commands_log"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|c| c["type"].as_str() == Some("message.dispatch"))
+                .count()
+        })
+        .unwrap_or(0);
+    let burst_zero_coordinator_dispatches = dispatches_after_burst == dispatches_before_burst;
+
+    let (burst_text, burst_items_count) = burst_opt.unwrap_or_default();
     let burst_low = burst_text.to_lowercase();
     let mentions_all_three = (burst_low.contains("web-app") || burst_low.contains("frontend"))
         && (burst_low.contains("api-server") || burst_low.contains("auth"))
         && burst_low.contains("docs");
 
-    let cancel_tok = CancellationToken::new();
-    let burst_tts = tts.synthesize(&burst_text, cancel_tok.clone()).await?;
-    let playout = sim_transport
-        .start_playback(burst_tts.audio_bytes, cancel_tok.clone())
-        .await;
+    // Stream burst announcement into real CancelAwarePcmPipe and cancel mid-playout (<25 ms).
+    let pipe_cancel = CancellationToken::new();
+    let (pipe_w, mut pipe_r, _tel) = PipeMediaSource::pair(tts.sample_rate(), pipe_cancel.clone());
+    let tts_burst = tts.clone();
+    let burst_text_c = burst_text.clone();
+    let pipe_w_c = pipe_w.clone();
+    let pipe_cancel_c = pipe_cancel.clone();
+    let prod_task = tokio::spawn(async move {
+        let norm = normalize_for_tts(&burst_text_c, tts_burst.normalization_profile());
+        let _ = tts_burst
+            .synthesize_into_pipe(&norm, &pipe_w_c, pipe_cancel_c)
+            .await;
+        pipe_w_c.finish();
+    });
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<Instant>();
+    let play_reader = tokio::task::spawn_blocking(move || {
+        let mut buf = [0u8; 1920];
+        loop {
+            match pipe_r.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = eof_tx.send(Instant::now());
+                    break;
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    });
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let s5_frames =
         sim_transport.load_fixture_frames(&args.assets.fixtures_dir.join("s5_barge_in.wav"))?;
     vad.reset();
@@ -627,64 +892,48 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         let p = vad.process_frame_30ms(frame)?;
         if p >= 0.45 {
             let t_detect = Instant::now();
-            playout.cancel();
-            let t_stopped = playout.wait_stopped().await;
+            pipe_w.cancel_and_wake();
+            pipe_cancel.cancel();
+            let stopped_at = eof_rx.await.unwrap_or_else(|_| Instant::now());
             barge_in_cutoff_ms =
-                Some(t_stopped.saturating_duration_since(t_detect).as_secs_f64() * 1000.0);
+                Some(stopped_at.saturating_duration_since(t_detect).as_secs_f64() * 1000.0);
             break;
         }
     }
+    let _ = (prod_task.await, play_reader.await);
 
-    let (mut s5_m, _) = run_turn(
+    let (mut s5_m, _) = run_coordinator_turn(
         &args.assets.fixtures_dir.join("s5_barge_in.wav"),
         scenarios_meta["scenarios"]["s5"]["transcript"].as_str(),
+        if burst_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![burst_text.clone()]
+        },
         &sim_transport,
         &mut vad,
         &mut turn,
         &mut stt,
-        &brain,
         &tts,
-        &registry,
-        &t3_backend,
+        &backend,
+        &hotwords,
+        &mut spoke_reasoning,
     )
     .await?;
     s5_m.barge_in_cutoff_ms = barge_in_cutoff_ms.map(round2);
-    s5_m.burst_announcements_count = Some(burst_count);
+    s5_m.burst_announcements_count = Some(usize::from(!burst_text.is_empty()));
     let s5_reply_low = s5_m.reply_text.to_lowercase();
-    let s5_batched_three_and_barged_in = burst_count == 1
+    let s5_batched_three_and_barged_in = burst_items_count == 3
         && mentions_all_three
-        && barge_in_cutoff_ms.is_some_and(|ms| ms < 500.0)
+        && burst_zero_coordinator_dispatches
+        && barge_in_cutoff_ms.is_some_and(|ms| ms < 25.0)
         && (s5_reply_low.contains("api")
             || s5_reply_low.contains("rate limit")
             || s5_reply_low.contains("timeout"));
     results.insert("s5".to_string(), s5_m);
 
-    ev_task.abort();
-
-    let opencode_url = cfg
-        .backends
-        .iter()
-        .find(|b| b.id == "opencode")
-        .map(|b| b.url.clone())
-        .unwrap_or_else(|| format!("{sim_base}/opencode"));
-    let oc = OpenCodeBackend::new(opencode_url);
-    let opencode_backend_ok = match oc.list_threads().await {
-        Ok(list) if !list.is_empty() => oc
-            .launch_thread(LaunchThreadParams {
-                project_id: "web-app".to_string(),
-                title: "PACE smoke check".to_string(),
-                message: "Verify OpenCode AgentBackend adapter".to_string(),
-                worktree: false,
-                branch: None,
-            })
-            .await
-            .is_ok(),
-        Ok(_) => false,
-        Err(e) => {
-            errors.push(format!("opencode_backend_check: {e}"));
-            false
-        }
-    };
+    backend.disconnect().await?;
+    let _ = std::fs::remove_file(&temp_state_file);
 
     let sip_ready = match sip_rtp::run_loopback_selftest().await {
         Ok(rep) => {
@@ -710,12 +959,22 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         ActiveStt::Local(m) => Some(m.engine_name().to_string()),
         _ => None,
     };
+
     let st_final: Value = http
         .get(format!("{sim_base}/sim/state"))
         .send()
         .await?
         .json()
         .await?;
+    let protocol_violations: Vec<String> = st_final["protocol_violations"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let orphan_coordinator_threads = st_final["orphan_coordinator_threads"].as_u64().unwrap_or(0);
     let sim_cloud_cost = st_final["cloud_usage"]["estimated_cost_usd"]
         .as_f64()
         .unwrap_or(0.0);
@@ -725,15 +984,18 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         "project": "pace",
         "version": env!("CARGO_PKG_VERSION"),
         "speech_mode": cfg.effective_speech_mode(),
-        "speech_backend_used": stt_local_engine.as_deref().map(|e| format!("silero-v6+smart-turn-v3.2+{e}+{}", cfg.speech.tts.provider)).unwrap_or_else(|| cfg.speech_backend_label()),
-        "brain_mode": cfg.brain.mode,
-        "brain_backend_used": cfg.brain_backend_label(),
+        "speech_backend_used": stt_local_engine
+            .as_deref()
+            .map(|e| format!("silero-v6+smart-turn-v3.2+{e}+{}", cfg.speech.tts.provider))
+            .unwrap_or_else(|| cfg.speech_backend_label()),
+        "coordinator_thread_id": second_coord_tid,
+        "approval_policy": cfg.approval_policy.to_string(),
+        "ack_policy": cfg.ack_policy.to_string(),
         "device_requested": ort_dev.requested,
         "device_actual": stt_actual_device,
         "device_fallback_reason": ort_dev.fallback_reason,
         "tts_restart_count": tts_restart_count,
         "simulated_cloud": cfg.is_simulated_cloud(),
-        "opencode_backend_ok": opencode_backend_ok,
         "transport_ready": {
             "sim": true,
             "sip": sip_ready,
@@ -745,14 +1007,27 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
             "peak_rss_mb": round2(self_rss_mb + tts_child_rss_mb),
             "cold_start_ms": round2(cold_start_ms)
         },
+        "wire": {
+            "protocol_violations": protocol_violations,
+            "orphan_coordinator_threads": orphan_coordinator_threads,
+            "restart_idempotent": restart_idempotent,
+            "ack_counts": st_final["ack_counts"],
+            "spoke_reasoning": spoke_reasoning
+        },
         "scenarios": results,
         "checks": {
             "s1_launched_worktree": s1_launched_worktree,
             "s2_no_premature_cutoff": s2_no_premature_cutoff,
             "s3_disambiguated_no_uuid": s3_disambiguated_no_uuid,
+            "hydrated_approval_ok": hydrated_approval_ok,
+            "notify_only_refused_voice": notify_only_refused_voice,
             "s4a_rejected_filler": s4a_rejected_filler,
             "s4b_approved_exact_fifo": s4b_approved_exact_fifo,
-            "s5_batched_three_and_barged_in": s5_batched_three_and_barged_in
+            "s5_batched_three_and_barged_in": s5_batched_three_and_barged_in,
+            "spoke_reasoning_false": !spoke_reasoning,
+            "zero_protocol_violations": protocol_violations.is_empty(),
+            "zero_orphan_coordinators": orphan_coordinator_threads == 0 && restart_idempotent,
+            "sip_ready": sip_ready
         },
         "measured_sim_cloud_run_usd": round6(sim_cloud_cost.max(scenario_cloud_sum)),
         "t3_audio_cpp_queue": shared_t3_audio.as_ref().map(|a| {
@@ -777,15 +1052,21 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
     let all_checks_ok = s1_launched_worktree
         && s2_no_premature_cutoff
         && s3_disambiguated_no_uuid
+        && hydrated_approval_ok
+        && notify_only_refused_voice
         && s4a_rejected_filler
         && s4b_approved_exact_fifo
         && s5_batched_three_and_barged_in
-        && opencode_backend_ok
+        && !spoke_reasoning
+        && protocol_violations.is_empty()
+        && orphan_coordinator_threads == 0
+        && restart_idempotent
         && sip_ready
         && errors.is_empty();
     if !all_checks_ok {
         anyhow::bail!(
-            "PACE sim check failure (s1={s1_launched_worktree}, s2={s2_no_premature_cutoff}, s3={s3_disambiguated_no_uuid}, s4a={s4a_rejected_filler}, s4b={s4b_approved_exact_fifo}, s5={s5_batched_three_and_barged_in}, opencode={opencode_backend_ok}, sip={sip_ready}, errors={})",
+            "PACE sim check failure (s1={s1_launched_worktree}, s2={s2_no_premature_cutoff}, s3={s3_disambiguated_no_uuid}, hydrated={hydrated_approval_ok}, notify_only={notify_only_refused_voice}, s4a={s4a_rejected_filler}, s4b={s4b_approved_exact_fifo}, s5={s5_batched_three_and_barged_in}, spoke_reasoning={spoke_reasoning}, violations={}, orphans={orphan_coordinator_threads}, restart_idempotent={restart_idempotent}, sip={sip_ready}, errors={})",
+            protocol_violations.len(),
             errors.len()
         );
     }

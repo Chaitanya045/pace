@@ -1,8 +1,11 @@
+use crate::backend::{AckPolicy, ApprovalPolicy};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 pub const PROD_DEEPGRAM_URL: &str = "https://api.deepgram.com/v1";
 #[allow(dead_code)]
@@ -12,21 +15,19 @@ pub const PROD_FISH_URL: &str = "https://api.fish.audio/v1";
 pub const PROD_INWORLD_URL: &str = "https://api.inworld.ai/v1";
 pub const PROD_GROQ_URL: &str = "https://api.groq.com/openai/v1";
 pub const PROD_OPENCODE_GO_URL: &str = "https://opencode.ai/inference/go/openai/v1";
-#[allow(dead_code)]
-pub const PROD_OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
 pub const PROD_MISTRAL_URL: &str = "https://api.mistral.ai/v1";
-pub const PROD_CEREBRAS_URL: &str = "https://api.cerebras.ai/v1";
 pub const PROD_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
-pub const PROD_GEMINI_LIVE_WS: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-pub const PROD_OLLAMA_URL: &str = "http://127.0.0.1:11434/v1";
-pub const PROD_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8080/v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
     pub speech: SpeechConfig,
     #[serde(default)]
-    pub brain: BrainConfig,
+    pub coordinator: CoordinatorConfig,
+    #[serde(default)]
+    pub approval_policy: ApprovalPolicy,
+    #[serde(default)]
+    pub ack_policy: AckPolicy,
     #[serde(default)]
     pub transport: TransportConfig,
     #[serde(default)]
@@ -43,6 +44,32 @@ pub struct AppConfig {
     pub coalesce_ms: Option<u64>,
     #[serde(default)]
     pub device: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinatorConfig {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default = "default_coordinator_title")]
+    pub title: String,
+    #[serde(default)]
+    pub state_file: Option<PathBuf>,
+    #[serde(default)]
+    pub model_selection: Option<Value>,
+}
+
+impl Default for CoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            thread_id: None,
+            project_id: None,
+            title: default_coordinator_title(),
+            state_file: None,
+            model_selection: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,32 +154,6 @@ pub struct TtsConfig {
     pub voice: Option<String>,
     #[serde(default)]
     pub endpoint: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BrainConfig {
-    #[serde(default = "default_local")]
-    pub mode: String,
-    #[serde(default = "default_det_router")]
-    pub provider: String,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub endpoint: Option<String>,
-    #[serde(default)]
-    pub zdr: Option<bool>,
-}
-
-impl Default for BrainConfig {
-    fn default() -> Self {
-        Self {
-            mode: default_local(),
-            provider: default_det_router(),
-            model: None,
-            endpoint: None,
-            zdr: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,15 +255,18 @@ pub struct BackendEndpointConfig {
     pub cli_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct CliOverrides<'a> {
     pub speech_mode: Option<&'a str>,
-    pub brain_mode: Option<&'a str>,
     pub speech_backend: Option<&'a str>,
     pub device: Option<&'a str>,
     pub cloud_base_url: Option<&'a str>,
     pub coalesce_ms: Option<u64>,
     pub sim_port: Option<u16>,
+    pub thread_id: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub approval_policy: Option<&'a str>,
+    pub ack_policy: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +303,9 @@ impl Ipv4Cidr {
     }
 }
 
+fn default_coordinator_title() -> String {
+    "PACE Voice".to_string()
+}
 fn default_auto() -> String {
     "auto".to_string()
 }
@@ -331,9 +338,6 @@ fn default_pocket_lang() -> String {
 }
 fn default_t3_voice_url() -> String {
     "http://127.0.0.1:3773".to_string()
-}
-fn default_det_router() -> String {
-    "deterministic-router".to_string()
 }
 fn default_sim() -> String {
     "sim".to_string()
@@ -424,19 +428,6 @@ pub fn tts_api_key_env(provider: &str) -> &'static str {
         "openai" => "OPENAI_API_KEY",
         "groq" => "GROQ_API_KEY",
         _ => "DEEPGRAM_API_KEY",
-    }
-}
-
-pub fn brain_api_key_env(provider: &str) -> &'static str {
-    match provider {
-        "opencode-go" => "OPENCODE_API_KEY",
-        "groq" => "GROQ_API_KEY",
-        "gemini-live" | "gemini" => "GEMINI_API_KEY",
-        "mistral" => "MISTRAL_API_KEY",
-        "cerebras" => "CEREBRAS_API_KEY",
-        "openrouter" => "OPENROUTER_API_KEY",
-        "openai" => "OPENAI_API_KEY",
-        _ => "GROQ_API_KEY",
     }
 }
 
@@ -539,7 +530,7 @@ impl AppConfig {
                         | "cohere-nano"
                         | "t3-audio-cpp"
                 ) {
-                    cfg.speech.stt.provider = "groq".to_string();
+                    cfg.speech.stt.provider = "deepgram".to_string();
                 }
                 if matches!(
                     cfg.speech.tts.provider.as_str(),
@@ -552,19 +543,6 @@ impl AppConfig {
                 cfg.speech.tts.provider = "pocket".to_string();
             }
         }
-        if let Some(bm) = overrides.brain_mode {
-            cfg.brain.mode = bm.to_string();
-            if bm == "cloud" {
-                if cfg.brain.provider == "deterministic-router"
-                    || cfg.brain.provider == "ollama"
-                    || cfg.brain.provider == "llama-server"
-                {
-                    cfg.brain.provider = "groq".to_string();
-                }
-            } else {
-                cfg.brain.provider = "deterministic-router".to_string();
-            }
-        }
         if let Some(dev) = overrides.device {
             cfg.device = Some(dev.to_string());
         }
@@ -573,6 +551,18 @@ impl AppConfig {
         }
         if let Some(ms) = overrides.coalesce_ms {
             cfg.coalesce_ms = Some(ms);
+        }
+        if let Some(tid) = overrides.thread_id {
+            cfg.coordinator.thread_id = Some(tid.to_string());
+        }
+        if let Some(proj) = overrides.project {
+            cfg.coordinator.project_id = Some(proj.to_string());
+        }
+        if let Some(ap) = overrides.approval_policy {
+            cfg.approval_policy = ApprovalPolicy::from_str(ap)?;
+        }
+        if let Some(ak) = overrides.ack_policy {
+            cfg.ack_policy = AckPolicy::from_str(ak)?;
         }
 
         if cfg.speech.backend == "t3" {
@@ -594,7 +584,7 @@ impl AppConfig {
                         | "cohere-nano"
                 )
             {
-                cfg.speech.stt.provider = "groq".to_string();
+                cfg.speech.stt.provider = "deepgram".to_string();
             }
             if cfg.speech.tts.mode == "cloud"
                 && matches!(
@@ -604,9 +594,6 @@ impl AppConfig {
             {
                 cfg.speech.tts.provider = "deepgram".to_string();
             }
-            if cfg.brain.mode == "cloud" && cfg.brain.provider == "deterministic-router" {
-                cfg.brain.provider = "groq".to_string();
-            }
         }
 
         if let Some(port) = overrides.sim_port {
@@ -615,50 +602,30 @@ impl AppConfig {
                 cfg.speech.t3_voice_url = base.clone();
             }
             if cfg.backends.is_empty() {
-                cfg.backends = vec![
-                    BackendEndpointConfig {
-                        id: "t3code".to_string(),
-                        url: base.clone(),
-                        token: None,
-                        token_env: Some("PACE_T3_TOKEN".to_string()),
-                        cli_path: None,
-                    },
-                    BackendEndpointConfig {
-                        id: "opencode".to_string(),
-                        url: format!("{base}/opencode"),
-                        token: None,
-                        token_env: None,
-                        cli_path: None,
-                    },
-                ];
+                cfg.backends = vec![BackendEndpointConfig {
+                    id: "t3code".to_string(),
+                    url: base,
+                    token: None,
+                    token_env: Some("PACE_T3_TOKEN".to_string()),
+                    cli_path: None,
+                }];
             } else {
                 for b in &mut cfg.backends {
                     if b.id == "t3code" {
                         b.url = base.clone();
-                    } else if b.id == "opencode" {
-                        b.url = format!("{base}/opencode");
                     }
                 }
             }
         }
 
         if cfg.backends.is_empty() {
-            cfg.backends = vec![
-                BackendEndpointConfig {
-                    id: "t3code".to_string(),
-                    url: "http://127.0.0.1:3773".to_string(),
-                    token: None,
-                    token_env: Some("PACE_T3_TOKEN".to_string()),
-                    cli_path: None,
-                },
-                BackendEndpointConfig {
-                    id: "opencode".to_string(),
-                    url: "http://127.0.0.1:4096".to_string(),
-                    token: None,
-                    token_env: None,
-                    cli_path: None,
-                },
-            ];
+            cfg.backends = vec![BackendEndpointConfig {
+                id: "t3code".to_string(),
+                url: "http://127.0.0.1:3773".to_string(),
+                token: None,
+                token_env: Some("PACE_T3_TOKEN".to_string()),
+                cli_path: None,
+            }];
         }
 
         cfg.validate()?;
@@ -669,7 +636,6 @@ impl AppConfig {
         for (label, mode) in [
             ("speech.stt.mode", self.speech.stt.mode.as_str()),
             ("speech.tts.mode", self.speech.tts.mode.as_str()),
-            ("brain.mode", self.brain.mode.as_str()),
         ] {
             if mode != "local" && mode != "cloud" {
                 bail!("Invalid {label}='{mode}': expected 'local' or 'cloud'");
@@ -711,13 +677,7 @@ impl AppConfig {
 
     pub fn is_simulated_cloud(&self) -> bool {
         self.cloud_base_url.is_some()
-            && (self.speech.stt.mode == "cloud"
-                || self.speech.tts.mode == "cloud"
-                || self.brain.mode == "cloud")
-    }
-
-    pub fn uses_gemini_live_audio(&self) -> bool {
-        self.brain.mode == "cloud" && self.brain.provider == "gemini-live"
+            && (self.speech.stt.mode == "cloud" || self.speech.tts.mode == "cloud")
     }
 
     pub fn requested_device(&self) -> &str {
@@ -726,6 +686,13 @@ impl AppConfig {
 
     pub fn effective_coalesce_ms(&self) -> u64 {
         self.coalesce_ms.unwrap_or(2500)
+    }
+
+    pub fn effective_coordinator_state_file(&self) -> PathBuf {
+        self.coordinator
+            .state_file
+            .clone()
+            .unwrap_or_else(|| crate::assets::default_config_dir().join("coordinator-state.json"))
     }
 
     pub fn effective_speech_mode(&self) -> String {
@@ -743,9 +710,7 @@ impl AppConfig {
         if self.speech.backend == "t3" {
             return "silero-v6+smart-turn-v3.2+t3-audio-cpp-stt+t3-audio-cpp-tts".to_string();
         }
-        let stt = if self.uses_gemini_live_audio() {
-            "gemini-live-audio-in".to_string()
-        } else if self.speech.stt.mode == "local" {
+        let stt = if self.speech.stt.mode == "local" {
             match self.speech.stt.provider.as_str() {
                 "parakeet" | "parakeet-v2" => "parakeet-tdt-0.6b-v2-int8".to_string(),
                 "cohere" | "cohere-nano" => "cohere-transcribe-2.0-nano-int8".to_string(),
@@ -757,9 +722,7 @@ impl AppConfig {
         } else {
             format!("cloud-{}", self.speech.stt.provider)
         };
-        let tts = if self.uses_gemini_live_audio() {
-            "gemini-live-audio-out".to_string()
-        } else if self.speech.tts.mode == "local" {
+        let tts = if self.speech.tts.mode == "local" {
             match self.speech.tts.provider.as_str() {
                 "phonon" | "phonon-31m" => "phonon-31m-en-q8".to_string(),
                 _ if self.speech.pocket_language.contains("wer_rl") => {
@@ -772,14 +735,6 @@ impl AppConfig {
         };
         format!("silero-v6+smart-turn-v3.2+{stt}+{tts}")
     }
-
-    pub fn brain_backend_label(&self) -> String {
-        if self.brain.mode == "local" {
-            format!("local-{}", self.brain.provider)
-        } else {
-            format!("cloud-{}", self.brain.provider)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -787,7 +742,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_none_preserves_config_file_modes() {
+    fn cli_none_preserves_config_file_modes_and_ignores_legacy_brain_field() {
         let dir = std::env::temp_dir().join(format!("pace-cfg-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cfg.json");
@@ -806,20 +761,19 @@ mod tests {
         let cfg = AppConfig::load(
             Some(&path),
             CliOverrides {
-                speech_mode: None,
-                brain_mode: None,
-                speech_backend: None,
-                device: None,
-                cloud_base_url: None,
-                coalesce_ms: None,
                 sim_port: Some(18799),
+                ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(cfg.speech.stt.mode, "cloud");
         assert_eq!(cfg.speech.tts.mode, "local");
-        assert_eq!(cfg.brain.mode, "cloud");
         assert_eq!(cfg.effective_speech_mode(), "hybrid");
+        assert_eq!(cfg.approval_policy, ApprovalPolicy::NotifyOnly);
+        assert_eq!(cfg.ack_policy, AckPolicy::Earcon);
+        assert_eq!(cfg.coordinator.title, "PACE Voice");
+        assert_eq!(cfg.backends.len(), 1);
+        assert_eq!(cfg.backends[0].id, "t3code");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -830,14 +784,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pace-sec-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("secrets.json");
-        std::fs::write(&path, r#"{"GROQ_API_KEY":"x"}"#).unwrap();
+        std::fs::write(&path, r#"{"DEEPGRAM_API_KEY":"x"}"#).unwrap();
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_secrets_map(&path).is_err());
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let map = load_secrets_map(&path).unwrap();
-        assert_eq!(map.get("GROQ_API_KEY").map(String::as_str), Some("x"));
+        assert_eq!(map.get("DEEPGRAM_API_KEY").map(String::as_str), Some("x"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -851,21 +805,17 @@ mod tests {
     }
 
     #[test]
-    fn provider_api_key_env_mapping_covers_opencode_go_and_cloud() {
+    fn provider_api_key_env_mapping_covers_speech_providers() {
         assert_eq!(stt_api_key_env("groq"), "GROQ_API_KEY");
         assert_eq!(stt_api_key_env("opencode-go"), "OPENCODE_API_KEY");
         assert_eq!(stt_api_key_env("deepgram"), "DEEPGRAM_API_KEY");
-        assert_eq!(tts_api_key_env("deepgram"), "DEEPGRAM_API_KEY");
-        assert_eq!(tts_api_key_env("inworld"), "INWORLD_API_KEY");
-        assert_eq!(tts_api_key_env("fish"), "FISH_API_KEY");
-        assert_eq!(brain_api_key_env("opencode-go"), "OPENCODE_API_KEY");
-        assert_eq!(brain_api_key_env("groq"), "GROQ_API_KEY");
-        assert_eq!(brain_api_key_env("gemini-live"), "GEMINI_API_KEY");
-        assert_eq!(brain_api_key_env("openrouter"), "OPENROUTER_API_KEY");
         assert_eq!(stt_api_key_env("deepgram-flux"), "DEEPGRAM_API_KEY");
         assert_eq!(stt_api_key_env("openrouter"), "OPENROUTER_API_KEY");
-        assert_eq!(tts_api_key_env("openrouter"), "OPENROUTER_API_KEY");
+        assert_eq!(tts_api_key_env("deepgram"), "DEEPGRAM_API_KEY");
+        assert_eq!(tts_api_key_env("inworld"), "INWORLD_API_KEY");
         assert_eq!(tts_api_key_env("inworld-ws"), "INWORLD_API_KEY");
+        assert_eq!(tts_api_key_env("fish"), "FISH_API_KEY");
+        assert_eq!(tts_api_key_env("openrouter"), "OPENROUTER_API_KEY");
     }
 
     #[cfg(unix)]
@@ -877,18 +827,9 @@ mod tests {
         let path = dir.join("cfg.json");
         std::fs::write(&path, r#"{"discord":{"bot_token":"secret"}}"#).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let ov = CliOverrides {
-            speech_mode: None,
-            brain_mode: None,
-            speech_backend: None,
-            device: None,
-            cloud_base_url: None,
-            coalesce_ms: None,
-            sim_port: None,
-        };
-        assert!(AppConfig::load(Some(&path), ov).is_err());
+        assert!(AppConfig::load(Some(&path), CliOverrides::default()).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(AppConfig::load(Some(&path), ov).is_ok());
+        assert!(AppConfig::load(Some(&path), CliOverrides::default()).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

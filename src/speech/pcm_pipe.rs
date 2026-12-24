@@ -72,12 +72,14 @@ impl PlaybackTelemetry {
         stopped > 0 && now_epoch_ms().saturating_sub(stopped) <= tail_ms
     }
 
+    #[allow(dead_code)]
     pub fn played_ms(&self) -> u64 {
         let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as u64;
         let samples = self.played_samples.load(Ordering::Relaxed);
         (samples * 1000) / sr
     }
 
+    #[allow(dead_code)]
     pub fn pushed_ms(&self) -> u64 {
         let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as u64;
         let samples = self.pushed_samples.load(Ordering::Relaxed);

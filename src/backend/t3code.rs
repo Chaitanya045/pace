@@ -1,275 +1,127 @@
-use crate::backend::{AgentBackend, LaunchThreadParams, Project, ShellEvent, ThreadInfo};
-use crate::registry::{validate_branch_name, validate_id};
+use crate::backend::{
+    ConversationBackend, ConversationEvent, HydratedApproval, Project, ShellEvent, ThreadInfo,
+    TurnOptions,
+};
+use crate::registry::{SessionRegistry, is_voice_approval_eligible, sanitize_spoken, validate_id};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::process::Command;
+use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use uuid::Uuid;
 
-/// Dual T3 Code backend: WebSocket Effect RPC primary (with one-time `wsTicket`)
-/// plus execve `t3` CLI fallback resolving the running daemon version safely.
-pub struct T3CodeDualBackend {
-    base_url: String,
-    token: Option<String>,
-    cli_path: Option<PathBuf>,
-    ws_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
-    ws_connected: AtomicBool,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
-    events_tx: broadcast::Sender<ShellEvent>,
-    threads_cache: Arc<Mutex<HashMap<String, ThreadInfo>>>,
-    next_id: AtomicU64,
+pub const DEFAULT_COORDINATOR_TITLE: &str = "PACE Voice";
+pub const COORDINATOR_AGENTS_MD: &str = include_str!("../../configs/coordinator-agents.md");
+const FALLBACK_APPROVAL_PROMPT: &str = "a pending command (inspect in T3 UI)";
+
+#[derive(Debug, Clone)]
+pub struct T3CoordinatorConfig {
+    pub server_url: String,
+    pub token: Option<String>,
+    pub explicit_thread_id: Option<String>,
+    pub explicit_project_id: Option<String>,
+    pub coordinator_title: String,
+    pub state_file: PathBuf,
+    pub model_selection: Option<Value>,
+    pub coalesce_ms: u64,
+    pub verbose: bool,
 }
 
-impl T3CodeDualBackend {
-    pub fn new(base_url: String, token: Option<String>, cli_path: Option<PathBuf>) -> Arc<Self> {
-        let (events_tx, _) = broadcast::channel::<ShellEvent>(256);
-        Arc::new(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            token,
-            cli_path,
-            ws_tx: Mutex::new(None),
-            ws_connected: AtomicBool::new(false),
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            events_tx,
-            threads_cache: Arc::new(Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
+impl T3CoordinatorConfig {
+    pub fn default_model_selection() -> Value {
+        json!({
+            "instanceId": "antigravity",
+            "model": "gemini-4-neon",
+            "options": { "thought_level": "low" }
         })
     }
+}
 
-    pub async fn connect_ws(self: &Arc<Self>) -> Result<()> {
-        let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()?;
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BindingState {
+    pub server_url: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub last_seen_sequence: u64,
+}
 
-        let mut ticket: Option<String> = None;
-        let mut ticket_req = http.post(format!("{}/api/auth/websocket-ticket/rpc", self.base_url));
-        if let Some(tok) = &self.token {
-            ticket_req = ticket_req.bearer_auth(tok);
-        }
-        if let Ok(resp) = ticket_req.send().await
-            && resp.status().is_success()
-            && let Ok(body) = resp.json::<Value>().await
-        {
-            ticket = body["ticket"].as_str().map(|s| s.to_string());
-        }
+pub fn load_binding_state(path: &Path) -> Option<BindingState> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
 
-        let ws_base = self
-            .base_url
-            .replace("http://", "ws://")
-            .replace("https://", "wss://");
-        let ws_url = match &ticket {
-            Some(t) => format!("{ws_base}/ws?wsTicket={t}"),
-            None => format!("{ws_base}/ws"),
-        };
-
-        let mut req = ws_url.as_str().into_client_request()?;
-        if let Some(tok) = &self.token {
-            req.headers_mut()
-                .insert("Authorization", format!("Bearer {tok}").parse()?);
-        }
-
-        let ws_redacted = format!("{ws_base}/ws");
-        let (ws_stream, _) = connect_async(req)
-            .await
-            .with_context(|| format!("Failed to connect T3 Code WS at {ws_redacted}"))?;
-        let (mut write, mut read) = ws_stream.split();
-
-        let (tx_ws, mut rx_ws) = mpsc::unbounded_channel::<String>();
-        *self.ws_tx.lock().await = Some(tx_ws);
-        self.ws_connected.store(true, Ordering::SeqCst);
-
-        let self_w = self.clone();
-        tokio::spawn(async move {
-            while let Some(txt) = rx_ws.recv().await {
-                if write.send(Message::Text(txt.into())).await.is_err() {
-                    break;
-                }
-            }
-            self_w.ws_connected.store(false, Ordering::SeqCst);
-        });
-
-        let pending_r = self.pending.clone();
-        let events_r = self.events_tx.clone();
-        let threads_r = self.threads_cache.clone();
-        let self_r = self.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(msg)) = read.next().await {
-                let Message::Text(text) = msg else {
-                    continue;
-                };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                match v.get("_tag").and_then(|t| t.as_str()) {
-                    Some("Exit") => {
-                        if let Some(rid) = v.get("requestId").and_then(|r| r.as_str())
-                            && let Some(tx) = pending_r.lock().await.remove(rid)
-                        {
-                            let _ = tx.send(v);
-                        }
-                    }
-                    Some("Chunk") => {
-                        if let Some(vals) = v.get("values").and_then(|x| x.as_array()) {
-                            for ev in vals {
-                                let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                                match ev_type {
-                                    "snapshot" => {
-                                        let projects: Vec<Project> = serde_json::from_value(
-                                            ev.get("projects").cloned().unwrap_or(json!([])),
-                                        )
-                                        .unwrap_or_default();
-                                        let threads: Vec<ThreadInfo> = serde_json::from_value(
-                                            ev.get("threads").cloned().unwrap_or(json!([])),
-                                        )
-                                        .unwrap_or_default();
-                                        {
-                                            let mut tc = threads_r.lock().await;
-                                            tc.clear();
-                                            for t in &threads {
-                                                tc.insert(t.id.clone(), t.clone());
-                                            }
-                                        }
-                                        let _ = events_r
-                                            .send(ShellEvent::Snapshot { projects, threads });
-                                    }
-                                    "thread.updated" => {
-                                        if let Some(tv) = ev.get("thread")
-                                            && let Ok(thr) =
-                                                serde_json::from_value::<ThreadInfo>(tv.clone())
-                                        {
-                                            threads_r
-                                                .lock()
-                                                .await
-                                                .insert(thr.id.clone(), thr.clone());
-                                            let _ = events_r.send(ShellEvent::ThreadUpdated {
-                                                thread: Box::new(thr),
-                                            });
-                                        }
-                                    }
-                                    "thread.snapshot" => {
-                                        if let Some(rid) =
-                                            v.get("requestId").and_then(|r| r.as_str())
-                                            && let Some(tx) = pending_r.lock().await.remove(rid)
-                                        {
-                                            let _ = tx.send(ev.clone());
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            self_r.ws_connected.store(false, Ordering::SeqCst);
-        });
-
-        Ok(())
+pub fn save_binding_state_atomic(path: &Path, state: &BindingState) -> Result<()> {
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p)?;
     }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("coordinator-state.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, serde_json::to_vec_pretty(state)?)
+        .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<ShellEvent> {
-        self.events_tx.subscribe()
+/// Ensures `~/.local/share/pace/voice-coordinator/AGENTS.md` exists and best-effort registers
+/// it as a T3 Code project titled `"PACE Voice"` when local `t3` CLI is available.
+pub fn ensure_coordinator_workspace(cli_path: Option<&Path>) -> Result<PathBuf> {
+    let dir = crate::assets::default_data_dir().join("voice-coordinator");
+    ensure_coordinator_workspace_at(&dir, cli_path)
+}
+
+pub fn ensure_coordinator_workspace_at(dir: &Path, cli_path: Option<&Path>) -> Result<PathBuf> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create coordinator dir {}", dir.display()))?;
+    let agents_md = dir.join("AGENTS.md");
+    let needs_write = !agents_md.is_file()
+        || fs::metadata(&agents_md)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+    if needs_write {
+        fs::write(&agents_md, COORDINATOR_AGENTS_MD)
+            .with_context(|| format!("Failed to write {}", agents_md.display()))?;
     }
-
-    fn alloc_id(&self) -> String {
-        self.next_id.fetch_add(1, Ordering::Relaxed).to_string()
+    if let Ok(bin) = resolve_t3_cli_path(cli_path) {
+        let _ = std::process::Command::new(bin)
+            .args([
+                "project",
+                "add",
+                "--title",
+                DEFAULT_COORDINATOR_TITLE,
+                &dir.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
-
-    pub async fn subscribe_shell(&self) -> Result<(Vec<Project>, Vec<ThreadInfo>)> {
-        let mut rx = self.events_tx.subscribe();
-        let req_id = self.alloc_id();
-        self.send_ws(&json!({
-            "_tag": "Request",
-            "id": req_id,
-            "tag": "orchestration.subscribeShell",
-            "payload": {}
-        }))
-        .await?;
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let ev = tokio::time::timeout_at(deadline, rx.recv()).await??;
-            if let ShellEvent::Snapshot { projects, threads } = ev {
-                return Ok((projects, threads));
-            }
-        }
-    }
-
-    pub async fn subscribe_thread(&self, thread_id: &str) -> Result<Value> {
-        let safe_id = validate_id("threadId", thread_id)?;
-        let req_id = self.alloc_id();
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(req_id.clone(), tx);
-        self.send_ws(&json!({
-            "_tag": "Request",
-            "id": req_id,
-            "tag": "orchestration.subscribeThread",
-            "payload": { "threadId": safe_id }
-        }))
-        .await?;
-        Ok(tokio::time::timeout(std::time::Duration::from_secs(5), rx).await??)
-    }
-
-    async fn send_ws(&self, msg: &Value) -> Result<()> {
-        let guard = self.ws_tx.lock().await;
-        let tx = guard.as_ref().context("T3 Code WS is not connected")?;
-        tx.send(msg.to_string()).map_err(|_| anyhow!("WS closed"))
-    }
-
-    async fn rpc_call(&self, tag: &str, payload: Value) -> Result<Value> {
-        let req_id = self.alloc_id();
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(req_id.clone(), tx);
-        self.send_ws(&json!({
-            "_tag": "Request",
-            "id": req_id,
-            "tag": tag,
-            "payload": payload
-        }))
-        .await?;
-        Ok(tokio::time::timeout(std::time::Duration::from_secs(5), rx).await??)
-    }
-
-    async fn run_cli(&self, args: &[String]) -> Result<Value> {
-        let bin = resolve_t3_cli_path(self.cli_path.as_deref())?;
-        let out = Command::new(&bin)
-            .args(args)
-            .env("SIM_URL", &self.base_url)
-            .output()
-            .await
-            .with_context(|| format!("Failed to execute T3 CLI {}", bin.display()))?;
-        if !out.status.success() {
-            bail!(
-                "T3 CLI failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        let parsed: Value =
-            serde_json::from_slice(&out.stdout).context("T3 CLI returned non-JSON output")?;
-        Ok(parsed)
-    }
+    Ok(dir.to_path_buf())
 }
 
 /// Resolves the T3 CLI binary matching the running daemon version from
 /// `~/.t3/userdata/server-runtime.json`, falling back to `explicit` or `t3` on `PATH`.
-pub fn resolve_t3_cli_path(explicit: Option<&std::path::Path>) -> Result<PathBuf> {
+pub fn resolve_t3_cli_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
     if let Ok(home) = std::env::var("HOME") {
         let runtime_json = PathBuf::from(&home).join(".t3/userdata/server-runtime.json");
-        if let Ok(raw) = std::fs::read_to_string(&runtime_json)
+        if let Ok(raw) = fs::read_to_string(&runtime_json)
             && let Ok(v) = serde_json::from_str::<Value>(&raw)
             && let Some(ver) = v["serverVersion"].as_str()
             && !ver.contains('/')
@@ -287,158 +139,2309 @@ pub fn resolve_t3_cli_path(explicit: Option<&std::path::Path>) -> Result<PathBuf
     Ok(PathBuf::from("t3"))
 }
 
-#[async_trait]
-impl AgentBackend for T3CodeDualBackend {
-    async fn list_threads(&self) -> Result<Vec<ThreadInfo>> {
-        if self.ws_connected.load(Ordering::SeqCst) {
-            return Ok(self.threads_cache.lock().await.values().cloned().collect());
-        }
-        let v = self
-            .run_cli(&["thread".to_string(), "list".to_string()])
-            .await?;
-        let arr = v["threads"].as_array().cloned().unwrap_or_default();
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            if let Ok(t) = serde_json::from_value::<ThreadInfo>(item) {
-                out.push(t);
-            }
-        }
-        Ok(out)
+/// Lightweight read-only WebSocket auth handshake probe used by `pace doctor`.
+pub async fn probe_ws_handshake(base_url: &str, token: Option<&str>) -> Result<()> {
+    let client = T3WsClient::connect(base_url, token).await?;
+    client.shutdown(&[]).await;
+    Ok(())
+}
+
+/// Validates and rejects any session/always approval decisions before they reach the wire.
+pub fn validate_approval_decision(decision: &str) -> Result<&'static str> {
+    let low = decision.trim().to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "acceptalways" | "accept_always" | "acceptforsession" | "accept_for_session"
+    ) {
+        bail!("Safety violation: '{decision}' is strictly forbidden in voice mode");
+    }
+    match decision {
+        "accept" => Ok("accept"),
+        "decline" => Ok("decline"),
+        other => bail!("Invalid approval decision '{other}': must be 'accept' or 'decline'"),
+    }
+}
+
+pub fn format_turn_text(text: &str, opts: &TurnOptions) -> String {
+    let mut prefix = String::new();
+    if !opts.recent_notices.is_empty() {
+        let joined = opts.recent_notices.join(" | ");
+        prefix.push_str(&format!("[Recent voice notices: \"{joined}\"]\n"));
+    }
+    if let Some(ack) = &opts.already_acknowledged
+        && !ack.trim().is_empty()
+    {
+        prefix.push_str(&format!("[Already told user: \"{}\"]\n", ack.trim()));
+    }
+    if prefix.is_empty() {
+        text.to_string()
+    } else {
+        format!("{prefix}{text}")
+    }
+}
+
+/// Hydrates exact `requestId` approval prompt from `orchestration.getThreadProjection`.
+/// Never falls back to an unrelated `approval_request` item.
+pub fn parse_hydrated_approval_from_projection(
+    proj: &Value,
+    thread_id: &str,
+    thread_title: &str,
+    project_title: &str,
+    request_id: &str,
+) -> HydratedApproval {
+    let matched = proj
+        .get("turnItems")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items.iter().find(|it| {
+                it.get("type").and_then(Value::as_str) == Some("approval_request")
+                    && it.get("requestId").and_then(Value::as_str) == Some(request_id)
+            })
+        });
+
+    if let Some(item) = matched
+        && let Some(raw_prompt) = item.get("prompt").and_then(Value::as_str)
+        && !raw_prompt.trim().is_empty()
+    {
+        let prompt = raw_prompt.trim().to_string();
+        let reason = item
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_string);
+        let voice_eligible = is_voice_approval_eligible(&prompt);
+        return HydratedApproval {
+            thread_id: thread_id.to_string(),
+            thread_title: thread_title.to_string(),
+            project_title: project_title.to_string(),
+            request_id: request_id.to_string(),
+            prompt,
+            reason,
+            voice_eligible,
+        };
     }
 
-    async fn refresh_thread(&self, thread_id: &str) -> Result<Option<ThreadInfo>> {
-        let safe_id = validate_id("threadId", thread_id)?;
-        if self.ws_connected.load(Ordering::SeqCst)
-            && let Ok(snap) = self.subscribe_thread(&safe_id).await
-            && let Ok(thr) = serde_json::from_value::<ThreadInfo>(snap["thread"].clone())
+    HydratedApproval {
+        thread_id: thread_id.to_string(),
+        thread_title: thread_title.to_string(),
+        project_title: project_title.to_string(),
+        request_id: request_id.to_string(),
+        prompt: FALLBACK_APPROVAL_PROMPT.to_string(),
+        reason: None,
+        voice_eligible: false,
+    }
+}
+
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
+type StreamMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>;
+
+pub fn normalize_model_selection(val: &Value) -> Option<Value> {
+    let instance_id = val
+        .get("instanceId")
+        .or_else(|| val.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let model = val
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "instanceId".to_string(),
+        Value::String(instance_id.to_string()),
+    );
+    obj.insert("model".to_string(), Value::String(model.to_string()));
+    if let Some(opts) = val.get("options").filter(|o| o.is_object()) {
+        obj.insert("options".to_string(), opts.clone());
+    }
+    Some(Value::Object(obj))
+}
+
+pub fn pick_model_selection_from_server_config(cfg_val: &Value) -> Option<Value> {
+    if let Some(sel) = cfg_val
+        .pointer("/settings/defaultModelSelection")
+        .and_then(normalize_model_selection)
+    {
+        return Some(sel);
+    }
+    let providers = cfg_val.get("providers").and_then(Value::as_array)?;
+    for prov in providers {
+        if prov.get("enabled").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if prov.get("availability").and_then(Value::as_str) == Some("unavailable") {
+            continue;
+        }
+        let Some(inst_id) = prov
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(models) = prov.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        let chosen = models
+            .iter()
+            .find(|m| {
+                m.get("isDefault").and_then(Value::as_bool) == Some(true)
+                    && m.get("slug")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                models.iter().find(|m| {
+                    m.get("slug")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+            });
+        if let Some(slug) = chosen
+            .and_then(|m| m.get("slug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
         {
-            self.threads_cache
-                .lock()
-                .await
-                .insert(thr.id.clone(), thr.clone());
-            return Ok(Some(thr));
+            return Some(json!({
+                "instanceId": inst_id,
+                "model": slug
+            }));
         }
-        if self.cli_path.is_some() || !self.ws_connected.load(Ordering::SeqCst) {
-            let v = self
-                .run_cli(&["thread".to_string(), "show".to_string(), safe_id])
-                .await?;
-            if v.get("id").is_some()
-                && let Ok(thr) = serde_json::from_value::<ThreadInfo>(v)
-            {
-                self.threads_cache
-                    .lock()
-                    .await
-                    .insert(thr.id.clone(), thr.clone());
-                return Ok(Some(thr));
-            }
-        }
-        Ok(None)
     }
+    None
+}
 
-    async fn launch_thread(&self, params: LaunchThreadParams) -> Result<ThreadInfo> {
-        let safe_proj = validate_id("projectId", &params.project_id)?;
-        let safe_branch = match &params.branch {
-            Some(b) => Some(validate_branch_name(b)?),
-            None => None,
+struct T3WsClient {
+    ws_tx: mpsc::UnboundedSender<String>,
+    pending: PendingMap,
+    streams: StreamMap,
+    next_id: AtomicU64,
+    io_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl T3WsClient {
+    async fn connect(base_url: &str, token: Option<&str>) -> Result<Self> {
+        let base = base_url.trim_end_matches('/');
+        let http = Client::builder().timeout(Duration::from_secs(5)).build()?;
+
+        let mut ticket_req = http.post(format!("{base}/api/auth/websocket-ticket/rpc"));
+        if let Some(tok) = token {
+            ticket_req = ticket_req.bearer_auth(tok);
+        }
+
+        let ticket: Option<String> = match ticket_req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body: Value = resp
+                    .json()
+                    .await
+                    .context("Failed to parse wsTicket response")?;
+                let tkt = body
+                    .get("ticket")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .context("Missing 'ticket' field in websocket-ticket response")?;
+                Some(tkt)
+            }
+            Ok(resp)
+                if resp.status() == StatusCode::UNAUTHORIZED
+                    || resp.status() == StatusCode::FORBIDDEN =>
+            {
+                bail!(
+                    "T3 Code WebSocket auth rejected ({}) at {base}; check PACE_T3_TOKEN",
+                    resp.status()
+                );
+            }
+            Ok(resp)
+                if resp.status() == StatusCode::NOT_FOUND
+                    || resp.status() == StatusCode::METHOD_NOT_ALLOWED =>
+            {
+                None
+            }
+            Ok(resp) => {
+                bail!(
+                    "T3 Code websocket-ticket endpoint failed with HTTP {} at {base}",
+                    resp.status()
+                );
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to reach T3 Code websocket-ticket endpoint at {base}")
+                });
+            }
         };
 
-        if self.ws_connected.load(Ordering::SeqCst) {
-            let ws_strat = if params.worktree {
-                let mut obj = json!({ "type": "worktree" });
-                if let Some(b) = &safe_branch {
-                    obj["branch"] = json!(b);
-                }
-                obj
-            } else {
-                json!({ "type": "root" })
-            };
-            let resp = self
-                .rpc_call(
-                    "orchestration.launchThread",
-                    json!({
-                        "projectId": safe_proj,
-                        "title": params.title,
-                        "message": params.message,
-                        "workspaceStrategy": ws_strat,
-                    }),
-                )
-                .await?;
-            let thr_val = resp
-                .pointer("/value/value/thread")
-                .cloned()
-                .context("Missing thread in launchThread response")?;
-            let thr: ThreadInfo = serde_json::from_value(thr_val)?;
-            self.threads_cache
-                .lock()
-                .await
-                .insert(thr.id.clone(), thr.clone());
-            return Ok(thr);
+        let ws_base = base
+            .strip_prefix("https://")
+            .map(|r| format!("wss://{r}"))
+            .or_else(|| base.strip_prefix("http://").map(|r| format!("ws://{r}")))
+            .unwrap_or_else(|| format!("ws://{base}"));
+        let ws_url = match &ticket {
+            Some(t) => format!("{ws_base}/ws?wsTicket={t}"),
+            None => format!("{ws_base}/ws"),
+        };
+
+        let mut req = ws_url.as_str().into_client_request()?;
+        if ticket.is_none()
+            && let Some(tok) = token
+        {
+            req.headers_mut()
+                .insert("Authorization", format!("Bearer {tok}").parse()?);
         }
 
-        let mut args = vec!["thread".to_string(), "start".to_string()];
-        if params.worktree {
-            args.push("--worktree".to_string());
-        }
-        if let Some(b) = safe_branch {
-            args.push("--branch".to_string());
-            args.push(b);
-        }
-        args.push("--".to_string());
-        args.push(safe_proj);
-        args.push(params.message);
-        let resp = self.run_cli(&args).await?;
-        let thr_val = resp.get("thread").cloned().unwrap_or(resp);
-        Ok(serde_json::from_value(thr_val)?)
+        let ws_redacted = format!("{ws_base}/ws");
+        let (ws_stream, _) = connect_async(req)
+            .await
+            .with_context(|| format!("Failed to connect T3 Code WS at {ws_redacted}"))?;
+
+        let (mut ws_sink, mut ws_read) = ws_stream.split();
+        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<String>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let pending_t = pending.clone();
+        let streams_t = streams.clone();
+        let io_task = tokio::spawn(async move {
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+            ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping_interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_in = ws_read.next() => {
+                        let Some(Ok(msg)) = maybe_in else { break };
+                        let raw = match msg {
+                            Message::Text(raw) => raw,
+                            Message::Ping(payload) => {
+                                if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Message::Close(_) => break,
+                            _ => continue,
+                        };
+                        let Ok(frame) = serde_json::from_str::<Value>(&raw) else { continue };
+                        let req_id = frame.get("requestId").and_then(Value::as_str).unwrap_or("");
+                        match frame.get("_tag").and_then(Value::as_str).unwrap_or("") {
+                            "Chunk" if !req_id.is_empty() => {
+                                // Strict 1-to-1 @effect/rpc Ack strictly AFTER receiving each Chunk.
+                                let ack = json!({"_tag": "Ack", "requestId": req_id}).to_string();
+                                if ws_sink.send(Message::Text(ack.into())).await.is_err() {
+                                    break;
+                                }
+                                let tx = streams_t.lock().await.get(req_id).cloned();
+                                if let (Some(tx), Some(vals)) = (tx, frame.get("values").and_then(Value::as_array)) {
+                                    for item in vals {
+                                        let _ = tx.send(item.clone());
+                                    }
+                                }
+                            }
+                            "Exit" => {
+                                if let Some(tx) = pending_t.lock().await.remove(req_id) {
+                                    let exit = frame.get("exit").cloned().unwrap_or(Value::Null);
+                                    let ok = exit.get("_tag").and_then(Value::as_str) == Some("Success");
+                                    let res = if ok {
+                                        Ok(exit.get("value").cloned().unwrap_or(Value::Null))
+                                    } else {
+                                        let cause = exit.get("cause").cloned().unwrap_or(exit);
+                                        Err(anyhow!("T3 RPC exit failure: {cause}"))
+                                    };
+                                    let _ = tx.send(res);
+                                }
+                            }
+                            "Defect" => {
+                                let err_msg = format!("T3 RPC defect: {frame}");
+                                let mut pending_map = pending_t.lock().await;
+                                if !req_id.is_empty() {
+                                    if let Some(tx) = pending_map.remove(req_id) {
+                                        let _ = tx.send(Err(anyhow!(err_msg)));
+                                    }
+                                } else {
+                                    for (_, tx) in pending_map.drain() {
+                                        let _ = tx.send(Err(anyhow!(err_msg.clone())));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    maybe_out = ws_rx.recv() => {
+                        let Some(txt) = maybe_out else { break };
+                        if ws_sink.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        let ping = json!({"_tag": "Ping"}).to_string();
+                        if ws_sink.send(Message::Text(ping.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            pending_t.lock().await.clear();
+            streams_t.lock().await.clear();
+            let _ = ws_sink.close().await;
+        });
+
+        Ok(Self {
+            ws_tx,
+            pending,
+            streams,
+            next_id: AtomicU64::new(1),
+            io_task: Mutex::new(Some(io_task)),
+        })
     }
 
-    async fn dispatch_message(&self, thread_id: &str, message: &str) -> Result<Value> {
-        let safe_id = validate_id("threadId", thread_id)?;
-        if self.ws_connected.load(Ordering::SeqCst) {
-            return self
-                .rpc_call(
-                    "orchestration.dispatchCommand",
-                    json!({
-                        "type": "message.dispatch",
-                        "threadId": safe_id,
-                        "message": message,
-                        "mode": "queue",
-                    }),
-                )
-                .await;
+    fn alloc_id(&self) -> String {
+        self.next_id.fetch_add(1, Ordering::Relaxed).to_string()
+    }
+
+    fn send_request(&self, id: &str, tag: &str, payload: Value) -> Result<()> {
+        let req = json!({
+            "_tag": "Request",
+            "id": id,
+            "tag": tag,
+            "payload": payload,
+            "headers": []
+        });
+        self.ws_tx
+            .send(req.to_string())
+            .map_err(|_| anyhow!("T3 Code WebSocket closed"))
+    }
+
+    async fn call_unary(&self, tag: &str, payload: Value, timeout_secs: u64) -> Result<Value> {
+        let id = self.alloc_id();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id.clone(), tx);
+        self.send_request(&id, tag, payload)?;
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("T3 RPC dropped before Exit: {tag}")),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(anyhow!("T3 RPC timed out ({timeout_secs}s): {tag}"))
+            }
         }
-        self.run_cli(&[
-            "thread".to_string(),
-            "send".to_string(),
-            "--".to_string(),
-            safe_id,
-            message.to_string(),
-        ])
+    }
+
+    async fn open_stream(
+        &self,
+        tag: &str,
+        payload: Value,
+    ) -> Result<(String, mpsc::UnboundedReceiver<Value>)> {
+        let id = self.alloc_id();
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.streams.lock().await.insert(id.clone(), tx);
+        self.send_request(&id, tag, payload)?;
+        Ok((id, rx))
+    }
+
+    async fn interrupt_stream(&self, req_id: &str) {
+        self.streams.lock().await.remove(req_id);
+        let _ = self
+            .ws_tx
+            .send(json!({"_tag": "Interrupt", "requestId": req_id}).to_string());
+    }
+
+    async fn subscribe_shell(
+        &self,
+        after_sequence: u64,
+    ) -> Result<(String, mpsc::UnboundedReceiver<Value>)> {
+        self.open_stream(
+            "orchestration.subscribeShell",
+            json!({
+                "afterSequence": after_sequence,
+                "requestCompletionMarker": true
+            }),
+        )
         .await
     }
 
-    async fn respond_runtime_request(
+    async fn subscribe_thread(
+        &self,
+        thread_id: &str,
+        after_sequence: u64,
+    ) -> Result<(String, mpsc::UnboundedReceiver<Value>)> {
+        self.open_stream(
+            "orchestration.subscribeThread",
+            json!({
+                "threadId": thread_id,
+                "afterSequence": after_sequence,
+                "requestCompletionMarker": true,
+                "acceptTextDeltas": true
+            }),
+        )
+        .await
+    }
+
+    async fn get_server_config(&self) -> Result<Value> {
+        self.call_unary("server.getConfig", json!({}), 3).await
+    }
+
+    async fn get_thread_projection(&self, thread_id: &str, fields: &[&str]) -> Result<Value> {
+        let val = self
+            .call_unary(
+                "orchestration.getThreadProjection",
+                json!({
+                    "threadId": thread_id,
+                    "fields": fields
+                }),
+                5,
+            )
+            .await?;
+        Ok(val.get("projection").cloned().unwrap_or(val))
+    }
+
+    async fn launch_thread(
+        &self,
+        project_id: &str,
+        title: &str,
+        model_selection: Value,
+        initial_prompt: Option<&str>,
+    ) -> Result<String> {
+        let mut payload = json!({
+            "commandId": Uuid::new_v4().to_string(),
+            "projectId": project_id,
+            "title": title,
+            "modelSelection": model_selection,
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "workspaceStrategy": { "type": "root" }
+        });
+        if let Some(prompt) = initial_prompt
+            && let Some(map) = payload.as_object_mut()
+        {
+            map.insert(
+                "initialMessage".to_string(),
+                json!({ "text": prompt, "attachments": [] }),
+            );
+        }
+        let val = self
+            .call_unary("orchestration.launchThread", payload, 10)
+            .await?;
+        val.get("threadId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("orchestration.launchThread missing threadId: {val}"))
+    }
+
+    async fn shutdown(&self, stream_ids: &[String]) {
+        for sid in stream_ids {
+            self.interrupt_stream(sid).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Some(handle) = self.io_task.lock().await.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.pending.lock().await.clear();
+        self.streams.lock().await.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedItem {
+    kind: String, // role for messages, type for turn-items
+    phase: String,
+    message_id: Option<String>,
+    text: String,
+    streaming: bool,
+    emitted_any_delta: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadFilterEvent {
+    None,
+    Synchronized,
+    SpeakDelta {
+        phase: String,
+        chunk: String,
+        done: bool,
+    },
+    RunEnded {
+        status: String,
+        full_text: String,
+    },
+}
+
+/// Stateful per-thread stream filter implementing:
+/// - UTF-16 offset validation (`text.encode_utf16().count() == offset`)
+/// - Hard blocking of `plan`, `reasoning`, and `proposed_plan` (including via `mirrorItemId`)
+/// - Initial `snapshot` `historical_ids` + persistent `spoken_message_ids` / `last_spoken_message_id` dedup
+/// - `min_sequence` + `blocked_ids` barge-in suppression
+/// - Local `commentary` suppression when `suppress_commentary` is active
+#[derive(Debug, Default)]
+pub struct ThreadStreamFilter {
+    messages: HashMap<String, TrackedItem>,
+    turn_items: HashMap<String, TrackedItem>,
+    historical_ids: HashSet<String>,
+    spoken_message_ids: HashSet<String>,
+    pub last_spoken_message_id: Option<String>,
+    blocked_ids: HashSet<String>,
+    blocked_run_ids: HashSet<String>,
+    pub turn_gen: u64,
+    pub min_sequence: u64,
+    pub suppressed: bool,
+    pub active_run_id: Option<String>,
+    current_turn_text: String,
+}
+
+impl ThreadStreamFilter {
+    pub fn suppress_existing(&mut self) {
+        self.turn_gen = self.turn_gen.wrapping_add(1);
+        self.suppressed = true;
+        self.blocked_ids.extend(self.messages.keys().cloned());
+        self.blocked_ids.extend(self.turn_items.keys().cloned());
+        self.current_turn_text.clear();
+    }
+
+    pub fn begin_turn(&mut self, is_steer: bool, is_restart: bool) -> u64 {
+        self.turn_gen = self.turn_gen.wrapping_add(1);
+        self.suppressed = false;
+        self.current_turn_text.clear();
+        if is_steer || is_restart {
+            self.blocked_ids.extend(self.messages.keys().cloned());
+            self.blocked_ids.extend(self.turn_items.keys().cloned());
+            if is_restart && let Some(rid) = &self.active_run_id {
+                self.blocked_run_ids.insert(rid.clone());
+            }
+        } else {
+            self.min_sequence = 0;
+            self.blocked_run_ids.clear();
+        }
+        self.turn_gen
+    }
+
+    pub fn accept_after(&mut self, sequence: u64) {
+        self.min_sequence = sequence;
+        self.suppressed = false;
+    }
+
+    /// Preserves spoken dedup history across WebSocket reconnects while clearing transient maps.
+    pub fn reset_for_reconnect(&mut self) {
+        self.messages.clear();
+        self.turn_items.clear();
+        self.blocked_run_ids.clear();
+        self.active_run_id = None;
+        self.suppressed = false;
+        self.min_sequence = 0;
+        self.current_turn_text.clear();
+    }
+
+    pub fn apply(&mut self, item: &Value, suppress_commentary: bool) -> ThreadFilterEvent {
+        match item.get("kind").and_then(Value::as_str).unwrap_or("") {
+            "snapshot" => {
+                if let Some(msgs) = item
+                    .pointer("/projection/messages")
+                    .and_then(Value::as_array)
+                {
+                    for m in msgs {
+                        if let Some(id) = m.get("id").and_then(Value::as_str) {
+                            self.historical_ids.insert(id.to_string());
+                        }
+                    }
+                }
+                ThreadFilterEvent::None
+            }
+            "synchronized" => ThreadFilterEvent::Synchronized,
+            "event" => {
+                let seq = item.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+                let Some(ev) = item.get("event") else {
+                    return ThreadFilterEvent::None;
+                };
+                let p = ev.get("payload").unwrap_or(&Value::Null);
+                let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "run.created" => {
+                        if let Some(rid) = p
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .or_else(|| ev.get("runId").and_then(Value::as_str))
+                        {
+                            self.active_run_id = Some(rid.to_string());
+                        }
+                        if !(self.min_sequence > 0 && seq <= self.min_sequence) {
+                            self.current_turn_text.clear();
+                        }
+                        ThreadFilterEvent::None
+                    }
+                    "message.updated" => {
+                        if let Some(id) = p.get("id").and_then(Value::as_str) {
+                            if self.min_sequence > 0 && seq <= self.min_sequence {
+                                self.blocked_ids.insert(id.to_string());
+                            }
+                            let role = s("role");
+                            let streaming =
+                                p.get("streaming").and_then(Value::as_bool).unwrap_or(false);
+                            let text = s("text");
+                            let explicit_phase = p
+                                .get("phase")
+                                .and_then(Value::as_str)
+                                .filter(|x| !x.is_empty())
+                                .map(str::to_string);
+
+                            let prev_emitted = self
+                                .messages
+                                .get(id)
+                                .map(|m| m.emitted_any_delta)
+                                .unwrap_or(false);
+                            let prev_phase = self
+                                .messages
+                                .get(id)
+                                .map(|m| m.phase.clone())
+                                .unwrap_or_else(|| "final_answer".to_string());
+                            let phase = explicit_phase.unwrap_or(prev_phase);
+
+                            self.messages.insert(
+                                id.to_string(),
+                                TrackedItem {
+                                    kind: role.clone(),
+                                    phase: phase.clone(),
+                                    message_id: None,
+                                    text: text.clone(),
+                                    streaming,
+                                    emitted_any_delta: prev_emitted,
+                                },
+                            );
+
+                            if !streaming
+                                && role == "assistant"
+                                && !text.is_empty()
+                                && !prev_emitted
+                                && !self.suppressed
+                                && !self.historical_ids.contains(id)
+                                && !self.spoken_message_ids.contains(id)
+                                && !self.blocked_ids.contains(id)
+                                && !(self.min_sequence > 0 && seq <= self.min_sequence)
+                                && !matches!(phase.as_str(), "reasoning" | "proposed_plan")
+                                && !(suppress_commentary && phase == "commentary")
+                            {
+                                self.spoken_message_ids.insert(id.to_string());
+                                self.last_spoken_message_id = Some(id.to_string());
+                                if !self.current_turn_text.is_empty() {
+                                    self.current_turn_text.push(' ');
+                                }
+                                self.current_turn_text.push_str(&text);
+                                return ThreadFilterEvent::SpeakDelta {
+                                    phase,
+                                    chunk: text,
+                                    done: true,
+                                };
+                            }
+                        }
+                        ThreadFilterEvent::None
+                    }
+                    "turn-item.updated" => {
+                        if let Some(id) = p.get("id").and_then(Value::as_str) {
+                            let phase = s("phase");
+                            let kind = s("type");
+                            let message_id = p
+                                .get("messageId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            if let (Some(mid), false) = (&message_id, phase.is_empty())
+                                && let Some(msg) = self.messages.get_mut(mid)
+                            {
+                                msg.phase = phase.clone();
+                            }
+                            let prev_emitted = self
+                                .turn_items
+                                .get(id)
+                                .map(|t| t.emitted_any_delta)
+                                .unwrap_or(false);
+                            self.turn_items.insert(
+                                id.to_string(),
+                                TrackedItem {
+                                    kind,
+                                    phase,
+                                    message_id,
+                                    text: s("text"),
+                                    streaming: p
+                                        .get("streaming")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    emitted_any_delta: prev_emitted,
+                                },
+                            );
+                        }
+                        ThreadFilterEvent::None
+                    }
+                    "run.updated" => {
+                        let status = s("status");
+                        let rid = p
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .or_else(|| ev.get("runId").and_then(Value::as_str));
+                        if matches!(
+                            status.as_str(),
+                            "completed" | "interrupted" | "failed" | "cancelled"
+                        ) {
+                            if rid.is_none() || self.active_run_id.as_deref() == rid {
+                                self.active_run_id = None;
+                            }
+                            if rid.is_some_and(|r| self.blocked_run_ids.contains(r)) {
+                                return ThreadFilterEvent::None;
+                            }
+                            if self.suppressed
+                                || (self.min_sequence > 0 && seq <= self.min_sequence)
+                            {
+                                return ThreadFilterEvent::None;
+                            }
+                            let full_text = std::mem::take(&mut self.current_turn_text);
+                            ThreadFilterEvent::RunEnded { status, full_text }
+                        } else {
+                            if let Some(r) = rid {
+                                self.active_run_id = Some(r.to_string());
+                            }
+                            ThreadFilterEvent::None
+                        }
+                    }
+                    _ => ThreadFilterEvent::None,
+                }
+            }
+            "text-delta" => {
+                let seq = item.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+                let target = item.get("target").and_then(Value::as_str).unwrap_or("");
+                let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                let offset = item
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX) as usize;
+                let chunk = item.get("chunk").and_then(Value::as_str).unwrap_or("");
+                let done = item.get("done").and_then(Value::as_bool).unwrap_or(false);
+
+                if target == "plan"
+                    || self.suppressed
+                    || self.historical_ids.contains(id)
+                    || self.spoken_message_ids.contains(id)
+                    || self.blocked_ids.contains(id)
+                    || (self.min_sequence > 0 && seq <= self.min_sequence)
+                {
+                    return ThreadFilterEvent::None;
+                }
+
+                if target == "message" {
+                    let mirror_item = item
+                        .get("mirrorItemId")
+                        .and_then(Value::as_str)
+                        .and_then(|mid| self.turn_items.get(mid));
+                    if let Some(ti) = mirror_item
+                        && (matches!(ti.kind.as_str(), "reasoning" | "proposed_plan")
+                            || matches!(ti.phase.as_str(), "reasoning" | "proposed_plan"))
+                    {
+                        return ThreadFilterEvent::None;
+                    }
+                    let mirror_phase = mirror_item
+                        .map(|ti| ti.phase.clone())
+                        .filter(|p| !p.is_empty());
+
+                    let Some(msg) = self.messages.get_mut(id) else {
+                        return ThreadFilterEvent::None;
+                    };
+                    // Match JS String.length (UTF-16 code units) in T3 Code's QSt delta applier.
+                    if msg.kind != "assistant"
+                        || !msg.streaming
+                        || msg.text.encode_utf16().count() != offset
+                    {
+                        return ThreadFilterEvent::None;
+                    }
+                    msg.text.push_str(chunk);
+                    if done {
+                        msg.streaming = false;
+                        self.spoken_message_ids.insert(id.to_string());
+                        self.last_spoken_message_id = Some(id.to_string());
+                    }
+                    let phase = item
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .or(mirror_phase)
+                        .unwrap_or_else(|| msg.phase.clone());
+                    if matches!(phase.as_str(), "reasoning" | "proposed_plan") {
+                        return ThreadFilterEvent::None;
+                    }
+                    if suppress_commentary && phase == "commentary" {
+                        return ThreadFilterEvent::None;
+                    }
+                    msg.emitted_any_delta = true;
+                    if phase != "commentary" || !suppress_commentary {
+                        if !self.current_turn_text.is_empty()
+                            && self.current_turn_text.ends_with(['.', '!', '?'])
+                            && !chunk.starts_with(char::is_whitespace)
+                        {
+                            self.current_turn_text.push(' ');
+                        }
+                        self.current_turn_text.push_str(chunk);
+                    }
+                    return ThreadFilterEvent::SpeakDelta {
+                        phase,
+                        chunk: chunk.to_string(),
+                        done,
+                    };
+                }
+
+                if target == "turn-item" {
+                    let Some(ti) = self.turn_items.get_mut(id) else {
+                        return ThreadFilterEvent::None;
+                    };
+                    if !ti.streaming || ti.text.encode_utf16().count() != offset {
+                        return ThreadFilterEvent::None;
+                    }
+                    ti.text.push_str(chunk);
+                    if done {
+                        ti.streaming = false;
+                    }
+                    if ti.kind != "assistant_message" || ti.message_id.is_some() {
+                        return ThreadFilterEvent::None;
+                    }
+                    if matches!(ti.phase.as_str(), "reasoning" | "proposed_plan") {
+                        return ThreadFilterEvent::None;
+                    }
+                    if suppress_commentary && ti.phase == "commentary" {
+                        return ThreadFilterEvent::None;
+                    }
+                    ti.emitted_any_delta = true;
+                    self.current_turn_text.push_str(chunk);
+                    return ThreadFilterEvent::SpeakDelta {
+                        phase: ti.phase.clone(),
+                        chunk: chunk.to_string(),
+                        done,
+                    };
+                }
+                ThreadFilterEvent::None
+            }
+            _ => ThreadFilterEvent::None,
+        }
+    }
+}
+
+struct ConnectedState {
+    client: Arc<T3WsClient>,
+    coordinator_thread_id: String,
+    shell_stream_id: Arc<Mutex<String>>,
+    thread_stream_id: String,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+/// Single-coordinator-thread T3 Code v2 backend implementing `ConversationBackend`.
+pub struct T3CoordinatorBackend {
+    cfg: T3CoordinatorConfig,
+    events_tx: broadcast::Sender<ConversationEvent>,
+    registry: Arc<Mutex<SessionRegistry>>,
+    filter: Arc<Mutex<ThreadStreamFilter>>,
+    suppress_commentary_for_turn: Arc<AtomicBool>,
+    connected: Mutex<Option<ConnectedState>>,
+    shell_sequence: Arc<AtomicU64>,
+}
+
+impl T3CoordinatorBackend {
+    pub fn new(cfg: T3CoordinatorConfig) -> Arc<Self> {
+        let (events_tx, _) = broadcast::channel::<ConversationEvent>(512);
+        let registry = Arc::new(Mutex::new(SessionRegistry::new(cfg.coalesce_ms)));
+        Arc::new(Self {
+            cfg,
+            events_tx,
+            registry,
+            filter: Arc::new(Mutex::new(ThreadStreamFilter::default())),
+            suppress_commentary_for_turn: Arc::new(AtomicBool::new(false)),
+            connected: Mutex::new(None),
+            shell_sequence: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    pub async fn coordinator_thread_id(&self) -> Option<String> {
+        self.connected
+            .lock()
+            .await
+            .as_ref()
+            .map(|c| c.coordinator_thread_id.clone())
+    }
+
+    #[allow(dead_code)]
+    pub async fn vocabulary_terms(&self, max_terms: usize) -> Vec<String> {
+        self.registry.lock().await.vocabulary_terms(max_terms)
+    }
+
+    async fn resolve_and_bind_coordinator(&self, client: &T3WsClient) -> Result<String> {
+        let seq = self.shell_sequence.load(Ordering::Relaxed);
+        enum BindPlan {
+            Existing {
+                tid: String,
+                project_id: String,
+                persist: bool,
+            },
+            Launch {
+                project_id: String,
+                fallback_model_selection: Option<Value>,
+            },
+        }
+
+        let plan = {
+            let reg = self.registry.lock().await;
+            let target_project_res = self.resolve_target_project_id(&reg);
+
+            // 1. Explicit override (--thread-id / PACE_COORDINATOR_THREAD_ID / config).
+            let explicit_tid = self.cfg.explicit_thread_id.clone().or_else(|| {
+                std::env::var("PACE_COORDINATOR_THREAD_ID")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+
+            if let Some(tid) = explicit_tid {
+                let Some(thr) = reg.threads.get(&tid).filter(|t| t.is_active()) else {
+                    bail!(
+                        "Explicit coordinator thread '{tid}' is not active in T3 Code; refusing to spawn an orphan thread"
+                    );
+                };
+                BindPlan::Existing {
+                    tid,
+                    project_id: thr.project_id.clone(),
+                    persist: true,
+                }
+            } else if let Some(saved) = load_binding_state(&self.cfg.state_file).filter(|s| {
+                s.server_url == self.cfg.server_url
+                    && reg
+                        .threads
+                        .get(&s.thread_id)
+                        .is_some_and(ThreadInfo::is_active)
+            }) {
+                // 2. Persisted binding verified against both server_url and active shell snapshot.
+                BindPlan::Existing {
+                    tid: saved.thread_id,
+                    project_id: saved.project_id,
+                    persist: false,
+                }
+            } else if let Some(found) = reg
+                .threads
+                .values()
+                .filter(|t| {
+                    t.is_active()
+                        && t.title == self.cfg.coordinator_title
+                        && (self.cfg.explicit_project_id.is_none()
+                            || target_project_res.as_ref().ok() == Some(&t.project_id))
+                })
+                .max_by(|a, b| {
+                    a.updated_at
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.updated_at.as_deref().unwrap_or(""))
+                })
+            {
+                // 3. Most recently updated active thread titled "PACE Voice" in target project.
+                BindPlan::Existing {
+                    tid: found.id.clone(),
+                    project_id: found.project_id.clone(),
+                    persist: true,
+                }
+            } else {
+                let fallback_model_selection = reg
+                    .threads
+                    .values()
+                    .filter(|t| t.is_active() && t.model_selection.is_some())
+                    .max_by(|a, b| {
+                        a.updated_at
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(b.updated_at.as_deref().unwrap_or(""))
+                    })
+                    .and_then(|t| t.model_selection.as_ref())
+                    .and_then(normalize_model_selection);
+                BindPlan::Launch {
+                    project_id: target_project_res?,
+                    fallback_model_selection,
+                }
+            }
+        };
+
+        let (tid, project_id, persist) = match plan {
+            BindPlan::Existing {
+                tid,
+                project_id,
+                persist,
+            } => (tid, project_id, persist),
+            BindPlan::Launch {
+                project_id,
+                fallback_model_selection,
+            } => {
+                // 4. Fresh launchThread (omit threadId and reuseExistingThread; omit initialMessage
+                // so workspace AGENTS.md does not trigger an unsolicited startup LLM turn).
+                let model_sel = if let Some(cfg_sel) = &self.cfg.model_selection {
+                    cfg_sel.clone()
+                } else if let Ok(server_cfg) = client.get_server_config().await
+                    && let Some(sel) = pick_model_selection_from_server_config(&server_cfg)
+                {
+                    sel
+                } else if let Some(sel) = fallback_model_selection {
+                    sel
+                } else {
+                    T3CoordinatorConfig::default_model_selection()
+                };
+                let tid = client
+                    .launch_thread(&project_id, &self.cfg.coordinator_title, model_sel, None)
+                    .await?;
+                (tid, project_id, true)
+            }
+        };
+
+        if persist {
+            save_binding_state_atomic(
+                &self.cfg.state_file,
+                &BindingState {
+                    server_url: self.cfg.server_url.clone(),
+                    project_id,
+                    thread_id: tid.clone(),
+                    title: self.cfg.coordinator_title.clone(),
+                    last_seen_sequence: seq,
+                },
+            )?;
+        }
+
+        Ok(tid)
+    }
+
+    fn resolve_target_project_id(&self, reg: &SessionRegistry) -> Result<String> {
+        if let Some(explicit) = &self.cfg.explicit_project_id {
+            if reg.projects.contains_key(explicit) {
+                return Ok(explicit.clone());
+            }
+            if let Some(p) = reg.projects.values().find(|p| {
+                p.title.eq_ignore_ascii_case(explicit)
+                    || p.workspace_root.as_deref() == Some(explicit.as_str())
+            }) {
+                return Ok(p.id.clone());
+            }
+            return Ok(explicit.clone());
+        }
+        if let Some(p) = reg
+            .projects
+            .values()
+            .find(|p| p.title == self.cfg.coordinator_title)
+        {
+            return Ok(p.id.clone());
+        }
+        let mut sorted: Vec<&Project> = reg.projects.values().collect();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        sorted
+            .first()
+            .map(|p| p.id.clone())
+            .ok_or_else(|| {
+                anyhow!(
+                    "No projects registered in T3 Code; run `t3 project add --title \"PACE Voice\" <dir>` or pass --project"
+                )
+            })
+    }
+}
+
+fn apply_shell_item(
+    item: &Value,
+    reg: &mut SessionRegistry,
+    shell_seq: &AtomicU64,
+    coordinator_id: Option<&str>,
+) -> ShellItemAction {
+    match item.get("kind").and_then(Value::as_str).unwrap_or("") {
+        "snapshot" => {
+            let Some(snap) = item.get("snapshot") else {
+                return ShellItemAction::None;
+            };
+            if let Some(seq) = snap.get("snapshotSequence").and_then(Value::as_u64) {
+                shell_seq.store(seq, Ordering::Relaxed);
+            }
+            let projects: Vec<Project> =
+                serde_json::from_value(snap.get("projects").cloned().unwrap_or_else(|| json!([])))
+                    .unwrap_or_default();
+            let threads: Vec<ThreadInfo> =
+                serde_json::from_value(snap.get("threads").cloned().unwrap_or_else(|| json!([])))
+                    .unwrap_or_default();
+            let mut new_approvals = Vec::new();
+            for t in &threads {
+                if coordinator_id != Some(t.id.as_str())
+                    && let Some(pr) = &t.pending_runtime_request
+                    && pr.kind != "user_input"
+                {
+                    new_approvals.push((
+                        t.id.clone(),
+                        t.title.clone(),
+                        t.project_id.clone(),
+                        pr.id.clone(),
+                    ));
+                }
+            }
+            reg.apply_event(ShellEvent::Snapshot { projects, threads });
+            ShellItemAction::Snapshot { new_approvals }
+        }
+        "synchronized" => {
+            if let Some(seq) = item.get("throughSequence").and_then(Value::as_u64) {
+                shell_seq.store(seq, Ordering::Relaxed);
+            }
+            ShellItemAction::Synchronized
+        }
+        "snapshot-required" => ShellItemAction::SnapshotRequired,
+        "thread.updated" => {
+            if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                shell_seq.store(seq, Ordering::Relaxed);
+            }
+            let Some(tv) = item.get("thread") else {
+                return ShellItemAction::None;
+            };
+            let Ok(thr) = serde_json::from_value::<ThreadInfo>(tv.clone()) else {
+                return ShellItemAction::None;
+            };
+            apply_thread_update(thr, reg, coordinator_id)
+        }
+        "thread.patched" => {
+            if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                shell_seq.store(seq, Ordering::Relaxed);
+            }
+            let Some(tid) = item.get("threadId").and_then(Value::as_str) else {
+                return ShellItemAction::None;
+            };
+            let Some(mut cur) = reg.threads.get(tid).cloned() else {
+                return ShellItemAction::None;
+            };
+            if let Some(patch) = item.get("patch") {
+                if let Some(s) = patch.get("status").and_then(Value::as_str) {
+                    cur.status = s.to_string();
+                }
+                if let Some(t) = patch.get("title").and_then(Value::as_str) {
+                    cur.title = t.to_string();
+                }
+                if let Some(err) = patch.get("lastError") {
+                    cur.last_error = err.as_str().map(str::to_string);
+                }
+                if let Some(pr_val) = patch.get("pendingRuntimeRequest") {
+                    cur.pending_runtime_request = if pr_val.is_null() {
+                        None
+                    } else {
+                        serde_json::from_value(pr_val.clone()).ok()
+                    };
+                }
+                if let Some(msg_val) = patch.get("latestVisibleMessage") {
+                    cur.latest_visible_message = if msg_val.is_null() {
+                        None
+                    } else {
+                        serde_json::from_value(msg_val.clone()).ok()
+                    };
+                }
+                if let Some(ua) = patch.get("updatedAt").and_then(Value::as_str) {
+                    cur.updated_at = Some(ua.to_string());
+                }
+                if let Some(aa) = patch.get("archivedAt") {
+                    cur.archived_at = aa.as_str().map(str::to_string);
+                }
+                if let Some(da) = patch.get("deletedAt") {
+                    cur.deleted_at = da.as_str().map(str::to_string);
+                }
+                if let Some(ms) = patch.get("modelSelection") {
+                    cur.model_selection = if ms.is_null() { None } else { Some(ms.clone()) };
+                }
+            }
+            apply_thread_update(cur, reg, coordinator_id)
+        }
+        "project.updated" => {
+            if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                shell_seq.store(seq, Ordering::Relaxed);
+            }
+            if let Some(pv) = item.get("project")
+                && let Ok(project) = serde_json::from_value::<Project>(pv.clone())
+            {
+                reg.apply_event(ShellEvent::ProjectUpdated { project });
+            }
+            ShellItemAction::None
+        }
+        "project.removed" => {
+            if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                shell_seq.store(seq, Ordering::Relaxed);
+            }
+            if let Some(pid) = item.get("projectId").and_then(Value::as_str) {
+                reg.apply_event(ShellEvent::ProjectRemoved {
+                    project_id: pid.to_string(),
+                });
+            }
+            ShellItemAction::None
+        }
+        "thread.removed" => {
+            if let Some(seq) = item.get("sequence").and_then(Value::as_u64) {
+                shell_seq.store(seq, Ordering::Relaxed);
+            }
+            if let Some(tid) = item.get("threadId").and_then(Value::as_str) {
+                let cleared: Vec<String> = reg
+                    .approval_queue
+                    .iter()
+                    .filter(|a| a.thread_id == tid)
+                    .map(|a| a.request_id.clone())
+                    .collect();
+                reg.apply_event(ShellEvent::ThreadRemoved {
+                    thread_id: tid.to_string(),
+                });
+                return ShellItemAction::ThreadDelta {
+                    new_approval: None,
+                    cleared_approvals: cleared,
+                };
+            }
+            ShellItemAction::None
+        }
+        _ => ShellItemAction::None,
+    }
+}
+
+fn apply_thread_update(
+    thr: ThreadInfo,
+    reg: &mut SessionRegistry,
+    coordinator_id: Option<&str>,
+) -> ShellItemAction {
+    let prev_req_id = reg
+        .threads
+        .get(&thr.id)
+        .and_then(|t| t.pending_runtime_request.as_ref())
+        .map(|r| r.id.clone());
+    let next_req = thr.pending_runtime_request.clone();
+
+    let mut cleared_approvals = Vec::new();
+    let mut new_approval = None;
+
+    if let Some(prev_id) = &prev_req_id
+        && next_req.as_ref().map(|r| r.id.as_str()) != Some(prev_id.as_str())
+    {
+        cleared_approvals.push(prev_id.clone());
+    }
+
+    if coordinator_id != Some(thr.id.as_str())
+        && let Some(pr) = &next_req
+        && pr.kind != "user_input"
+        && prev_req_id.as_deref() != Some(pr.id.as_str())
+    {
+        new_approval = Some((
+            thr.id.clone(),
+            thr.title.clone(),
+            thr.project_id.clone(),
+            pr.id.clone(),
+        ));
+    }
+
+    reg.apply_event(ShellEvent::ThreadUpdated {
+        thread: Box::new(thr),
+    });
+
+    ShellItemAction::ThreadDelta {
+        new_approval,
+        cleared_approvals,
+    }
+}
+
+enum ShellItemAction {
+    None,
+    Synchronized,
+    SnapshotRequired,
+    Snapshot {
+        new_approvals: Vec<(String, String, String, String)>,
+    },
+    ThreadDelta {
+        new_approval: Option<(String, String, String, String)>,
+        cleared_approvals: Vec<String>,
+    },
+}
+
+struct ApprovalHydrationTarget {
+    thread_id: String,
+    thread_title: String,
+    project_id: String,
+    request_id: String,
+}
+
+async fn hydrate_approval(
+    client: Arc<T3WsClient>,
+    reg: Arc<Mutex<SessionRegistry>>,
+    events_tx: broadcast::Sender<ConversationEvent>,
+    target: ApprovalHydrationTarget,
+    verbose: bool,
+) {
+    let project_title = reg.lock().await.project_title(&target.project_id);
+    let hydrated = match client
+        .get_thread_projection(&target.thread_id, &["runtimeRequests", "turnItems"])
+        .await
+    {
+        Ok(proj) => parse_hydrated_approval_from_projection(
+            &proj,
+            &target.thread_id,
+            &target.thread_title,
+            &project_title,
+            &target.request_id,
+        ),
+        Err(e) => {
+            if verbose {
+                eprintln!(
+                    "[pace:t3] approval hydration failed for {}: {e}",
+                    target.request_id
+                );
+            }
+            HydratedApproval {
+                thread_id: target.thread_id,
+                thread_title: target.thread_title,
+                project_title,
+                request_id: target.request_id,
+                prompt: FALLBACK_APPROVAL_PROMPT.to_string(),
+                reason: None,
+                voice_eligible: false,
+            }
+        }
+    };
+    if reg.lock().await.push_hydrated_approval(hydrated.clone()) {
+        let _ = events_tx.send(ConversationEvent::ApprovalPending(hydrated));
+    }
+}
+
+fn spawn_approval_hydration(
+    client: Arc<T3WsClient>,
+    reg: Arc<Mutex<SessionRegistry>>,
+    events_tx: broadcast::Sender<ConversationEvent>,
+    target: ApprovalHydrationTarget,
+    verbose: bool,
+) {
+    tokio::spawn(hydrate_approval(client, reg, events_tx, target, verbose));
+}
+
+#[async_trait]
+impl ConversationBackend for T3CoordinatorBackend {
+    async fn connect(&self) -> Result<()> {
+        // Disconnect any previous session cleanly before reconnecting.
+        self.disconnect().await?;
+        self.filter.lock().await.reset_for_reconnect();
+
+        let client =
+            Arc::new(T3WsClient::connect(&self.cfg.server_url, self.cfg.token.as_deref()).await?);
+
+        let (shell_sid, mut shell_rx) = client.subscribe_shell(0).await?;
+        let mut initial_approvals = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = shell_rx.recv().await {
+                let mut reg = self.registry.lock().await;
+                match apply_shell_item(&item, &mut reg, &self.shell_sequence, None) {
+                    ShellItemAction::Snapshot { new_approvals } => {
+                        initial_approvals.extend(new_approvals);
+                    }
+                    ShellItemAction::Synchronized => return Ok(()),
+                    _ => {}
+                }
+            }
+            Err(anyhow!("T3 shell stream closed before synchronized"))
+        })
+        .await
+        .context("Timed out waiting for T3 subscribeShell synchronized marker")??;
+
+        let coordinator_tid = self.resolve_and_bind_coordinator(&client).await?;
+        {
+            let mut reg = self.registry.lock().await;
+            reg.set_coordinator_thread_id(coordinator_tid.clone());
+            let vocab = reg.vocabulary_terms(60);
+            let _ = self
+                .events_tx
+                .send(ConversationEvent::VocabularyUpdated(vocab));
+        }
+
+        // Hydrate any pre-existing non-coordinator approvals found in snapshot synchronously
+        // (with a 2s budget) so initial callers see pending_approvals() immediately.
+        let snapshot_targets: Vec<ApprovalHydrationTarget> = initial_approvals
+            .into_iter()
+            .filter(|(tid, _, _, _)| tid != &coordinator_tid)
+            .map(|(tid, title, pid, rid)| ApprovalHydrationTarget {
+                thread_id: tid,
+                thread_title: title,
+                project_id: pid,
+                request_id: rid,
+            })
+            .collect();
+        if !snapshot_targets.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                for target in snapshot_targets {
+                    hydrate_approval(
+                        client.clone(),
+                        self.registry.clone(),
+                        self.events_tx.clone(),
+                        target,
+                        self.cfg.verbose,
+                    )
+                    .await;
+                }
+            })
+            .await;
+        }
+
+        let (thread_sid, mut thread_rx) = client.subscribe_thread(&coordinator_tid, 0).await?;
+        // Wait for initial thread snapshot + synchronized marker so historical_ids are populated.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = thread_rx.recv().await {
+                let mut flt = self.filter.lock().await;
+                if matches!(flt.apply(&item, false), ThreadFilterEvent::Synchronized) {
+                    return Ok(());
+                }
+            }
+            Err(anyhow!("T3 thread stream closed before synchronized"))
+        })
+        .await
+        .context("Timed out waiting for T3 subscribeThread synchronized marker")??;
+
+        let shell_sid_shared = Arc::new(Mutex::new(shell_sid));
+
+        // Background shell event + snapshot-required + burst coalescer task.
+        let shell_task = {
+            let client_s = client.clone();
+            let reg_s = self.registry.clone();
+            let events_s = self.events_tx.clone();
+            let seq_s = self.shell_sequence.clone();
+            let coord_id_s = coordinator_tid.clone();
+            let shell_sid_s = shell_sid_shared.clone();
+            let verbose = self.cfg.verbose;
+            tokio::spawn(async move {
+                let mut rx = shell_rx;
+                let mut burst_tick = tokio::time::interval(Duration::from_millis(200));
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_item = rx.recv() => {
+                            let Some(item) = maybe_item else { break };
+                            let action = {
+                                let mut reg = reg_s.lock().await;
+                                apply_shell_item(&item, &mut reg, &seq_s, Some(&coord_id_s))
+                            };
+                            match action {
+                                ShellItemAction::SnapshotRequired => {
+                                    let old_sid = shell_sid_s.lock().await.clone();
+                                    client_s.interrupt_stream(&old_sid).await;
+                                    if let Ok((new_sid, new_rx)) = client_s.subscribe_shell(0).await {
+                                        *shell_sid_s.lock().await = new_sid;
+                                        rx = new_rx;
+                                        if verbose {
+                                            eprintln!("[pace:t3] re-subscribed shell after snapshot-required");
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                ShellItemAction::Snapshot { new_approvals } => {
+                                    let vocab = reg_s.lock().await.vocabulary_terms(60);
+                                    let _ = events_s.send(ConversationEvent::VocabularyUpdated(vocab));
+                                    for (tid, title, pid, rid) in new_approvals {
+                                        spawn_approval_hydration(
+                                            client_s.clone(),
+                                            reg_s.clone(),
+                                            events_s.clone(),
+                                            ApprovalHydrationTarget {
+                                                thread_id: tid,
+                                                thread_title: title,
+                                                project_id: pid,
+                                                request_id: rid,
+                                            },
+                                            verbose,
+                                        );
+                                    }
+                                }
+                                ShellItemAction::ThreadDelta { new_approval, cleared_approvals } => {
+                                    for rid in cleared_approvals {
+                                        reg_s.lock().await.pop_approval(&rid);
+                                        let _ = events_s.send(ConversationEvent::ApprovalCleared { request_id: rid });
+                                    }
+                                    if let Some((tid, title, pid, rid)) = new_approval {
+                                        spawn_approval_hydration(
+                                            client_s.clone(),
+                                            reg_s.clone(),
+                                            events_s.clone(),
+                                            ApprovalHydrationTarget {
+                                                thread_id: tid,
+                                                thread_title: title,
+                                                project_id: pid,
+                                                request_id: rid,
+                                            },
+                                            verbose,
+                                        );
+                                    }
+                                    let vocab = reg_s.lock().await.vocabulary_terms(60);
+                                    let _ = events_s.send(ConversationEvent::VocabularyUpdated(vocab));
+                                }
+                                ShellItemAction::None | ShellItemAction::Synchronized => {}
+                            }
+                        }
+                        _ = burst_tick.tick() => {
+                            let burst = {
+                                let mut reg = reg_s.lock().await;
+                                if reg.burst_ready() {
+                                    reg.flush_burst_announcement()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((summary, count)) = burst {
+                                let _ = events_s.send(ConversationEvent::ProactiveBurst { summary, count });
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        // Background coordinator thread stream task.
+        let thread_task = {
+            let filter_t = self.filter.clone();
+            let suppress_t = self.suppress_commentary_for_turn.clone();
+            let events_t = self.events_tx.clone();
+            tokio::spawn(async move {
+                while let Some(item) = thread_rx.recv().await {
+                    let suppress_comm = suppress_t.load(Ordering::Relaxed);
+                    let (ev, turn_gen) = {
+                        let mut flt = filter_t.lock().await;
+                        (flt.apply(&item, suppress_comm), flt.turn_gen)
+                    };
+                    match ev {
+                        ThreadFilterEvent::SpeakDelta { phase, chunk, .. } => {
+                            let _ = events_t.send(ConversationEvent::TextDelta {
+                                turn_gen,
+                                phase,
+                                chunk,
+                            });
+                        }
+                        ThreadFilterEvent::RunEnded { full_text, .. } => {
+                            suppress_t.store(false, Ordering::Relaxed);
+                            let _ = events_t.send(ConversationEvent::TurnComplete {
+                                turn_gen,
+                                full_text: sanitize_spoken(&full_text),
+                            });
+                        }
+                        ThreadFilterEvent::None | ThreadFilterEvent::Synchronized => {}
+                    }
+                }
+            })
+        };
+
+        *self.connected.lock().await = Some(ConnectedState {
+            client,
+            coordinator_thread_id: coordinator_tid,
+            shell_stream_id: shell_sid_shared,
+            thread_stream_id: thread_sid,
+            tasks: vec![shell_task, thread_task],
+        });
+
+        Ok(())
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<ConversationEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn send_turn(&self, text: &str, opts: TurnOptions) -> Result<u64> {
+        let (client, tid) = {
+            let guard = self.connected.lock().await;
+            let st = guard
+                .as_ref()
+                .context("T3CoordinatorBackend is not connected")?;
+            (st.client.clone(), st.coordinator_thread_id.clone())
+        };
+
+        let is_steer = opts.delivery_intent == "steer";
+        let is_restart = opts.delivery_intent == "restart";
+        let is_steer_or_restart = is_steer || is_restart;
+        let (turn_gen, active_run_id) = {
+            let mut flt = self.filter.lock().await;
+            let next_gen = flt.begin_turn(is_steer, is_restart);
+            (next_gen, flt.active_run_id.clone())
+        };
+
+        self.suppress_commentary_for_turn
+            .store(opts.already_acknowledged.is_some(), Ordering::Relaxed);
+
+        let formatted_text = format_turn_text(text, &opts);
+        let dispatch_mode = match (opts.delivery_intent.as_str(), active_run_id.as_deref()) {
+            ("steer", Some(rid)) => json!({ "type": "steer_active", "targetRunId": rid }),
+            ("restart", Some(rid)) => json!({ "type": "restart_active", "targetRunId": rid }),
+            _ => json!({ "type": "start_immediately" }),
+        };
+
+        let val = client
+            .call_unary(
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": "message.dispatch",
+                    "commandId": Uuid::new_v4().to_string(),
+                    "threadId": tid,
+                    "messageId": Uuid::new_v4().to_string(),
+                    "text": formatted_text,
+                    "attachments": [],
+                    "createdBy": "user",
+                    "creationSource": "mcp",
+                    "deliveryIntent": opts.delivery_intent,
+                    "dispatchMode": dispatch_mode,
+                }),
+                10,
+            )
+            .await?;
+
+        if is_steer_or_restart {
+            let seq = val.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+            self.filter.lock().await.accept_after(seq);
+        }
+
+        Ok(turn_gen)
+    }
+
+    async fn suppress_active_output(&self) {
+        self.filter.lock().await.suppress_existing();
+    }
+
+    async fn initial_vocabulary(&self) -> Vec<String> {
+        self.registry.lock().await.vocabulary_terms(60)
+    }
+
+    async fn pending_approvals(&self) -> Vec<HydratedApproval> {
+        self.registry
+            .lock()
+            .await
+            .approval_queue
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    async fn interrupt(&self, reason: &str) -> Result<()> {
+        let (client, tid) = {
+            let guard = self.connected.lock().await;
+            let st = guard
+                .as_ref()
+                .context("T3CoordinatorBackend is not connected")?;
+            (st.client.clone(), st.coordinator_thread_id.clone())
+        };
+
+        let active_run_id = {
+            let mut flt = self.filter.lock().await;
+            flt.suppress_existing();
+            flt.active_run_id.clone()
+        };
+
+        if let Some(rid) = active_run_id {
+            let res = client
+                .call_unary(
+                    "orchestration.dispatchCommand",
+                    json!({
+                        "type": "run.interrupt",
+                        "commandId": Uuid::new_v4().to_string(),
+                        "threadId": tid,
+                        "runId": rid,
+                        "reason": reason,
+                        "holdQueue": true,
+                    }),
+                    5,
+                )
+                .await;
+            if res.is_ok() {
+                return Ok(());
+            }
+        }
+
+        client
+            .call_unary(
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": "thread.stop",
+                    "commandId": Uuid::new_v4().to_string(),
+                    "threadId": tid,
+                    "reason": reason,
+                }),
+                5,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn respond_approval(
         &self,
         thread_id: &str,
         request_id: &str,
         decision: &str,
-    ) -> Result<Value> {
-        if decision == "acceptAlways" {
-            bail!("Safety violation: acceptAlways is strictly forbidden in voice mode");
-        }
-        if decision != "accept" && decision != "decline" {
-            bail!("Invalid approval decision '{decision}': must be 'accept' or 'decline'");
-        }
+    ) -> Result<()> {
+        let safe_decision = validate_approval_decision(decision)?;
         let safe_tid = validate_id("threadId", thread_id)?;
         let safe_rid = validate_id("requestId", request_id)?;
-        self.rpc_call(
-            "orchestration.dispatchCommand",
-            json!({
-                "type": "runtime-request.respond",
-                "threadId": safe_tid,
-                "requestId": safe_rid,
-                "decision": decision,
+
+        let client = {
+            let guard = self.connected.lock().await;
+            let st = guard
+                .as_ref()
+                .context("T3CoordinatorBackend is not connected")?;
+            st.client.clone()
+        };
+
+        client
+            .call_unary(
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": "runtime-request.respond",
+                    "commandId": Uuid::new_v4().to_string(),
+                    "threadId": safe_tid,
+                    "requestId": safe_rid,
+                    "decision": safe_decision,
+                }),
+                5,
+            )
+            .await?;
+
+        self.registry.lock().await.pop_approval(&safe_rid);
+        let _ = self.events_tx.send(ConversationEvent::ApprovalCleared {
+            request_id: safe_rid,
+        });
+        Ok(())
+    }
+
+    async fn status_summary(&self) -> Result<String> {
+        Ok(self.registry.lock().await.list_threads_summary())
+    }
+
+    async fn disconnect(&self) -> Result<()> {
+        let Some(st) = self.connected.lock().await.take() else {
+            return Ok(());
+        };
+        let shell_sid = st.shell_stream_id.lock().await.clone();
+        for t in st.tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        st.client.shutdown(&[shell_sid, st.thread_stream_id]).await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_filter_validates_utf16_offsets_including_emoji() {
+        let mut f = ThreadStreamFilter::default();
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 1,
+                "event": {
+                    "type": "message.updated",
+                    "payload": { "id": "m1", "role": "assistant", "text": "", "streaming": true }
+                }
             }),
-        )
-        .await
+            false,
+        );
+        // "🚀 " is 2 UTF-16 code units for 🚀 + 1 for space = 3 UTF-16 code units (only 2 chars!).
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 2,
+                    "target": "message",
+                    "id": "m1",
+                    "phase": "final_answer",
+                    "offset": 0,
+                    "chunk": "🚀 "
+                }),
+                false
+            ),
+            ThreadFilterEvent::SpeakDelta {
+                phase: "final_answer".into(),
+                chunk: "🚀 ".into(),
+                done: false
+            }
+        );
+        // Offset 2 (char count) MUST be rejected; offset 3 (UTF-16 code unit count) MUST succeed!
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 3,
+                    "target": "message",
+                    "id": "m1",
+                    "phase": "final_answer",
+                    "offset": 2,
+                    "chunk": "bad"
+                }),
+                false
+            ),
+            ThreadFilterEvent::None
+        );
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 4,
+                    "target": "message",
+                    "id": "m1",
+                    "phase": "final_answer",
+                    "offset": 3,
+                    "chunk": "Done.",
+                    "done": true
+                }),
+                false
+            ),
+            ThreadFilterEvent::SpeakDelta {
+                phase: "final_answer".into(),
+                chunk: "Done.".into(),
+                done: true
+            }
+        );
+    }
+
+    #[test]
+    fn thread_filter_blocks_reasoning_proposed_plan_mirror_item_and_suppressed_commentary() {
+        let mut f = ThreadStreamFilter::default();
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 1,
+                "event": {
+                    "type": "turn-item.updated",
+                    "payload": { "id": "ti-reason", "type": "reasoning", "text": "", "streaming": true }
+                }
+            }),
+            false,
+        );
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 2,
+                "event": {
+                    "type": "turn-item.updated",
+                    "payload": { "id": "ti-plan", "type": "proposed_plan", "text": "", "streaming": true }
+                }
+            }),
+            false,
+        );
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 3,
+                "event": {
+                    "type": "message.updated",
+                    "payload": { "id": "m-r", "role": "assistant", "text": "", "streaming": true }
+                }
+            }),
+            false,
+        );
+        // Message delta mirrored from a reasoning item must be dropped.
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 4,
+                    "target": "message",
+                    "id": "m-r",
+                    "mirrorItemId": "ti-reason",
+                    "offset": 0,
+                    "chunk": "secret reasoning"
+                }),
+                false
+            ),
+            ThreadFilterEvent::None
+        );
+        // Message delta mirrored from proposed_plan must be dropped.
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 5,
+                    "target": "message",
+                    "id": "m-r",
+                    "mirrorItemId": "ti-plan",
+                    "offset": 0,
+                    "chunk": "# Plan"
+                }),
+                false
+            ),
+            ThreadFilterEvent::None
+        );
+        // Plan target must always be dropped.
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 6,
+                    "target": "plan",
+                    "id": "p1",
+                    "offset": 0,
+                    "chunk": "step 1"
+                }),
+                false
+            ),
+            ThreadFilterEvent::None
+        );
+        // Commentary is suppressed when suppress_commentary == true.
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 7,
+                    "target": "message",
+                    "id": "m-r",
+                    "phase": "commentary",
+                    "offset": 0,
+                    "chunk": "Checking now."
+                }),
+                true
+            ),
+            ThreadFilterEvent::None
+        );
+    }
+
+    #[test]
+    fn thread_filter_enforces_steer_min_sequence_blocked_ids_and_reconnect_dedup() {
+        let mut f = ThreadStreamFilter::default();
+        // Initial snapshot populates historical_ids.
+        f.apply(
+            &json!({
+                "kind": "snapshot",
+                "snapshotSequence": 5,
+                "projection": { "messages": [{ "id": "m-hist" }] }
+            }),
+            false,
+        );
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 6,
+                "event": { "type": "message.updated", "payload": { "id": "m-old", "role": "assistant", "text": "", "streaming": true } }
+            }),
+            false,
+        );
+        // Steer suppresses existing IDs and sets min_sequence = 10.
+        f.suppress_existing();
+        f.accept_after(10);
+        // Old message delta after steer is blocked even at seq > 10.
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 11,
+                    "target": "message",
+                    "id": "m-old",
+                    "offset": 0,
+                    "chunk": "stale"
+                }),
+                false
+            ),
+            ThreadFilterEvent::None
+        );
+        // New message created at seq 12 streams cleanly and records last_spoken_message_id.
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 12,
+                "event": { "type": "message.updated", "payload": { "id": "m-new", "role": "assistant", "text": "", "streaming": true } }
+            }),
+            false,
+        );
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 13,
+                    "target": "message",
+                    "id": "m-new",
+                    "phase": "final_answer",
+                    "offset": 0,
+                    "chunk": "Fresh answer.",
+                    "done": true
+                }),
+                false
+            ),
+            ThreadFilterEvent::SpeakDelta {
+                phase: "final_answer".into(),
+                chunk: "Fresh answer.".into(),
+                done: true
+            }
+        );
+        assert_eq!(f.last_spoken_message_id.as_deref(), Some("m-new"));
+
+        // After reconnect, replaying m-new must be deduped.
+        f.reset_for_reconnect();
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 14,
+                "event": { "type": "message.updated", "payload": { "id": "m-new", "role": "assistant", "text": "Fresh answer.", "streaming": false } }
+            }),
+            false,
+        );
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 15,
+                    "target": "message",
+                    "id": "m-new",
+                    "phase": "final_answer",
+                    "offset": 0,
+                    "chunk": "Fresh answer.",
+                    "done": true
+                }),
+                false
+            ),
+            ThreadFilterEvent::None
+        );
+    }
+
+    #[test]
+    fn atomic_binding_state_roundtrip_and_server_url_mismatch() {
+        let dir = std::env::temp_dir().join(format!("pace-bind-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("coordinator-state.json");
+        let st = BindingState {
+            server_url: "http://127.0.0.1:18825".into(),
+            project_id: "proj-pace".into(),
+            thread_id: "thr-pace-voice-proj-pace".into(),
+            title: DEFAULT_COORDINATOR_TITLE.into(),
+            last_seen_sequence: 42,
+        };
+        save_binding_state_atomic(&path, &st).unwrap();
+        let loaded = load_binding_state(&path).unwrap();
+        assert_eq!(loaded, st);
+        assert_ne!(loaded.server_url, "http://127.0.0.1:3773");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_request_id_hydration_never_falls_back_and_enforces_160_char_cap() {
+        let proj = json!({
+            "turnItems": [
+                {
+                    "id": "ti-1",
+                    "type": "approval_request",
+                    "requestId": "req-safe",
+                    "prompt": "ls -la",
+                    "reason": "Inspect workspace"
+                },
+                {
+                    "id": "ti-2",
+                    "type": "approval_request",
+                    "requestId": "req-long",
+                    "prompt": "x".repeat(161)
+                }
+            ]
+        });
+
+        // Exact match succeeds and is voice-eligible.
+        let ok = parse_hydrated_approval_from_projection(
+            &proj,
+            "thr-1",
+            "Deploy Script",
+            "web-app",
+            "req-safe",
+        );
+        assert_eq!(ok.prompt, "ls -la");
+        assert_eq!(ok.reason.as_deref(), Some("Inspect workspace"));
+        assert!(ok.voice_eligible);
+
+        // Mismatched requestId MUST NOT pick "req-safe" (first item) — falls back safely with voice_eligible=false.
+        let miss = parse_hydrated_approval_from_projection(
+            &proj,
+            "thr-1",
+            "Deploy Script",
+            "web-app",
+            "req-missing",
+        );
+        assert_ne!(miss.prompt, "ls -la");
+        assert!(!miss.voice_eligible);
+
+        // >160-char command keeps full prompt for UI card but sets voice_eligible=false.
+        let long = parse_hydrated_approval_from_projection(
+            &proj,
+            "thr-1",
+            "Deploy Script",
+            "web-app",
+            "req-long",
+        );
+        assert_eq!(long.prompt.len(), 161);
+        assert!(!long.voice_eligible);
+    }
+
+    #[test]
+    fn approval_wire_boundary_hard_bans_always_and_session_decisions() {
+        assert_eq!(validate_approval_decision("accept").unwrap(), "accept");
+        assert_eq!(validate_approval_decision("decline").unwrap(), "decline");
+        assert!(validate_approval_decision("acceptAlways").is_err());
+        assert!(validate_approval_decision("accept_always").is_err());
+        assert!(validate_approval_decision("ACCEPTALWAYS").is_err());
+        assert!(validate_approval_decision("acceptForSession").is_err());
+        assert!(validate_approval_decision("accept_for_session").is_err());
+        assert!(validate_approval_decision("ACCEPTFORSESSION").is_err());
+    }
+
+    #[test]
+    fn pick_model_selection_prefers_default_and_skips_disabled_or_unavailable() {
+        let with_default = json!({
+            "settings": {
+                "defaultModelSelection": {
+                    "provider": "claude",
+                    "model": "claude-sonnet-4",
+                    "options": { "thinking": "low" }
+                }
+            },
+            "providers": []
+        });
+        assert_eq!(
+            pick_model_selection_from_server_config(&with_default).unwrap(),
+            json!({
+                "instanceId": "claude",
+                "model": "claude-sonnet-4",
+                "options": { "thinking": "low" }
+            })
+        );
+
+        let providers_only = json!({
+            "settings": {},
+            "providers": [
+                {
+                    "instanceId": "disabled-one",
+                    "enabled": false,
+                    "availability": "available",
+                    "models": [{ "slug": "bad-model", "isDefault": true }]
+                },
+                {
+                    "instanceId": "unavail-one",
+                    "enabled": true,
+                    "availability": "unavailable",
+                    "models": [{ "slug": "bad-model-2", "isDefault": true }]
+                },
+                {
+                    "instanceId": "codex",
+                    "enabled": true,
+                    "availability": "available",
+                    "models": [
+                        { "slug": "first-model" },
+                        { "slug": "default-model", "isDefault": true }
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            pick_model_selection_from_server_config(&providers_only).unwrap(),
+            json!({ "instanceId": "codex", "model": "default-model" })
+        );
+    }
+
+    #[test]
+    fn begin_turn_steer_accepts_delta_zero_before_accept_after_and_blocks_old_ids() {
+        let mut f = ThreadStreamFilter::default();
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 1,
+                "event": { "type": "message.updated", "payload": { "id": "m-old", "role": "assistant", "text": "", "streaming": true } }
+            }),
+            false,
+        );
+        let gen1 = f.begin_turn(false, false);
+        let gen2 = f.begin_turn(true, false);
+        assert!(gen2 > gen1);
+        assert!(!f.suppressed);
+
+        // Old message delta is blocked immediately even before accept_after.
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 2,
+                    "target": "message",
+                    "id": "m-old",
+                    "offset": 0,
+                    "chunk": "old"
+                }),
+                false
+            ),
+            ThreadFilterEvent::None
+        );
+
+        // New steered message offset-0 delta arriving BEFORE dispatchCommand Exit must be accepted.
+        f.apply(
+            &json!({
+                "kind": "event",
+                "sequence": 3,
+                "event": { "type": "message.updated", "payload": { "id": "m-steer", "role": "assistant", "text": "", "streaming": true } }
+            }),
+            false,
+        );
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 4,
+                    "target": "message",
+                    "id": "m-steer",
+                    "phase": "final_answer",
+                    "offset": 0,
+                    "chunk": "Fast "
+                }),
+                false
+            ),
+            ThreadFilterEvent::SpeakDelta {
+                phase: "final_answer".into(),
+                chunk: "Fast ".into(),
+                done: false
+            }
+        );
+        // accept_after(2) must not clear accumulated current_turn_text.
+        f.accept_after(2);
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "text-delta",
+                    "sequence": 5,
+                    "target": "message",
+                    "id": "m-steer",
+                    "phase": "final_answer",
+                    "offset": 5,
+                    "chunk": "reply.",
+                    "done": true
+                }),
+                false
+            ),
+            ThreadFilterEvent::SpeakDelta {
+                phase: "final_answer".into(),
+                chunk: "reply.".into(),
+                done: true
+            }
+        );
+        assert_eq!(
+            f.apply(
+                &json!({
+                    "kind": "event",
+                    "sequence": 6,
+                    "event": { "type": "run.updated", "payload": { "id": "run-1", "status": "completed" } }
+                }),
+                false
+            ),
+            ThreadFilterEvent::RunEnded {
+                status: "completed".into(),
+                full_text: "Fast reply.".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unwrapped_projection_parses_approval_directly() {
+        let raw_exit_value = json!({
+            "turnItems": [
+                {
+                    "id": "ti-1",
+                    "type": "approval_request",
+                    "requestId": "req-direct",
+                    "prompt": "cargo test"
+                }
+            ]
+        });
+        let proj = raw_exit_value
+            .get("projection")
+            .cloned()
+            .unwrap_or(raw_exit_value);
+        let appr =
+            parse_hydrated_approval_from_projection(&proj, "thr-1", "Build", "pace", "req-direct");
+        assert_eq!(appr.prompt, "cargo test");
+        assert!(appr.voice_eligible);
     }
 }

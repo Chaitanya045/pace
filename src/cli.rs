@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[command(
     name = "pace",
     version,
-    about = "PACE (Pocket Agent Control Engine): hands-free walking voice coordinator for coding agents"
+    about = "PACE (Pocket Agent Control Engine): hands-free walking voice bridge for T3 Code"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -14,7 +14,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Interactive 5-step onboarding wizard (Discord/SIP, Local/Hybrid/Cloud, asset downloads).
+    /// Interactive 4-step onboarding wizard (Discord/SIP, speech preset, coordinator, assets).
     Setup {
         #[arg(long, default_value_t = false)]
         non_interactive: bool,
@@ -33,12 +33,12 @@ pub enum Commands {
     Init {
         #[arg(long, default_value = "pace.json")]
         path: PathBuf,
-        #[arg(long, default_value = "local")]
+        #[arg(long, default_value = "local-pocket")]
         preset: String,
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Read-only diagnostics for assets, config, secrets, transports, and backend reachability.
+    /// Read-only diagnostics for assets, config, secrets, transports, and T3 Code reachability.
     Doctor {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -55,12 +55,20 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Start the live voice coordinator daemon (Discord Voice DAVE or SIP/RTP over Tailscale).
+    /// Start the live voice bridge daemon (Discord Voice DAVE or SIP/RTP over Tailscale).
     Start {
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
         transport: Option<String>,
+        #[arg(long)]
+        thread_id: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        approval_policy: Option<String>,
+        #[arg(long)]
+        ack_policy: Option<String>,
         #[arg(long)]
         assets_dir: Option<PathBuf>,
         #[arg(long)]
@@ -72,7 +80,7 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         verbose: bool,
     },
-    /// Interactive text REPL against a running T3 Code backend or simulator.
+    /// Interactive text REPL against a running T3 Code coordinator thread or simulator.
     Repl {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -80,8 +88,16 @@ pub enum Commands {
         sim_port: Option<u16>,
         #[arg(long)]
         cloud_base_url: Option<String>,
+        #[arg(long)]
+        thread_id: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        approval_policy: Option<String>,
+        #[arg(long)]
+        ack_policy: Option<String>,
     },
-    /// Run the self-contained simulator verification suite (S1-S5, OpenCode, SIP).
+    /// Run the self-contained simulator verification suite (S1-S5, T3 v2 wire fidelity, SIP).
     Sim {
         #[arg(long, default_value_t = 18770)]
         sim_port: u16,
@@ -90,9 +106,11 @@ pub enum Commands {
         #[arg(long)]
         speech_mode: Option<String>,
         #[arg(long)]
-        brain_mode: Option<String>,
-        #[arg(long)]
         speech_backend: Option<String>,
+        #[arg(long)]
+        approval_policy: Option<String>,
+        #[arg(long)]
+        ack_policy: Option<String>,
         #[arg(long)]
         device: Option<String>,
         #[arg(long)]

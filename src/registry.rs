@@ -1,16 +1,21 @@
-use crate::backend::{Project, ShellEvent, ThreadInfo};
+use crate::backend::{HydratedApproval, Project, ShellEvent, ThreadInfo};
 use anyhow::{Result, bail};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+pub const MAX_SPOKEN_APPROVAL_PROMPT_CHARS: usize = 160;
+const MAX_RECENT_NOTICES: usize = 5;
+const RECENT_NOTICE_TTL: Duration = Duration::from_secs(300);
+
 static SAFE_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$").unwrap());
-static SAFE_BRANCH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$").unwrap());
 static ALWAYS_BAN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:approve|allow|accept|confirm)\s+(?:always|all|forever|every)\b").unwrap()
+    Regex::new(
+        r"\b(?:approve|allow|accept|confirm)\s+(?:always|all|forever|every|for\s+session)\b|\b(?:acceptalways|accept_always|acceptforsession|accept_for_session|allowalways|allow_always)\b",
+    )
+    .unwrap()
 });
 static NEGATION_DECLINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -21,31 +26,18 @@ static NEGATION_DECLINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static APPROVE_ONCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:approve|allow|confirm)(?:\s+this|\s+it)?\s+once\b").unwrap()
 });
-static FILLER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:uh-huh|uh\s+huh|mm-hmm|mhm|yeah|okay)\b").unwrap());
-
-#[derive(Debug, Clone)]
-pub struct PendingApproval {
-    pub thread_id: String,
-    pub thread_title: String,
-    pub project_title: String,
-    pub request_id: String,
-    pub command: String,
-}
+static MIXED_FILLER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:uh-huh|uh\s+huh|mm-hmm|mhm|yeah|yes|yep|okay|ok|uh|um|hmm|umm|sure)\b")
+        .unwrap()
+});
 
 #[derive(Debug, Clone)]
 pub struct CompletedBurstItem {
     pub thread_id: String,
     pub thread_title: String,
     pub project_title: String,
+    pub status: String,
     pub summary: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum MatchResult {
-    None,
-    Exact(Box<ThreadInfo>),
-    Ambiguous(Vec<ThreadInfo>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,20 +55,55 @@ pub fn validate_id(label: &str, raw: &str) -> Result<String> {
     Ok(raw.to_string())
 }
 
-pub fn validate_branch_name(raw: &str) -> Result<String> {
-    if !SAFE_BRANCH_RE.is_match(raw) || raw.contains("..") || raw.starts_with('-') {
-        bail!("Invalid branch name '{raw}': rejected by branch validation");
+pub fn is_voice_approval_eligible(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    !trimmed.is_empty() && trimmed.chars().count() <= MAX_SPOKEN_APPROVAL_PROMPT_CHARS
+}
+
+#[derive(Debug, Default)]
+pub struct RecentNotices {
+    items: VecDeque<(Instant, String)>,
+}
+
+impl RecentNotices {
+    pub fn new() -> Self {
+        Self {
+            items: VecDeque::new(),
+        }
     }
-    Ok(raw.to_string())
+
+    pub fn record(&mut self, text: String) {
+        self.prune_expired();
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.items.len() >= MAX_RECENT_NOTICES {
+            self.items.pop_front();
+        }
+        self.items.push_back((Instant::now(), text));
+    }
+
+    pub fn take_unacked(&mut self) -> Vec<String> {
+        self.prune_expired();
+        self.items.drain(..).map(|(_, msg)| msg).collect()
+    }
+
+    fn prune_expired(&mut self) {
+        while let Some((ts, _)) = self.items.front() {
+            if ts.elapsed() > RECENT_NOTICE_TTL {
+                self.items.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 pub struct SessionRegistry {
     pub projects: HashMap<String, Project>,
     pub threads: HashMap<String, ThreadInfo>,
-    pub focused_thread_id: Option<String>,
-    pub focused_at: Option<Instant>,
-    pub focus_ttl: Duration,
-    pub approval_queue: VecDeque<PendingApproval>,
+    pub coordinator_thread_id: Option<String>,
+    pub approval_queue: VecDeque<HydratedApproval>,
     pub burst_buffer: Vec<CompletedBurstItem>,
     pub burst_started_at: Option<Instant>,
     pub coalesce_window: Duration,
@@ -87,14 +114,16 @@ impl SessionRegistry {
         Self {
             projects: HashMap::new(),
             threads: HashMap::new(),
-            focused_thread_id: None,
-            focused_at: None,
-            focus_ttl: Duration::from_secs(120),
+            coordinator_thread_id: None,
             approval_queue: VecDeque::new(),
             burst_buffer: Vec::new(),
             burst_started_at: None,
             coalesce_window: Duration::from_millis(coalesce_ms),
         }
+    }
+
+    pub fn set_coordinator_thread_id(&mut self, thread_id: String) {
+        self.coordinator_thread_id = Some(thread_id);
     }
 
     pub fn project_title(&self, project_id: &str) -> String {
@@ -159,6 +188,7 @@ impl SessionRegistry {
         let mut items: Vec<(String, String, String)> = self
             .threads
             .values()
+            .filter(|t| t.is_active())
             .map(|t| {
                 (
                     self.project_title(&t.project_id),
@@ -169,6 +199,9 @@ impl SessionRegistry {
             .collect();
         items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         let total = items.len();
+        if total == 0 {
+            return "No active threads are tracked right now.".to_string();
+        }
         let spoken: Vec<String> = items
             .into_iter()
             .take(8)
@@ -187,21 +220,6 @@ impl SessionRegistry {
         ))
     }
 
-    pub fn set_focus(&mut self, thread_id: &str) {
-        self.focused_thread_id = Some(thread_id.to_string());
-        self.focused_at = Some(Instant::now());
-    }
-
-    pub fn focused_thread(&self) -> Option<&ThreadInfo> {
-        let tid = self.focused_thread_id.as_ref()?;
-        let at = self.focused_at?;
-        if at.elapsed() <= self.focus_ttl {
-            self.threads.get(tid)
-        } else {
-            None
-        }
-    }
-
     pub fn apply_event(&mut self, ev: ShellEvent) {
         match ev {
             ShellEvent::Snapshot { projects, threads } => {
@@ -210,27 +228,48 @@ impl SessionRegistry {
                     self.projects.insert(p.id.clone(), p);
                 }
                 self.threads.clear();
-                self.approval_queue.clear();
                 for t in threads {
-                    self.sync_approval_for_thread(&t);
                     self.threads.insert(t.id.clone(), t);
                 }
             }
             ShellEvent::ThreadUpdated { thread } => {
                 let thread = *thread;
-                let prev_status = self
-                    .threads
-                    .get(&thread.id)
-                    .map(|t| t.status.clone())
-                    .unwrap_or_default();
+                let is_coordinator = self.coordinator_thread_id.as_deref() == Some(&thread.id);
+                let prev = self.threads.get(&thread.id);
+                let prev_status = prev.map(|t| t.status.as_str()).unwrap_or("");
+                let prev_msg_id = prev
+                    .and_then(|t| t.latest_visible_message.as_ref())
+                    .map(|m| m.id.as_str());
+                let next_msg_id = thread
+                    .latest_visible_message
+                    .as_ref()
+                    .map(|m| m.id.as_str());
 
-                if prev_status != "completed" && thread.status == "completed" {
+                let terminal_status = matches!(thread.status.as_str(), "completed" | "failed");
+                let transitioned = terminal_status
+                    && (prev_status != thread.status.as_str()
+                        || (next_msg_id.is_some() && next_msg_id != prev_msg_id));
+
+                if !is_coordinator && transitioned {
                     let ptitle = self.project_title(&thread.project_id);
-                    let summary = thread
-                        .latest_visible_message
-                        .as_ref()
-                        .map(|m| m.text.clone())
-                        .unwrap_or_else(|| "finished".to_string());
+                    let summary = if thread.status == "failed" {
+                        thread
+                            .last_error
+                            .clone()
+                            .or_else(|| {
+                                thread
+                                    .latest_visible_message
+                                    .as_ref()
+                                    .map(|m| m.text.clone())
+                            })
+                            .unwrap_or_else(|| "failed".to_string())
+                    } else {
+                        thread
+                            .latest_visible_message
+                            .as_ref()
+                            .map(|m| m.text.clone())
+                            .unwrap_or_else(|| "finished".to_string())
+                    };
                     if self.burst_started_at.is_none() {
                         self.burst_started_at = Some(Instant::now());
                     }
@@ -239,44 +278,43 @@ impl SessionRegistry {
                             thread_id: thread.id.clone(),
                             thread_title: thread.title.clone(),
                             project_title: ptitle,
+                            status: thread.status.clone(),
                             summary,
                         });
                     }
                 }
 
-                self.sync_approval_for_thread(&thread);
+                if thread.pending_runtime_request.is_none() {
+                    self.approval_queue.retain(|a| a.thread_id != thread.id);
+                }
                 self.threads.insert(thread.id.clone(), thread);
             }
-        }
-    }
-
-    fn sync_approval_for_thread(&mut self, thread: &ThreadInfo) {
-        if let Some(req) = &thread.pending_runtime_request {
-            if !self.approval_queue.iter().any(|a| a.request_id == req.id) {
-                let ptitle = self.project_title(&thread.project_id);
-                let cmd = req
-                    .detail
-                    .clone()
-                    .or_else(|| req.prompt.clone())
-                    .unwrap_or_else(|| "pending command".to_string());
-                self.approval_queue.push_back(PendingApproval {
-                    thread_id: thread.id.clone(),
-                    thread_title: thread.title.clone(),
-                    project_title: ptitle,
-                    request_id: req.id.clone(),
-                    command: cmd,
-                });
+            ShellEvent::ThreadRemoved { thread_id } => {
+                self.threads.remove(&thread_id);
+                self.approval_queue.retain(|a| a.thread_id != thread_id);
             }
-        } else {
-            self.approval_queue.retain(|a| a.thread_id != thread.id);
+            ShellEvent::ProjectUpdated { project } => {
+                self.projects.insert(project.id.clone(), project);
+            }
+            ShellEvent::ProjectRemoved { project_id } => {
+                self.projects.remove(&project_id);
+            }
         }
     }
 
-    pub fn peek_approval(&self) -> Option<&PendingApproval> {
-        self.approval_queue.front()
+    pub fn push_hydrated_approval(&mut self, appr: HydratedApproval) -> bool {
+        if self
+            .approval_queue
+            .iter()
+            .any(|a| a.request_id == appr.request_id)
+        {
+            return false;
+        }
+        self.approval_queue.push_back(appr);
+        true
     }
 
-    pub fn pop_approval(&mut self, request_id: &str) -> Option<PendingApproval> {
+    pub fn pop_approval(&mut self, request_id: &str) -> Option<HydratedApproval> {
         let pos = self
             .approval_queue
             .iter()
@@ -293,160 +331,61 @@ impl SessionRegistry {
             .unwrap_or(false)
     }
 
-    pub fn flush_burst_announcement(&mut self) -> Option<String> {
+    pub fn flush_burst_announcement(&mut self) -> Option<(String, usize)> {
         if self.burst_buffer.is_empty() {
             return None;
         }
         let items = std::mem::take(&mut self.burst_buffer);
         self.burst_started_at = None;
+        let count = items.len();
 
-        if items.len() == 1 {
+        let text = if count == 1 {
             let it = &items[0];
-            return Some(sanitize_spoken(&format!(
-                "{} in {} finished: {}",
-                it.thread_title, it.project_title, it.summary
-            )));
-        }
-
-        let parts: Vec<String> = items
-            .iter()
-            .map(|it| format!("{} in {}", it.thread_title, it.project_title))
-            .collect();
-        Some(sanitize_spoken(&format!(
-            "{} threads just finished: {}. Let me know which one you want details on.",
-            items.len(),
-            parts.join(", ")
-        )))
-    }
-
-    pub fn find_project_id(&self, query: &str) -> Option<String> {
-        let q = query.to_lowercase();
-        let q_tokens = tokenize_query(&q);
-        let mut best: Option<(i32, String)> = None;
-        for p in self.projects.values() {
-            let t = p.title.to_lowercase();
-            let mut score = 0i32;
-            if q.contains(&t) {
-                score += 10;
+            if it.status == "failed" {
+                sanitize_spoken(&format!(
+                    "{} in {} failed: {}",
+                    it.thread_title, it.project_title, it.summary
+                ))
+            } else {
+                sanitize_spoken(&format!(
+                    "{} in {} finished: {}",
+                    it.thread_title, it.project_title, it.summary
+                ))
             }
-            for tok in t.split(|c: char| !c.is_alphanumeric()) {
-                if tok.len() >= 3 {
-                    if q.contains(tok) {
-                        score += 4;
-                    } else if fuzzy_token_hit(tok, &q_tokens) {
-                        score += 3;
-                    }
-                }
-            }
-            if t.contains("web") && q.contains("frontend") {
-                score += 3;
-            }
-            if score > 0 && best.as_ref().is_none_or(|(bs, _)| score > *bs) {
-                best = Some((score, p.id.clone()));
-            }
-        }
-        best.map(|(_, id)| id)
-    }
-
-    pub fn match_threads(&self, query: &str) -> MatchResult {
-        let q = query.to_lowercase();
-        let q_tokens = tokenize_query(&q);
-        let mut scored: Vec<(i32, ThreadInfo)> = Vec::new();
-
-        for thr in self.threads.values() {
-            let ptitle = self.project_title(&thr.project_id).to_lowercase();
-            let title_l = thr.title.to_lowercase();
-            let branch_l = thr.branch.clone().unwrap_or_default().to_lowercase();
-            let mut score = 0i32;
-
-            if q.contains(&title_l) {
-                score += 10;
-            }
-            for word in title_l.split_whitespace() {
-                if word.len() >= 3
-                    && !matches!(
-                        word,
-                        "the"
-                            | "and"
-                            | "for"
-                            | "with"
-                            | "from"
-                            | "that"
-                            | "this"
-                            | "into"
-                            | "about"
-                    )
-                {
-                    if q.contains(word) {
-                        score += 4;
-                    } else if fuzzy_token_hit(word, &q_tokens) {
-                        score += 3;
-                    }
-                }
-            }
-            if q.contains(&ptitle) {
-                score += 5;
-            }
-            for tok in ptitle.split(|c: char| !c.is_alphanumeric()) {
-                if tok.len() >= 3 {
-                    if q.contains(tok) {
-                        score += 4;
-                    } else if fuzzy_token_hit(tok, &q_tokens) {
-                        score += 3;
-                    }
-                }
-            }
-            if title_l.contains("frontend")
-                && (q.contains("frontend") || q.contains("safari") || q.contains("button"))
-            {
-                score += 8;
-            }
-            if !branch_l.is_empty() && q.contains(&branch_l) {
-                score += 4;
-            }
-            if q.contains("auth fix") && title_l.contains("refresh") {
-                score += 3;
-            }
-
-            if score > 0 {
-                scored.push((score, thr.clone()));
-            }
-        }
-
-        if scored.is_empty() {
-            return MatchResult::None;
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.title.cmp(&b.1.title)));
-        let top = scored[0].0;
-        let tied: Vec<ThreadInfo> = scored
-            .into_iter()
-            .filter(|(s, _)| *s == top)
-            .map(|(_, t)| t)
-            .collect();
-
-        if tied.len() == 1 {
-            MatchResult::Exact(Box::new(tied.into_iter().next().unwrap()))
         } else {
-            MatchResult::Ambiguous(tied)
-        }
-    }
+            let parts: Vec<String> = items
+                .iter()
+                .map(|it| {
+                    if it.status == "failed" {
+                        format!("{} in {} (failed)", it.thread_title, it.project_title)
+                    } else {
+                        format!("{} in {}", it.thread_title, it.project_title)
+                    }
+                })
+                .collect();
+            let any_failed = items.iter().any(|it| it.status == "failed");
+            let verb = if any_failed {
+                "just updated"
+            } else {
+                "just finished"
+            };
+            sanitize_spoken(&format!(
+                "{count} threads {verb}: {}. Let me know which one you want details on.",
+                parts.join(", ")
+            ))
+        };
 
-    pub fn disambiguation_prompt(&self, candidates: &[ThreadInfo]) -> String {
-        let names: Vec<String> = candidates
-            .iter()
-            .take(3)
-            .map(|t| format!("{} in {}", t.title, self.project_title(&t.project_id)))
-            .collect();
-        sanitize_spoken(&format!("Do you mean {}?", names.join(", or ")))
+        Some((text, count))
     }
 }
 
 /// Negation-first voice approval classifier.
-/// Never treats conversational filler or `accept always` as approval.
-/// Any negation/decline token takes strict precedence over `approve once`.
+/// Precedence: `AlwaysBan` -> `Negation` -> pure/mixed filler check -> `ApproveOnce`.
+/// Rejects `"yeah approve once"` and `"accept for session"` while letting normal follow-up
+/// questions like `"Okay, what does that run?"` pass through to the coordinator.
 pub fn classify_approval_utterance(transcript: &str) -> ApprovalDecision {
     let low = transcript.to_lowercase().replace(
-        |c: char| !c.is_alphanumeric() && !c.is_whitespace() && c != '-' && c != '\'',
+        |c: char| !c.is_alphanumeric() && !c.is_whitespace() && c != '-' && c != '\'' && c != '_',
         " ",
     );
     let normalized = low.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -462,21 +401,20 @@ pub fn classify_approval_utterance(transcript: &str) -> ApprovalDecision {
         return ApprovalDecision::Decline;
     }
 
-    if FILLER_RE.is_match(&normalized) {
-        return ApprovalDecision::RejectedFiller;
-    }
-
-    if APPROVE_ONCE_RE.is_match(&normalized) {
-        return ApprovalDecision::ApproveOnce;
-    }
-
     let filler_tokens = [
         "yeah", "yes", "yep", "okay", "ok", "uh-huh", "uh", "huh", "sure", "right", "mm-hmm",
-        "mhm", "alright", "fine", "cool",
+        "mhm", "alright", "fine", "cool", "um", "umm", "hmm",
     ];
     let words: Vec<&str> = normalized.split_whitespace().collect();
     if words.iter().all(|w| filler_tokens.contains(w)) {
         return ApprovalDecision::RejectedFiller;
+    }
+
+    if APPROVE_ONCE_RE.is_match(&normalized) {
+        if MIXED_FILLER_RE.is_match(&normalized) {
+            return ApprovalDecision::RejectedFiller;
+        }
+        return ApprovalDecision::ApproveOnce;
     }
 
     ApprovalDecision::NotApprovalIntent
@@ -497,235 +435,6 @@ pub fn sanitize_spoken(text: &str) -> String {
         cleaned.push(tok);
     }
     cleaned.join(" ")
-}
-
-fn tokenize_query(q: &str) -> Vec<String> {
-    let mut toks: Vec<String> = q
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| {
-            w.len() >= 3
-                && !matches!(
-                    *w,
-                    "the"
-                        | "and"
-                        | "for"
-                        | "with"
-                        | "from"
-                        | "that"
-                        | "this"
-                        | "check"
-                        | "tell"
-                        | "ask"
-                        | "send"
-                        | "thread"
-                        | "threads"
-                        | "threat"
-                        | "what"
-                        | "how"
-                        | "about"
-                        | "please"
-                        | "grid"
-                )
-        })
-        .map(str::to_string)
-        .collect();
-    // Collapse short bigrams like "off grid" -> "offgrid" for phonetic checks.
-    let raw: Vec<&str> = q
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    for pair in raw.windows(2) {
-        if pair[0].len() >= 2 && pair[1].len() >= 2 && pair[0].len() + pair[1].len() <= 12 {
-            toks.push(format!("{}{}", pair[0], pair[1]));
-        }
-    }
-    toks
-}
-
-fn fuzzy_token_hit(target: &str, query_tokens: &[String]) -> bool {
-    let t_key = metaphone_key(target);
-    for qt in query_tokens {
-        if qt.len() < 3 {
-            continue;
-        }
-        if jaro_winkler(target, qt) >= 0.84 {
-            return true;
-        }
-        if t_key.len() >= 2 && metaphone_key(qt) == t_key {
-            return true;
-        }
-        // Rescue common STT substitution "off" / "oth" -> "auth" (leading vowel -> 'A' vs 'O').
-        if target == "auth" && matches!(qt.as_str(), "oth" | "aught" | "off" | "arth" | "aut") {
-            return true;
-        }
-    }
-    false
-}
-
-/// Compact English phonetic key (Metaphone-inspired, pure Rust, zero extra crates).
-pub fn metaphone_key(word: &str) -> String {
-    let bytes: Vec<u8> = word
-        .bytes()
-        .filter(|b| b.is_ascii_alphabetic())
-        .map(|b| b.to_ascii_uppercase())
-        .collect();
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(6);
-    let mut i = 0usize;
-    while i < bytes.len() && out.len() < 6 {
-        let cur = bytes[i];
-        let next = bytes.get(i + 1).copied().unwrap_or(0);
-        let prev = if i > 0 { bytes[i - 1] } else { 0 };
-        if cur == prev && cur != b'C' {
-            i += 1;
-            continue;
-        }
-        match cur {
-            b'A' | b'E' | b'I' | b'O' | b'U' => {
-                if i == 0 {
-                    out.push('A');
-                }
-            }
-            b'B' => out.push('P'),
-            b'C' => {
-                if next == b'H' {
-                    out.push('X');
-                    i += 1;
-                } else if matches!(next, b'E' | b'I' | b'Y') {
-                    out.push('S');
-                } else {
-                    out.push('K');
-                }
-            }
-            b'D' => {
-                if next == b'G' {
-                    out.push('J');
-                    i += 1;
-                } else {
-                    out.push('T');
-                }
-            }
-            b'F' | b'V' => out.push('F'),
-            b'G' => {
-                if next == b'H' {
-                    i += 1;
-                } else if matches!(next, b'E' | b'I' | b'Y') {
-                    out.push('J');
-                } else {
-                    out.push('K');
-                }
-            }
-            b'H' => {
-                if !matches!(prev, b'A' | b'E' | b'I' | b'O' | b'U')
-                    && matches!(next, b'A' | b'E' | b'I' | b'O' | b'U')
-                {
-                    out.push('H');
-                }
-            }
-            b'J' => out.push('J'),
-            b'K' => {
-                if prev != b'C' {
-                    out.push('K');
-                }
-            }
-            b'L' | b'M' | b'N' | b'R' => out.push(cur as char),
-            b'P' => {
-                if next == b'H' {
-                    out.push('F');
-                    i += 1;
-                } else {
-                    out.push('P');
-                }
-            }
-            b'Q' => out.push('K'),
-            b'S' => {
-                if next == b'H' {
-                    out.push('X');
-                    i += 1;
-                } else {
-                    out.push('S');
-                }
-            }
-            b'T' => {
-                if next == b'H' {
-                    out.push('0');
-                    i += 1;
-                } else {
-                    out.push('T');
-                }
-            }
-            b'W' | b'Y' => {
-                if matches!(next, b'A' | b'E' | b'I' | b'O' | b'U') {
-                    out.push(cur as char);
-                }
-            }
-            b'X' => {
-                out.push('K');
-                out.push('S');
-            }
-            b'Z' => out.push('S'),
-            _ => {}
-        }
-        i += 1;
-    }
-    out
-}
-
-pub fn jaro_winkler(a: &str, b: &str) -> f64 {
-    let ab: Vec<char> = a.chars().collect();
-    let bb: Vec<char> = b.chars().collect();
-    if ab.is_empty() && bb.is_empty() {
-        return 1.0;
-    }
-    if ab.is_empty() || bb.is_empty() {
-        return 0.0;
-    }
-    let max_dist = (ab.len().max(bb.len()) / 2).saturating_sub(1);
-    let mut a_match = vec![false; ab.len()];
-    let mut b_match = vec![false; bb.len()];
-    let mut matches = 0usize;
-
-    for (i, &ac) in ab.iter().enumerate() {
-        let start = i.saturating_sub(max_dist);
-        let end = (i + max_dist + 1).min(bb.len());
-        for j in start..end {
-            if !b_match[j] && ac == bb[j] {
-                a_match[i] = true;
-                b_match[j] = true;
-                matches += 1;
-                break;
-            }
-        }
-    }
-    if matches == 0 {
-        return 0.0;
-    }
-    let mut k = 0usize;
-    let mut transpositions = 0usize;
-    for (i, &matched) in a_match.iter().enumerate() {
-        if !matched {
-            continue;
-        }
-        while !b_match[k] {
-            k += 1;
-        }
-        if ab[i] != bb[k] {
-            transpositions += 1;
-        }
-        k += 1;
-    }
-    let m = matches as f64;
-    let jaro =
-        (m / ab.len() as f64 + m / bb.len() as f64 + (m - (transpositions as f64 / 2.0)) / m) / 3.0;
-    let prefix = ab
-        .iter()
-        .zip(bb.iter())
-        .take(4)
-        .take_while(|(x, y)| x == y)
-        .count() as f64;
-    (jaro + prefix * 0.1 * (1.0 - jaro)).min(1.0)
 }
 
 #[cfg(test)]
@@ -761,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn approval_rejects_filler_and_always() {
+    fn approval_rejects_filler_session_and_always_while_allowing_questions() {
         assert_eq!(
             classify_approval_utterance("Yeah, okay, uh-huh."),
             ApprovalDecision::RejectedFiller
@@ -775,7 +484,39 @@ mod tests {
             ApprovalDecision::RejectedFiller
         );
         assert_eq!(
+            classify_approval_utterance("allow always"),
+            ApprovalDecision::RejectedFiller
+        );
+        assert_eq!(
+            classify_approval_utterance("accept for session"),
+            ApprovalDecision::RejectedFiller
+        );
+        assert_eq!(
+            classify_approval_utterance("acceptForSession"),
+            ApprovalDecision::RejectedFiller
+        );
+        assert_eq!(
+            classify_approval_utterance("accept_for_session"),
+            ApprovalDecision::RejectedFiller
+        );
+        assert_eq!(
+            classify_approval_utterance("allow for session"),
+            ApprovalDecision::RejectedFiller
+        );
+        assert_eq!(
             classify_approval_utterance("yeah approve once"),
+            ApprovalDecision::RejectedFiller
+        );
+        assert_eq!(
+            classify_approval_utterance("yes approve once"),
+            ApprovalDecision::RejectedFiller
+        );
+        assert_eq!(
+            classify_approval_utterance("sure approve once"),
+            ApprovalDecision::RejectedFiller
+        );
+        assert_eq!(
+            classify_approval_utterance("um approve once"),
             ApprovalDecision::RejectedFiller
         );
         assert_eq!(
@@ -787,6 +528,10 @@ mod tests {
             ApprovalDecision::ApproveOnce
         );
         assert_eq!(
+            classify_approval_utterance("Okay, what does that run?"),
+            ApprovalDecision::NotApprovalIntent
+        );
+        assert_eq!(
             classify_approval_utterance(
                 "Hold on, stop talking, just tell me about the API failure."
             ),
@@ -795,12 +540,20 @@ mod tests {
     }
 
     #[test]
-    fn id_and_branch_validators_block_flag_injection() {
+    fn voice_approval_eligibility_enforces_160_char_cap() {
+        assert!(is_voice_approval_eligible("rm -rf dist && pnpm build"));
+        assert!(!is_voice_approval_eligible("   "));
+        let exact_160 = "a".repeat(MAX_SPOKEN_APPROVAL_PROMPT_CHARS);
+        let too_long = "a".repeat(MAX_SPOKEN_APPROVAL_PROMPT_CHARS + 1);
+        assert!(is_voice_approval_eligible(&exact_160));
+        assert!(!is_voice_approval_eligible(&too_long));
+    }
+
+    #[test]
+    fn id_validator_blocks_flag_injection() {
         assert!(validate_id("threadId", "thr-web-auth").is_ok());
         assert!(validate_id("threadId", "--inject-flag").is_err());
         assert!(validate_id("threadId", "../etc").is_err());
-        assert!(validate_branch_name("fix/rate-limiter").is_ok());
-        assert!(validate_branch_name("--worktree").is_err());
     }
 
     #[test]
@@ -812,8 +565,9 @@ mod tests {
     }
 
     #[test]
-    fn registry_vocabulary_listing_and_phonetic_matching_work() {
-        let mut reg = SessionRegistry::new(2500);
+    fn burst_coalescer_handles_completed_failed_excludes_coordinator_and_tracks_notices() {
+        let mut reg = SessionRegistry::new(0);
+        reg.set_coordinator_thread_id("thr-coord".to_string());
         reg.apply_event(ShellEvent::Snapshot {
             projects: vec![
                 Project {
@@ -829,48 +583,114 @@ mod tests {
             ],
             threads: vec![
                 ThreadInfo {
-                    id: "thr-web-auth".into(),
+                    id: "thr-coord".into(),
                     project_id: "proj-web".into(),
-                    title: "Auth Refresh".into(),
-                    branch: Some("fix/auth-refresh".into()),
-                    status: "completed".into(),
-                    last_error: None,
-                    pending_runtime_request: None,
-                    latest_visible_message: None,
-                },
-                ThreadInfo {
-                    id: "thr-api-auth".into(),
-                    project_id: "proj-api".into(),
-                    title: "Auth Middleware".into(),
-                    branch: Some("feat/auth-middleware".into()),
+                    title: "PACE Voice".into(),
+                    branch: None,
                     status: "running".into(),
                     last_error: None,
                     pending_runtime_request: None,
                     latest_visible_message: None,
+                    model_selection: None,
+                    archived_at: None,
+                    deleted_at: None,
+                    updated_at: None,
+                },
+                ThreadInfo {
+                    id: "thr-web-auth".into(),
+                    project_id: "proj-web".into(),
+                    title: "Auth Refresh".into(),
+                    branch: Some("fix/auth-refresh".into()),
+                    status: "running".into(),
+                    last_error: None,
+                    pending_runtime_request: None,
+                    latest_visible_message: None,
+                    model_selection: None,
+                    archived_at: None,
+                    deleted_at: None,
+                    updated_at: None,
+                },
+                ThreadInfo {
+                    id: "thr-deploy".into(),
+                    project_id: "proj-api".into(),
+                    title: "Deploy Script".into(),
+                    branch: Some("chore/deploy".into()),
+                    status: "running".into(),
+                    last_error: None,
+                    pending_runtime_request: None,
+                    latest_visible_message: None,
+                    model_selection: None,
+                    archived_at: None,
+                    deleted_at: None,
+                    updated_at: None,
                 },
             ],
         });
 
-        let vocab = reg.vocabulary_terms(60);
-        assert!(vocab.iter().any(|v| v == "Auth Middleware"));
-        assert!(vocab.iter().any(|v| v == "api-server"));
+        // Coordinator completion must never trigger a proactive burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(ThreadInfo {
+                id: "thr-coord".into(),
+                project_id: "proj-web".into(),
+                title: "PACE Voice".into(),
+                branch: None,
+                status: "completed".into(),
+                last_error: None,
+                pending_runtime_request: None,
+                latest_visible_message: None,
+                model_selection: None,
+                archived_at: None,
+                deleted_at: None,
+                updated_at: None,
+            }),
+        });
+        assert!(reg.flush_burst_announcement().is_none());
 
-        let summary = reg.list_threads_summary();
-        assert!(summary.contains("Auth Middleware"));
+        // Worker completed + worker failed both coalesce into 1 burst announcement.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(ThreadInfo {
+                id: "thr-web-auth".into(),
+                project_id: "proj-web".into(),
+                title: "Auth Refresh".into(),
+                branch: Some("fix/auth-refresh".into()),
+                status: "completed".into(),
+                last_error: None,
+                pending_runtime_request: None,
+                latest_visible_message: None,
+                model_selection: None,
+                archived_at: None,
+                deleted_at: None,
+                updated_at: None,
+            }),
+        });
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(ThreadInfo {
+                id: "thr-deploy".into(),
+                project_id: "proj-api".into(),
+                title: "Deploy Script".into(),
+                branch: Some("chore/deploy".into()),
+                status: "failed".into(),
+                last_error: Some("staging build failed".into()),
+                pending_runtime_request: None,
+                latest_visible_message: None,
+                model_selection: None,
+                archived_at: None,
+                deleted_at: None,
+                updated_at: None,
+            }),
+        });
+
+        let (summary, count) = reg.flush_burst_announcement().unwrap();
+        assert_eq!(count, 2);
         assert!(summary.contains("Auth Refresh"));
-        assert!(!summary.contains("thr-"));
-        assert!(!summary.contains("proj-"));
+        assert!(summary.contains("Deploy Script"));
+        assert!(summary.contains("failed"));
 
-        // Exact "check the auth thread" stays ambiguous across both auth threads (preserves S3).
-        assert!(matches!(
-            reg.match_threads("check the auth thread"),
-            MatchResult::Ambiguous(cands) if cands.len() == 2
-        ));
-
-        // Phonetic/fuzzy rescue matches Auth Middleware uniquely.
-        assert!(matches!(
-            reg.match_threads("check the oth middlewear"),
-            MatchResult::Exact(t) if t.id == "thr-api-auth"
-        ));
+        let mut notices = RecentNotices::new();
+        notices.record(summary.clone());
+        let taken = notices.take_unacked();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0], summary);
+        assert!(notices.take_unacked().is_empty());
     }
 }

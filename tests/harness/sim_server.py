@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
-"""Deterministic multi-agent simulator for the Arena walking voice bakeoff.
+"""Faithful T3 Code v2 coordinator-thread WS + speech cloud simulator for PACE.
 
 Implements:
-- T3 Code /ws Effect RPC (Authorization: Bearer test-token or /api/auth/websocket-ticket/rpc)
-  - orchestration.subscribeShell
-  - orchestration.subscribeThread
-  - orchestration.launchThread
-  - orchestration.dispatchCommand (message.dispatch, run.interrupt, thread.settle, runtime-request.respond)
-- T3 Code local voice mock endpoints (/api/voice/status, /api/voice/transcribe,
-  /api/voice/synthesis/local/stream, /api/voice/synthesis/audio, /ws/voice)
-- OpenCode-like second backend (/opencode/sessions, /opencode/events)
-- Cloud speech/brain simulator (/cloud-sim/groq/chat, /cloud-sim/deepgram-stt,
-  /cloud-sim/openai-tts, /cloud-sim/gemini-live) with real schema checks & cost tracking
-- Control & assertion API (/sim/reset, /sim/trigger, /sim/state, /sim/t3cli/*)
+- Auth ticket exchange: POST /api/auth/websocket-ticket/rpc -> GET /ws?wsTicket=<ticket>
+- @effect/rpc framing: Request / Ack / Interrupt / Ping <-> Chunk / Exit.exit / Pong
+- Strict per-stream Ack credit backpressure (--strict-ack)
+- orchestration.subscribeShell (kind discriminator, nested ev.snapshot, minimal FKe pendingRuntimeRequest)
+- orchestration.subscribeThread (acceptTextDeltas: true, reasoning/commentary/final_answer, UTF-16 offset deltas)
+- orchestration.getThreadProjection (full approval_request turnItems hydration)
+- orchestration.launchThread (reuseExistingThread, initialMessage, coordinator count tracking)
+- orchestration.dispatchCommand (v2 message.dispatch, run.interrupt, thread.stop, runtime-request.respond, thread.model-selection.set)
+- T3 local voice mock endpoints (/api/voice/*)
+- Cloud speech sim endpoints (/cloud-sim/deepgram-stt, /cloud-sim/deepgram-tts,
+  /cloud-sim/deepgram/v1/speak, /cloud-sim/inworld/tts/ws, /cloud-sim/groq/stt,
+  /cloud-sim/opencode-go/stt, /cloud-sim/openrouter/audio/*, /cloud-sim/openai-tts)
+- Control endpoints: /sim/reset, /sim/config, /sim/trigger, /sim/state
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import json
-import os
+import math
 import struct
 import time
 import uuid
@@ -31,36 +32,48 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 AUTH_TOKEN = "test-token"
-
-# Dec 2026 verified rate cards (USD per 1M tokens / per min)
+REQUIRED_DISPATCH_KEYS = {
+    "commandId",
+    "threadId",
+    "messageId",
+    "text",
+    "attachments",
+    "createdBy",
+    "creationSource",
+    "dispatchMode",
+}
 RATES = {
-    "gemini_live_audio_in_per_1m": 3.00,
-    "gemini_live_audio_out_per_1m": 12.00,
-    "gemini_live_text_in_per_1m": 0.75,
-    "gemini_live_text_out_per_1m": 4.50,
-    "gpt_rt_mini_audio_in_per_1m": 10.00,
-    "gpt_rt_mini_audio_out_per_1m": 20.00,
-    "gpt_rt_mini_text_in_per_1m": 0.60,
-    "gpt_rt_mini_text_out_per_1m": 2.40,
     "deepgram_nova_per_min": 0.0043,
     "openai_tts_per_1m_chars": 15.00,
-    "audio_tokens_per_sec": 25.0,  # ~1500 tokens/min standard multimodal estimate
+    "inworld_tts_per_1m_chars": 15.00,
 }
 
 
-def make_sine_wav(duration_s: float = 0.6, sr: int = 16000, freq: float = 440.0) -> bytes:
-    import math
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+def make_sine_pcm16(duration_s: float = 0.6, sr: int = 24000, freq: float = 440.0) -> bytes:
     n = int(duration_s * sr)
-    samples = bytearray()
+    samples = bytearray(n * 2)
     for i in range(n):
         v = int(8000 * math.sin(2.0 * math.pi * freq * i / sr))
-        samples.extend(struct.pack("<h", v))
+        struct.pack_into("<h", samples, i * 2, v)
+    return bytes(samples)
+
+
+def make_sine_wav(duration_s: float = 0.6, sr: int = 24000, freq: float = 440.0) -> bytes:
+    pcm = make_sine_pcm16(duration_s, sr, freq)
     buf = BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sr)
-        wf.writeframes(bytes(samples))
+        wf.writeframes(pcm)
     return buf.getvalue()
 
 
@@ -69,11 +82,12 @@ def initial_projects() -> list[dict[str, Any]]:
         {"id": "proj-web", "title": "web-app", "workspaceRoot": "/sim/web-app"},
         {"id": "proj-api", "title": "api-server", "workspaceRoot": "/sim/api-server"},
         {"id": "proj-docs", "title": "docs", "workspaceRoot": "/sim/docs"},
+        {"id": "proj-pace", "title": "PACE Voice", "workspaceRoot": "/sim/pace-voice"},
     ]
 
 
 def initial_threads() -> list[dict[str, Any]]:
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    ts = now_iso()
     return [
         {
             "id": "thr-web-auth",
@@ -84,13 +98,14 @@ def initial_threads() -> list[dict[str, Any]]:
             "lastError": None,
             "pendingRuntimeRequest": None,
             "latestVisibleMessage": {
-                "id": "msg-1",
+                "id": "msg-w1",
                 "role": "assistant",
                 "text": "Token refresh retry loop fixed and all 24 auth unit tests passed.",
-                "updatedAt": now,
+                "updatedAt": ts,
             },
-            "lineage": {"relationshipToParent": None},
-            "latestRunQuiet": False,
+            "archivedAt": None,
+            "deletedAt": None,
+            "updatedAt": ts,
         },
         {
             "id": "thr-api-auth",
@@ -101,13 +116,14 @@ def initial_threads() -> list[dict[str, Any]]:
             "lastError": None,
             "pendingRuntimeRequest": None,
             "latestVisibleMessage": {
-                "id": "msg-2",
+                "id": "msg-w2",
                 "role": "assistant",
                 "text": "Updating JWT expiry validation middleware.",
-                "updatedAt": now,
+                "updatedAt": ts,
             },
-            "lineage": {"relationshipToParent": None},
-            "latestRunQuiet": False,
+            "archivedAt": None,
+            "deletedAt": None,
+            "updatedAt": ts,
         },
         {
             "id": "thr-frontend",
@@ -118,13 +134,14 @@ def initial_threads() -> list[dict[str, Any]]:
             "lastError": None,
             "pendingRuntimeRequest": None,
             "latestVisibleMessage": {
-                "id": "msg-3",
+                "id": "msg-w3",
                 "role": "assistant",
                 "text": "Waiting for next frontend instruction.",
-                "updatedAt": now,
+                "updatedAt": ts,
             },
-            "lineage": {"relationshipToParent": None},
-            "latestRunQuiet": False,
+            "archivedAt": None,
+            "deletedAt": None,
+            "updatedAt": ts,
         },
         {
             "id": "thr-deploy",
@@ -135,13 +152,14 @@ def initial_threads() -> list[dict[str, Any]]:
             "lastError": None,
             "pendingRuntimeRequest": None,
             "latestVisibleMessage": {
-                "id": "msg-4",
+                "id": "msg-w4",
                 "role": "assistant",
                 "text": "Preparing production web-app build.",
-                "updatedAt": now,
+                "updatedAt": ts,
             },
-            "lineage": {"relationshipToParent": None},
-            "latestRunQuiet": False,
+            "archivedAt": None,
+            "deletedAt": None,
+            "updatedAt": ts,
         },
         {
             "id": "thr-docs",
@@ -152,763 +170,1264 @@ def initial_threads() -> list[dict[str, Any]]:
             "lastError": None,
             "pendingRuntimeRequest": None,
             "latestVisibleMessage": {
-                "id": "msg-5",
+                "id": "msg-w5",
                 "role": "assistant",
                 "text": "Checking broken links in API reference.",
-                "updatedAt": now,
+                "updatedAt": ts,
             },
-            "lineage": {"relationshipToParent": None},
-            "latestRunQuiet": False,
+            "archivedAt": None,
+            "deletedAt": None,
+            "updatedAt": ts,
         },
     ]
+
+
+class StreamSub:
+    def __init__(
+        self,
+        ws: web.WebSocketResponse,
+        req_id: str,
+        kind: str,
+        thread_id: str | None = None,
+        accept_text_deltas: bool = False,
+        initial_credits: int = 2,
+    ) -> None:
+        self.ws = ws
+        self.req_id = req_id
+        self.kind = kind  # "shell" | "thread"
+        self.thread_id = thread_id
+        self.accept_text_deltas = accept_text_deltas
+        self.credits = initial_credits
+        self.ack_event = asyncio.Event()
+        self.closed = False
+        self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.pump_task: asyncio.Task[None] | None = None
+
+
+class ActiveRun:
+    def __init__(self, run_id: str, thread_id: str, prompt: str) -> None:
+        self.run_id = run_id
+        self.thread_id = thread_id
+        self.prompt = prompt
+        self.steered_prompt: str | None = None
+        self.steer_event = asyncio.Event()
+        self.cancel_event = asyncio.Event()
+        self.task: asyncio.Task[None] | None = None
 
 
 class SimState:
-    def __init__(self) -> None:
-        self.reset()
-        self.ws_clients: set[tuple[web.WebSocketResponse, str | None]] = set()
+    def __init__(self, default_strict_ack: bool = True) -> None:
+        self.default_strict_ack = default_strict_ack
+        self.tickets: set[str] = set()
+        self.all_ws: set[web.WebSocketResponse] = set()
+        self.shell_subs: dict[tuple[int, str], StreamSub] = {}
+        self.thread_subs: dict[tuple[int, str], StreamSub] = {}
+        self.active_runs: dict[str, ActiveRun] = {}
         self.synthesis_tokens: dict[str, bytes] = {}
-        self.ws_tickets: set[str] = set()
+        self.reset()
 
     def reset(self) -> None:
+        for run in list(self.active_runs.values()):
+            run.cancel_event.set()
+            if run.task and not run.task.done():
+                run.task.cancel()
+        self.active_runs.clear()
+
         self.seq = 1
+        self.config: dict[str, Any] = {
+            "ttft_ms": 120,
+            "tool_call_ms": 100,
+            "chunk_interval_ms": 20,
+            "emit_reasoning": True,
+            "emit_commentary": True,
+            "strict_ack": self.default_strict_ack,
+        }
         self.projects = initial_projects()
-        self.threads = {t["id"]: t for t in initial_threads()}
-        self.commands_log: list[dict[str, Any]] = []
+        self.threads: dict[str, dict[str, Any]] = {t["id"]: t for t in initial_threads()}
+        self.thread_messages: dict[str, list[dict[str, Any]]] = {tid: [] for tid in self.threads}
+        self.thread_turn_items: dict[str, list[dict[str, Any]]] = {tid: [] for tid in self.threads}
+        self.thread_runtime_requests: dict[str, list[dict[str, Any]]] = {tid: [] for tid in self.threads}
+        self.thread_runs: dict[str, list[dict[str, Any]]] = {tid: [] for tid in self.threads}
+        self.seen_command_ids: set[str] = set()
+        self.coordinator_threads_created: list[str] = []
         self.launched_threads: list[dict[str, Any]] = []
+        self.commands_log: list[dict[str, Any]] = []
         self.runtime_responses: list[dict[str, Any]] = []
-        self.pending_details: dict[str, dict[str, Any]] = {}
-        self.opencode_sessions = [
-            {"id": "oc-1", "project": "web-app", "title": "CSS cleanup", "status": "idle"},
-        ]
-        self.cloud_usage = {
-            "groq_requests": 0,
-            "groq_prompt_tokens": 0,
-            "groq_completion_tokens": 0,
-            "gemini_ws_sessions": 0,
-            "gemini_audio_in_sec": 0.0,
-            "gemini_audio_out_sec": 0.0,
-            "gemini_text_in_tokens": 0,
-            "gemini_text_out_tokens": 0,
+        self.hydrated_projections: list[str] = []
+        self.ack_counts: dict[str, int] = {"shell": 0, "thread": 0}
+        self.missing_ack_waits = 0
+        self.interrupt_counts = 0
+        self.steer_counts = 0
+        self.protocol_violations: list[str] = []
+        self.approval_seq = 0
+        self.cloud_usage: dict[str, Any] = {
             "deepgram_audio_in_sec": 0.0,
-            "openai_tts_chars": 0,
+            "tts_chars": 0,
             "estimated_cost_usd": 0.0,
         }
 
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "projects": self.projects,
-            "threads": list(self.threads.values()),
-            "snapshotSequence": self.seq,
-        }
-
-    async def broadcast_shell(self, event: dict[str, Any]) -> None:
+    def next_seq(self) -> int:
         self.seq += 1
-        event = {**event, "sequence": self.seq}
-        dead = []
-        for ws, req_id in list(self.ws_clients):
-            if ws.closed:
-                dead.append((ws, req_id))
-                continue
-            if req_id is None:
-                continue
+        return self.seq
+
+    def shell_thread(self, tid: str) -> dict[str, Any]:
+        t = self.threads[tid]
+        out = dict(t)
+        # Enforce real T3 Code v2 FKe minimalism: NO detail/prompt/options on shell events.
+        pr = t.get("pendingRuntimeRequest")
+        if pr:
+            out["pendingRuntimeRequest"] = {
+                "id": pr["id"],
+                "kind": pr["kind"],
+                "createdAt": pr["createdAt"],
+                "blocking": True,
+            }
+        return out
+
+    def shell_snapshot(self) -> dict[str, Any]:
+        return {
+            "schemaVersion": 1,
+            "snapshotSequence": self.seq,
+            "projects": self.projects,
+            "threads": [self.shell_thread(tid) for tid in self.threads],
+            "archivedThreads": [],
+        }
+
+    def thread_projection(self, tid: str, fields: list[str] | None = None) -> dict[str, Any]:
+        proj = {
+            "thread": self.threads.get(tid),
+            "runs": self.thread_runs.get(tid, []),
+            "runtimeRequests": self.thread_runtime_requests.get(tid, []),
+            "messages": self.thread_messages.get(tid, []),
+            "plans": [],
+            "turnItems": self.thread_turn_items.get(tid, []),
+            "visibleTurnItems": self.thread_turn_items.get(tid, []),
+        }
+        if fields:
+            return {k: v for k, v in proj.items() if k in fields or k == "thread"}
+        return proj
+
+    def start_sub_pump(self, sub: StreamSub) -> None:
+        async def pump() -> None:
             try:
-                await ws.send_json({"_tag": "Chunk", "requestId": req_id, "values": [event]})
+                while not sub.closed and not sub.ws.closed:
+                    item = await sub.queue.get()
+                    if sub.closed or sub.ws.closed:
+                        break
+                    if self.config.get("strict_ack", True):
+                        while sub.credits <= 0 and not sub.closed and not sub.ws.closed:
+                            self.missing_ack_waits += 1
+                            sub.ack_event.clear()
+                            try:
+                                await asyncio.wait_for(sub.ack_event.wait(), timeout=5.0)
+                            except asyncio.TimeoutError:
+                                self.protocol_violations.append(
+                                    f"strict_ack_timeout:{sub.kind}:{sub.req_id}"
+                                )
+                                return
+                        sub.credits -= 1
+                    await sub.ws.send_json({
+                        "_tag": "Chunk",
+                        "requestId": sub.req_id,
+                        "values": [item],
+                    })
+            except asyncio.CancelledError:
+                pass
             except Exception:
-                dead.append((ws, req_id))
-        for item in dead:
-            self.ws_clients.discard(item)
+                sub.closed = True
 
+        sub.pump_task = asyncio.create_task(pump())
 
-STATE = SimState()
-
-
-def is_authed(request: web.Request) -> bool:
-    auth = request.headers.get("Authorization", "")
-    if auth == f"Bearer {AUTH_TOKEN}":
-        return True
-    ticket = request.query.get("wsTicket")
-    if ticket and ticket in STATE.ws_tickets:
-        return True
-    return False
-
-
-async def handle_ws_ticket(request: web.Request) -> web.Response:
-    if request.headers.get("Authorization", "") != f"Bearer {AUTH_TOKEN}":
-        return web.json_response({"error": "unauthorized"}, status=401)
-    ticket = f"tkt-{uuid.uuid4().hex[:12]}"
-    STATE.ws_tickets.add(ticket)
-    return web.json_response({"ticket": ticket, "expiresAt": time.time() + 300})
-
-
-async def handle_ws(request: web.Request) -> web.WebSocketResponse:
-    if not is_authed(request):
-        raise web.HTTPUnauthorized(text="unauthorized")
-    ws = web.WebSocketResponse(heartbeat=20.0)
-    await ws.prepare(request)
-    sub_entry: tuple[web.WebSocketResponse, str | None] | None = None
-    try:
-        async for msg in ws:
-            if msg.type != WSMsgType.TEXT:
+    async def enqueue_shell(self, item: dict[str, Any]) -> None:
+        for key, sub in list(self.shell_subs.items()):
+            if sub.closed or sub.ws.closed:
+                self.shell_subs.pop(key, None)
                 continue
-            try:
-                data = json.loads(msg.data)
-            except json.JSONDecodeError:
-                continue
-            tag_type = data.get("_tag")
-            if tag_type == "Ping":
-                await ws.send_json({"_tag": "Pong"})
-                continue
-            if tag_type != "Request":
-                continue
-            req_id = str(data.get("id", "0"))
-            rpc_tag = data.get("tag", "")
-            payload = data.get("payload") or {}
+            await sub.queue.put(item)
 
-            if rpc_tag == "orchestration.subscribeShell":
-                sub_entry = (ws, req_id)
-                STATE.ws_clients.add(sub_entry)
-                await ws.send_json(
-                    {
-                        "_tag": "Chunk",
-                        "requestId": req_id,
-                        "values": [
-                            {"type": "snapshot", **STATE.snapshot()},
-                            {"type": "synchronized", "sequence": STATE.seq},
-                        ],
-                    }
-                )
-            elif rpc_tag == "orchestration.subscribeThread":
-                tid = payload.get("threadId")
-                thr = STATE.threads.get(tid)
-                detail = STATE.pending_details.get(tid)
-                items = []
-                if detail:
-                    items.append(detail)
-                await ws.send_json(
-                    {
-                        "_tag": "Chunk",
-                        "requestId": req_id,
-                        "values": [
-                            {"type": "thread.snapshot", "thread": thr, "pendingDetails": items}
-                        ],
-                    }
-                )
-            elif rpc_tag == "orchestration.launchThread":
-                STATE.commands_log.append({"rpc": rpc_tag, "payload": payload, "ts": time.time()})
-                proj_id = payload.get("projectId") or "proj-api"
-                ws_strat = payload.get("workspaceStrategy") or {}
-                new_id = f"thr-new-{uuid.uuid4().hex[:6]}"
-                thr = {
-                    "id": new_id,
-                    "projectId": proj_id,
-                    "title": payload.get("title") or "New Task",
-                    "branch": ws_strat.get("branch") or f"feat/{new_id}",
-                    "status": "running",
-                    "lastError": None,
-                    "pendingRuntimeRequest": None,
-                    "latestVisibleMessage": {
-                        "id": f"msg-{uuid.uuid4().hex[:6]}",
+    async def enqueue_thread(self, tid: str, item: dict[str, Any]) -> None:
+        for key, sub in list(self.thread_subs.items()):
+            if sub.closed or sub.ws.closed:
+                self.thread_subs.pop(key, None)
+                continue
+            if sub.thread_id == tid:
+                await sub.queue.put(item)
+
+    async def emit_text_stream(
+        self,
+        tid: str,
+        rid: str,
+        mid: str,
+        item_id: str,
+        text: str,
+        run: ActiveRun,
+        phase: str = "final_answer",
+        target_type: str = "assistant_message",
+    ) -> bool:
+        chunk_ms = max(5, int(self.config.get("chunk_interval_ms", 20)))
+        words = text.split(" ")
+        groups = [" ".join(words[i:i + 4]) for i in range(0, len(words), 4)]
+        if not groups:
+            return True
+
+        if target_type == "assistant_message":
+            seq = self.next_seq()
+            await self.enqueue_thread(tid, {
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": f"ev-{seq}",
+                    "threadId": tid,
+                    "runId": rid,
+                    "type": "message.updated",
+                    "occurredAt": now_iso(),
+                    "payload": {
+                        "id": mid,
+                        "threadId": tid,
+                        "runId": rid,
                         "role": "assistant",
-                        "text": f"Started work on {payload.get('message', '')[:120]}",
-                        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "text": "",
+                        "streaming": True,
                     },
-                    "lineage": {"relationshipToParent": None},
-                    "latestRunQuiet": False,
-                    "workspaceStrategy": ws_strat,
-                }
-                STATE.threads[new_id] = thr
-                STATE.launched_threads.append({**payload, "threadId": new_id})
-                await ws.send_json({"_tag": "Exit", "requestId": req_id, "value": {"_tag": "Success", "value": {"threadId": new_id, "thread": thr}}})
-                await STATE.broadcast_shell({"type": "thread.updated", "thread": thr})
-            elif rpc_tag == "orchestration.dispatchCommand":
-                STATE.commands_log.append({"rpc": rpc_tag, "payload": payload, "ts": time.time()})
-                cmd_type = payload.get("type") or payload.get("command")
-                tid = payload.get("threadId")
-                if cmd_type == "runtime-request.respond":
-                    STATE.runtime_responses.append({**payload, "ts": time.time()})
-                    req_target = payload.get("requestId")
-                    thr = STATE.threads.get(tid)
-                    if thr and thr.get("pendingRuntimeRequest") and thr["pendingRuntimeRequest"].get("id") == req_target:
-                        thr["pendingRuntimeRequest"] = None
-                        thr["status"] = "running" if payload.get("decision") == "accept" else "interrupted"
-                        STATE.pending_details.pop(tid, None)
-                        await STATE.broadcast_shell({"type": "thread.updated", "thread": thr})
-                    await ws.send_json({"_tag": "Exit", "requestId": req_id, "value": {"_tag": "Success", "value": {"ok": True}}})
-                elif cmd_type == "message.dispatch":
-                    thr = STATE.threads.get(tid)
-                    if thr:
-                        thr["status"] = "running"
-                        thr["latestVisibleMessage"] = {
-                            "id": f"msg-{uuid.uuid4().hex[:6]}",
-                            "role": "user",
-                            "text": payload.get("message") or payload.get("text") or "",
-                            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                },
+            })
+            seq = self.next_seq()
+            await self.enqueue_thread(tid, {
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": f"ev-{seq}",
+                    "threadId": tid,
+                    "runId": rid,
+                    "type": "turn-item.updated",
+                    "occurredAt": now_iso(),
+                    "payload": {
+                        "id": item_id,
+                        "type": "assistant_message",
+                        "phase": phase,
+                        "messageId": mid,
+                        "text": "",
+                        "streaming": True,
+                    },
+                },
+            })
+        else:
+            seq = self.next_seq()
+            await self.enqueue_thread(tid, {
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": f"ev-{seq}",
+                    "threadId": tid,
+                    "runId": rid,
+                    "type": "turn-item.updated",
+                    "occurredAt": now_iso(),
+                    "payload": {
+                        "id": item_id,
+                        "type": target_type,
+                        "text": "",
+                        "streaming": True,
+                    },
+                },
+            })
+
+        offset = 0
+        acc = ""
+        for idx, g in enumerate(groups):
+            if run.cancel_event.is_set() or run.steer_event.is_set():
+                return False
+            piece = g if idx == 0 else f" {g}"
+            is_done = idx == len(groups) - 1
+            seq = self.next_seq()
+            for key, sub in list(self.thread_subs.items()):
+                if sub.closed or sub.ws.closed:
+                    self.thread_subs.pop(key, None)
+                    continue
+                if sub.thread_id != tid:
+                    continue
+                if sub.accept_text_deltas:
+                    if target_type == "assistant_message":
+                        frame: dict[str, Any] = {
+                            "kind": "text-delta",
+                            "sequence": seq,
+                            "target": "message",
+                            "id": mid,
+                            "mirrorItemId": item_id,
+                            "phase": phase,
+                            "offset": offset,
+                            "chunk": piece,
+                            "occurredAt": now_iso(),
                         }
-                        await STATE.broadcast_shell({"type": "thread.updated", "thread": thr})
-                    await ws.send_json({"_tag": "Exit", "requestId": req_id, "value": {"_tag": "Success", "value": {"ok": True}}})
+                    else:
+                        frame = {
+                            "kind": "text-delta",
+                            "sequence": seq,
+                            "target": "turn-item",
+                            "id": item_id,
+                            "offset": offset,
+                            "chunk": piece,
+                            "occurredAt": now_iso(),
+                        }
+                    if is_done:
+                        frame["done"] = True
+                    await sub.queue.put(frame)
                 else:
-                    await ws.send_json({"_tag": "Exit", "requestId": req_id, "value": {"_tag": "Success", "value": {"ok": True}}})
-            else:
-                await ws.send_json({"_tag": "Exit", "requestId": req_id, "value": {"_tag": "Success", "value": {"ok": True}}})
-    finally:
-        if sub_entry:
-            STATE.ws_clients.discard(sub_entry)
-    return ws
+                    await sub.queue.put({
+                        "kind": "event",
+                        "sequence": seq,
+                        "event": {
+                            "id": f"ev-{seq}",
+                            "threadId": tid,
+                            "runId": rid,
+                            "type": "message.updated" if target_type == "assistant_message" else "turn-item.updated",
+                            "occurredAt": now_iso(),
+                            "payload": {
+                                "id": mid if target_type == "assistant_message" else item_id,
+                                "type": target_type,
+                                "phase": phase if target_type == "assistant_message" else None,
+                                "role": "assistant" if target_type == "assistant_message" else None,
+                                "text": acc + piece,
+                                "streaming": not is_done,
+                            },
+                        },
+                    })
+            acc += piece
+            offset += utf16_len(piece)
+            if not is_done:
+                await asyncio.sleep(chunk_ms / 1000.0)
+
+        seq = self.next_seq()
+        if target_type == "assistant_message":
+            msg_rec = {
+                "id": mid,
+                "threadId": tid,
+                "runId": rid,
+                "role": "assistant",
+                "phase": phase,
+                "text": acc,
+                "streaming": False,
+                "updatedAt": now_iso(),
+            }
+            self.thread_messages.setdefault(tid, []).append(msg_rec)
+            await self.enqueue_thread(tid, {
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": f"ev-{seq}",
+                    "threadId": tid,
+                    "runId": rid,
+                    "type": "message.updated",
+                    "occurredAt": now_iso(),
+                    "payload": msg_rec,
+                },
+            })
+        else:
+            ti_rec = {
+                "id": item_id,
+                "type": target_type,
+                "text": acc,
+                "streaming": False,
+            }
+            self.thread_turn_items.setdefault(tid, []).append(ti_rec)
+            await self.enqueue_thread(tid, {
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": f"ev-{seq}",
+                    "threadId": tid,
+                    "runId": rid,
+                    "type": "turn-item.updated",
+                    "occurredAt": now_iso(),
+                    "payload": ti_rec,
+                },
+            })
+        return True
+
+    async def sleep_or_signal(self, ms: int, run: ActiveRun) -> str:
+        if ms <= 0:
+            if run.cancel_event.is_set():
+                return "cancelled"
+            if run.steer_event.is_set():
+                return "steered"
+            return "ok"
+        c_task = asyncio.create_task(run.cancel_event.wait())
+        s_task = asyncio.create_task(run.steer_event.wait())
+        try:
+            _, pending = await asyncio.wait(
+                [c_task, s_task], timeout=ms / 1000.0, return_when=asyncio.FIRST_COMPLETED
+            )
+            for p in pending:
+                p.cancel()
+            if run.cancel_event.is_set():
+                return "cancelled"
+            if run.steer_event.is_set():
+                return "steered"
+            return "ok"
+        finally:
+            for t in (c_task, s_task):
+                if not t.done():
+                    t.cancel()
+
+    def build_reply(self, prompt: str) -> tuple[str, str]:
+        low = prompt.lower()
+        # Strip context headers before intent matching so [Recent voice notices: "..."]
+        # doesn't hijack subsequent user turns.
+        user_part = low
+        for line in low.splitlines():
+            if not line.startswith("[recent voice notices:") and not line.startswith("[already told user:"):
+                user_part = line.strip()
+        if "skip docs" in user_part and "api-server" in user_part:
+            return (
+                "Got it, skipping docs now.",
+                "Skipped docs. In api-server, Auth Middleware is still updating JWT expiry validation.",
+            )
+        if "rate limit" in user_part or ("worktree" in user_part and "api" in user_part):
+            self.launched_threads.append({
+                "projectId": "proj-api",
+                "title": "Fix rate limiter",
+                "workspaceStrategy": {"type": "worktree"},
+                "via": "coordinator-mcp",
+            })
+            return (
+                "Checking auth and starting the API worktree.",
+                "Auth Refresh in web-app passed all 24 tests. I started a new worktree thread in api-server to fix the rate limiter.",
+            )
+        if "frontend" in user_part or "safari" in user_part or "button" in user_part:
+            return (
+                "Sending that to Frontend UI now.",
+                "Sent that to Frontend UI in web-app to rerun the button tests and check mobile Safari.",
+            )
+        if "api failure" in user_part or "fail" in user_part or "error" in user_part or "deploy" in user_part:
+            return (
+                "Checking the API failure now.",
+                "Auth Middleware in api-server hit a rate limit integration test timeout on port 8080.",
+            )
+        if "auth" in user_part:
+            return (
+                "Checking your auth threads now.",
+                "Do you mean Auth Refresh in web-app, or Auth Middleware in api-server?",
+            )
+        return (
+            "Checking your threads now.",
+            "All tracked projects are accessible. Auth Refresh completed and Auth Middleware is running.",
+        )
+
+    async def execute_coordinator_run(self, tid: str, run: ActiveRun) -> None:
+        try:
+            rid = run.run_id
+            seq = self.next_seq()
+            run_rec = {"id": rid, "threadId": tid, "status": "running", "createdAt": now_iso()}
+            self.thread_runs.setdefault(tid, []).append(run_rec)
+            await self.enqueue_thread(tid, {
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": f"ev-{seq}",
+                    "threadId": tid,
+                    "runId": rid,
+                    "type": "run.created",
+                    "occurredAt": now_iso(),
+                    "payload": run_rec,
+                },
+            })
+
+            current_prompt = run.prompt
+            while True:
+                run.steer_event.clear()
+                already_acked = "[already told user:" in current_prompt.lower()
+                ttft_ms = int(self.config.get("ttft_ms", 120))
+                tool_ms = int(self.config.get("tool_call_ms", 100))
+
+                think_a = min(ttft_ms, 60) if self.config.get("emit_reasoning", True) else ttft_ms
+                res = await self.sleep_or_signal(think_a, run)
+                if res == "cancelled":
+                    await self.finish_run(tid, rid, "interrupted")
+                    return
+                if res == "steered" and run.steered_prompt:
+                    current_prompt = run.steered_prompt
+                    run.steered_prompt = None
+                    continue
+
+                if self.config.get("emit_reasoning", True):
+                    ok = await self.emit_text_stream(
+                        tid,
+                        rid,
+                        f"r-{uuid.uuid4().hex[:8]}",
+                        f"ti-r-{uuid.uuid4().hex[:8]}",
+                        "INTERNAL_REASONING_DO_NOT_SPEAK checking thread IDs silently.",
+                        run,
+                        phase="reasoning",
+                        target_type="reasoning",
+                    )
+                    if not ok:
+                        if run.cancel_event.is_set():
+                            await self.finish_run(tid, rid, "interrupted")
+                            return
+                        if run.steered_prompt:
+                            current_prompt = run.steered_prompt
+                            run.steered_prompt = None
+                            continue
+                    rem = max(0, ttft_ms - think_a)
+                    res = await self.sleep_or_signal(rem, run)
+                    if res == "cancelled":
+                        await self.finish_run(tid, rid, "interrupted")
+                        return
+                    if res == "steered" and run.steered_prompt:
+                        current_prompt = run.steered_prompt
+                        run.steered_prompt = None
+                        continue
+
+                commentary, final_answer = self.build_reply(current_prompt)
+
+                if self.config.get("emit_commentary", True) and not already_acked:
+                    ok = await self.emit_text_stream(
+                        tid,
+                        rid,
+                        f"msg-c-{uuid.uuid4().hex[:8]}",
+                        f"ti-c-{uuid.uuid4().hex[:8]}",
+                        commentary,
+                        run,
+                        phase="commentary",
+                        target_type="assistant_message",
+                    )
+                    if not ok:
+                        if run.cancel_event.is_set():
+                            await self.finish_run(tid, rid, "interrupted")
+                            return
+                        if run.steered_prompt:
+                            current_prompt = run.steered_prompt
+                            run.steered_prompt = None
+                            continue
+
+                res = await self.sleep_or_signal(tool_ms, run)
+                if res == "cancelled":
+                    await self.finish_run(tid, rid, "interrupted")
+                    return
+                if res == "steered" and run.steered_prompt:
+                    current_prompt = run.steered_prompt
+                    run.steered_prompt = None
+                    continue
+
+                ok = await self.emit_text_stream(
+                    tid,
+                    rid,
+                    f"msg-f-{uuid.uuid4().hex[:8]}",
+                    f"ti-f-{uuid.uuid4().hex[:8]}",
+                    final_answer,
+                    run,
+                    phase="final_answer",
+                    target_type="assistant_message",
+                )
+                if not ok:
+                    if run.cancel_event.is_set():
+                        await self.finish_run(tid, rid, "interrupted")
+                        return
+                    if run.steered_prompt:
+                        current_prompt = run.steered_prompt
+                        run.steered_prompt = None
+                        continue
+
+                await self.finish_run(tid, rid, "completed")
+                return
+        finally:
+            if self.active_runs.get(tid) is run:
+                self.active_runs.pop(tid, None)
+
+    async def finish_run(self, tid: str, rid: str, status: str) -> None:
+        seq = self.next_seq()
+        await self.enqueue_thread(tid, {
+            "kind": "event",
+            "sequence": seq,
+            "event": {
+                "id": f"ev-{seq}",
+                "threadId": tid,
+                "runId": rid,
+                "type": "run.updated",
+                "occurredAt": now_iso(),
+                "payload": {"id": rid, "threadId": tid, "status": status},
+            },
+        })
 
 
-# --- Control API ---
-async def handle_reset(request: web.Request) -> web.Response:
-    STATE.reset()
-    await STATE.broadcast_shell({"type": "snapshot", **STATE.snapshot()})
-    return web.json_response({"ok": True})
+def auth_ok(req: web.Request) -> bool:
+    return req.headers.get("Authorization", "") == f"Bearer {AUTH_TOKEN}"
 
 
-async def handle_state(request: web.Request) -> web.Response:
-    return web.json_response(
-        {
-            "projects": STATE.projects,
-            "threads": list(STATE.threads.values()),
-            "launched_threads": STATE.launched_threads,
-            "commands_log": STATE.commands_log,
-            "runtime_responses": STATE.runtime_responses,
-            "cloud_usage": STATE.cloud_usage,
-        }
-    )
+def create_app(strict_ack: bool = True) -> web.Application:
+    state = SimState(default_strict_ack=strict_ack)
+    app = web.Application(client_max_size=16 * 1024 * 1024)
+    app["state"] = state
 
+    async def ws_ticket(req: web.Request) -> web.Response:
+        if not auth_ok(req):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        tkt = f"tkt-{uuid.uuid4().hex[:12]}"
+        state.tickets.add(tkt)
+        return web.json_response({"ticket": tkt, "expiresAt": int(time.time()) + 60})
 
-async def handle_trigger(request: web.Request) -> web.Response:
-    body = await request.json()
-    ev = body.get("event")
-    if ev == "approval":
-        tid = body.get("threadId", "thr-deploy")
-        rid = body.get("requestId", "req-appr-1")
-        cmd = body.get("command", "rm -rf dist && pnpm build")
-        thr = STATE.threads[tid]
-        thr["status"] = "waiting"
-        thr["pendingRuntimeRequest"] = {
-            "id": rid,
-            "kind": "command",
-            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "blocking": True,
-            "detail": cmd,
-        }
-        STATE.pending_details[tid] = {"kind": "approval_request", "requestId": rid, "command": cmd, "reason": "Clean build output"}
-        await STATE.broadcast_shell({"type": "thread.updated", "thread": thr})
-        return web.json_response({"ok": True, "requestId": rid})
-    if ev == "question":
-        tid = body.get("threadId", "thr-api-auth")
-        rid = body.get("requestId", "req-q-1")
-        prompt = body.get("prompt", "Use Postgres or SQLite for the cache?")
-        opts = body.get("options", ["Postgres", "SQLite"])
-        thr = STATE.threads[tid]
-        thr["status"] = "waiting"
-        thr["pendingRuntimeRequest"] = {
-            "id": rid,
-            "kind": "user_input",
-            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "blocking": True,
-            "prompt": prompt,
-            "options": opts,
-        }
-        STATE.pending_details[tid] = {"kind": "user_input_request", "requestId": rid, "prompt": prompt, "options": opts}
-        await STATE.broadcast_shell({"type": "thread.updated", "thread": thr})
-        return web.json_response({"ok": True, "requestId": rid})
-    if ev == "burst_complete":
-        async def emit_burst() -> None:
-            specs = [
-                ("thr-frontend", "Frontend tests passed and Safari layout fixed."),
-                ("thr-api-auth", "API auth middleware completed with 18 passing checks."),
-                ("thr-docs", "Docs API guide links verified and PR ready."),
-            ]
-            for i, (tid, txt) in enumerate(specs):
-                if i > 0:
-                    await asyncio.sleep(0.4)
-                thr = STATE.threads[tid]
-                thr["status"] = "completed"
-                thr["latestVisibleMessage"] = {
-                    "id": f"msg-burst-{i}",
-                    "role": "assistant",
-                    "text": txt,
-                    "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                }
-                await STATE.broadcast_shell({"type": "thread.updated", "thread": thr})
-            # Also mark a simulated API failure message ready for S5 barge-in query
-            STATE.threads["thr-api-auth"]["lastError"] = "Rate limit integration test timed out on port 8080."
-        asyncio.create_task(emit_burst())
-        return web.json_response({"ok": True, "scheduled": 3})
-    return web.json_response({"error": f"unknown event {ev}"}, status=400)
+    async def ws_handler(req: web.Request) -> web.WebSocketResponse:
+        tkt = req.query.get("wsTicket", "")
+        if tkt:
+            if tkt not in state.tickets:
+                return web.Response(status=401, text="invalid wsTicket")
+            state.tickets.discard(tkt)
+        elif not auth_ok(req):
+            return web.Response(status=401, text="unauthorized")
 
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(req)
+        state.all_ws.add(ws)
+        ws_id = id(ws)
 
-# --- T3 CLI Shim REST helpers ---
-async def handle_t3cli_list(request: web.Request) -> web.Response:
-    return web.json_response({"projects": STATE.projects, "threads": list(STATE.threads.values())})
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    data = json.loads(msg.data)
+                except json.JSONDecodeError:
+                    state.protocol_violations.append("invalid_json_frame")
+                    continue
+                tag = data.get("_tag")
 
+                if tag == "Ping":
+                    await ws.send_json({"_tag": "Pong"})
+                    continue
 
-async def handle_t3cli_start(request: web.Request) -> web.Response:
-    body = await request.json()
-    proj = body.get("project", "proj-api")
-    if not proj.startswith("proj-"):
-        for p in STATE.projects:
-            if p["title"] == proj:
-                proj = p["id"]
+                if tag == "Ack":
+                    rid = str(data.get("requestId", ""))
+                    key = (ws_id, rid)
+                    sub = state.shell_subs.get(key) or state.thread_subs.get(key)
+                    if sub:
+                        sub.credits += 1
+                        sub.ack_event.set()
+                        state.ack_counts[sub.kind] = state.ack_counts.get(sub.kind, 0) + 1
+                    continue
+
+                if tag == "Interrupt":
+                    rid = str(data.get("requestId", ""))
+                    key = (ws_id, rid)
+                    sub = state.shell_subs.pop(key, None) or state.thread_subs.pop(key, None)
+                    if sub:
+                        sub.closed = True
+                        if sub.pump_task:
+                            sub.pump_task.cancel()
+                    continue
+
+                if tag != "Request":
+                    continue
+
+                req_id = str(data.get("id", ""))
+                rpc_tag = str(data.get("tag", ""))
+                payload = data.get("payload") or {}
+
+                if rpc_tag == "orchestration.subscribeShell":
+                    sub = StreamSub(ws, req_id, "shell")
+                    state.shell_subs[(ws_id, req_id)] = sub
+                    state.start_sub_pump(sub)
+                    await sub.queue.put({"kind": "snapshot", "snapshot": state.shell_snapshot()})
+                    if payload.get("requestCompletionMarker"):
+                        await sub.queue.put({"kind": "synchronized", "throughSequence": state.seq})
+                    continue
+
+                if rpc_tag == "orchestration.subscribeThread":
+                    tid = str(payload.get("threadId", ""))
+                    accept_deltas = bool(payload.get("acceptTextDeltas", False))
+                    if not accept_deltas:
+                        state.protocol_violations.append(f"subscribeThread_missing_acceptTextDeltas:{tid}")
+                    sub = StreamSub(ws, req_id, "thread", thread_id=tid, accept_text_deltas=accept_deltas)
+                    state.thread_subs[(ws_id, req_id)] = sub
+                    state.start_sub_pump(sub)
+                    await sub.queue.put({
+                        "kind": "snapshot",
+                        "snapshotSequence": state.seq,
+                        "projection": state.thread_projection(tid),
+                        "historyCursor": None,
+                        "hasMoreHistory": False,
+                    })
+                    if payload.get("requestCompletionMarker"):
+                        await sub.queue.put({"kind": "synchronized"})
+                    continue
+
+                if rpc_tag == "server.getConfig":
+                    await ws.send_json({
+                        "_tag": "Exit",
+                        "requestId": req_id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": {
+                                "settings": {
+                                    "defaultModelSelection": {
+                                        "instanceId": "antigravity",
+                                        "model": "gemini-4-neon",
+                                        "options": {"thought_level": "low"},
+                                    }
+                                },
+                                "providers": [
+                                    {
+                                        "instanceId": "antigravity",
+                                        "enabled": True,
+                                        "availability": "available",
+                                        "models": [
+                                            {"slug": "gemini-4-neon", "name": "Gemini 4 Neon", "isDefault": True}
+                                        ],
+                                    }
+                                ],
+                            },
+                        },
+                    })
+                    continue
+
+                if rpc_tag == "orchestration.getThreadProjection":
+                    tid = str(payload.get("threadId", ""))
+                    fields = payload.get("fields")
+                    state.hydrated_projections.append(tid)
+                    await ws.send_json({
+                        "_tag": "Exit",
+                        "requestId": req_id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": state.thread_projection(tid, fields),
+                        },
+                    })
+                    continue
+
+                if rpc_tag == "orchestration.launchThread":
+                    cmd_id = str(payload.get("commandId", ""))
+                    if not cmd_id:
+                        state.protocol_violations.append("launchThread_missing_commandId")
+                    req_tid = payload.get("threadId")
+                    title = str(payload.get("title", "Untitled"))
+                    reuse = bool(payload.get("reuseExistingThread", False))
+                    init_msg = payload.get("initialMessage")
+                    if init_msg is not None and not isinstance(init_msg, dict):
+                        state.protocol_violations.append("launchThread_initialMessage_not_object")
+                    if "message" in payload:
+                        state.protocol_violations.append("launchThread_legacy_message_field")
+
+                    if reuse and (not req_tid or str(req_tid) not in state.threads):
+                        await ws.send_json({
+                            "_tag": "Exit",
+                            "requestId": req_id,
+                            "exit": {
+                                "_tag": "Failure",
+                                "cause": {"message": f"Thread not found: {req_tid}"},
+                            },
+                        })
+                        continue
+
+                    resumed = False
+                    target_tid = str(req_tid) if req_tid else f"thr-pace-{uuid.uuid4().hex[:8]}"
+                    if reuse and target_tid in state.threads:
+                        resumed = True
+                    elif target_tid in state.threads and not reuse:
+                        target_tid = f"thr-pace-{uuid.uuid4().hex[:8]}"
+
+                    if not resumed:
+                        ts = now_iso()
+                        thr = {
+                            "id": target_tid,
+                            "projectId": str(payload.get("projectId", "proj-pace")),
+                            "title": title,
+                            "branch": None,
+                            "status": "idle",
+                            "lastError": None,
+                            "pendingRuntimeRequest": None,
+                            "latestVisibleMessage": None,
+                            "modelSelection": payload.get("modelSelection"),
+                            "archivedAt": None,
+                            "deletedAt": None,
+                            "updatedAt": ts,
+                        }
+                        state.threads[target_tid] = thr
+                        state.thread_messages[target_tid] = []
+                        state.thread_turn_items[target_tid] = []
+                        state.thread_runtime_requests[target_tid] = []
+                        state.thread_runs[target_tid] = []
+                        if title == "PACE Voice":
+                            state.coordinator_threads_created.append(target_tid)
+                        seq = state.next_seq()
+                        await state.enqueue_shell({
+                            "kind": "thread.updated",
+                            "sequence": seq,
+                            "location": "active",
+                            "thread": state.shell_thread(target_tid),
+                        })
+                    else:
+                        seq = state.seq
+
+                    await ws.send_json({
+                        "_tag": "Exit",
+                        "requestId": req_id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": {
+                                "threadId": target_tid,
+                                "projection": state.thread_projection(target_tid),
+                                "resumed": resumed,
+                                "sequence": seq,
+                            },
+                        },
+                    })
+                    continue
+
+                if rpc_tag == "orchestration.dispatchCommand":
+                    ctype = str(payload.get("type", ""))
+                    cmd_id = str(payload.get("commandId", ""))
+                    state.commands_log.append(payload)
+
+                    if ctype == "message.dispatch":
+                        missing = sorted(k for k in REQUIRED_DISPATCH_KEYS if k not in payload)
+                        if missing:
+                            state.protocol_violations.append(f"message.dispatch_missing:{','.join(missing)}")
+                            await ws.send_json({
+                                "_tag": "Exit",
+                                "requestId": req_id,
+                                "exit": {"_tag": "Failure", "cause": {"message": f"missing {missing}"}},
+                            })
+                            continue
+                        if cmd_id in state.seen_command_ids:
+                            await ws.send_json({
+                                "_tag": "Exit",
+                                "requestId": req_id,
+                                "exit": {"_tag": "Success", "value": {"sequence": state.seq}},
+                            })
+                            continue
+                        state.seen_command_ids.add(cmd_id)
+
+                        tid = str(payload["threadId"])
+                        text = str(payload["text"])
+                        dm = payload.get("dispatchMode") or {}
+                        dm_type = str(dm.get("type", ""))
+                        intent = str(payload.get("deliveryIntent", "auto"))
+
+                        active = state.active_runs.get(tid)
+                        if active and (intent in ("steer", "restart") or dm_type in ("steer_active", "restart_active")):
+                            state.steer_counts += 1
+                            if intent == "restart" or dm_type == "restart_active":
+                                active.cancel_event.set()
+                                new_run = ActiveRun(f"run-{uuid.uuid4().hex[:8]}", tid, text)
+                                state.active_runs[tid] = new_run
+                                new_run.task = asyncio.create_task(state.execute_coordinator_run(tid, new_run))
+                            else:
+                                active.steered_prompt = text
+                                active.steer_event.set()
+                        else:
+                            if active:
+                                active.cancel_event.set()
+                            new_run = ActiveRun(f"run-{uuid.uuid4().hex[:8]}", tid, text)
+                            state.active_runs[tid] = new_run
+                            new_run.task = asyncio.create_task(state.execute_coordinator_run(tid, new_run))
+
+                        seq = state.next_seq()
+                        await ws.send_json({
+                            "_tag": "Exit",
+                            "requestId": req_id,
+                            "exit": {"_tag": "Success", "value": {"sequence": seq}},
+                        })
+                        continue
+
+                    if ctype in ("run.interrupt", "thread.stop"):
+                        tid = str(payload.get("threadId", ""))
+                        state.interrupt_counts += 1
+                        active = state.active_runs.get(tid)
+                        if active:
+                            active.cancel_event.set()
+                        seq = state.next_seq()
+                        await ws.send_json({
+                            "_tag": "Exit",
+                            "requestId": req_id,
+                            "exit": {"_tag": "Success", "value": {"sequence": seq}},
+                        })
+                        continue
+
+                    if ctype == "runtime-request.respond":
+                        dec = str(payload.get("decision", ""))
+                        if dec.lower() in ("acceptalways", "accept_always", "acceptforsession", "accept_for_session"):
+                            state.protocol_violations.append(f"forbidden_approval_decision:{dec}")
+                            await ws.send_json({
+                                "_tag": "Exit",
+                                "requestId": req_id,
+                                "exit": {"_tag": "Failure", "cause": {"message": "forbidden decision"}},
+                            })
+                            continue
+                        tid = str(payload.get("threadId", ""))
+                        rr_id = str(payload.get("requestId", ""))
+                        state.runtime_responses.append({"threadId": tid, "requestId": rr_id, "decision": dec})
+                        if tid in state.threads:
+                            state.threads[tid]["pendingRuntimeRequest"] = None
+                            state.threads[tid]["status"] = "running" if dec == "accept" else "interrupted"
+                            state.thread_runtime_requests[tid] = [
+                                r for r in state.thread_runtime_requests.get(tid, []) if r.get("id") != rr_id
+                            ]
+                            seq = state.next_seq()
+                            await state.enqueue_shell({
+                                "kind": "thread.updated",
+                                "sequence": seq,
+                                "location": "active",
+                                "thread": state.shell_thread(tid),
+                            })
+                            await state.enqueue_thread(tid, {
+                                "kind": "event",
+                                "sequence": seq,
+                                "event": {
+                                    "id": f"ev-{seq}",
+                                    "threadId": tid,
+                                    "runId": "run-appr",
+                                    "type": "runtime-request.updated",
+                                    "occurredAt": now_iso(),
+                                    "payload": {"id": rr_id, "status": "resolved", "decision": dec},
+                                },
+                            })
+                        seq = state.next_seq()
+                        await ws.send_json({
+                            "_tag": "Exit",
+                            "requestId": req_id,
+                            "exit": {"_tag": "Success", "value": {"sequence": seq}},
+                        })
+                        continue
+
+                    if ctype == "thread.model-selection.set":
+                        tid = str(payload.get("threadId", ""))
+                        if tid in state.threads:
+                            state.threads[tid]["modelSelection"] = payload.get("modelSelection")
+                        seq = state.next_seq()
+                        await ws.send_json({
+                            "_tag": "Exit",
+                            "requestId": req_id,
+                            "exit": {"_tag": "Success", "value": {"sequence": seq}},
+                        })
+                        continue
+
+                    state.protocol_violations.append(f"unknown_command_type:{ctype}")
+                    await ws.send_json({
+                        "_tag": "Exit",
+                        "requestId": req_id,
+                        "exit": {"_tag": "Failure", "cause": {"message": f"unknown {ctype}"}},
+                    })
+                    continue
+
+                state.protocol_violations.append(f"unknown_rpc_tag:{rpc_tag}")
+                await ws.send_json({
+                    "_tag": "Exit",
+                    "requestId": req_id,
+                    "exit": {"_tag": "Failure", "cause": {"message": f"unknown {rpc_tag}"}},
+                })
+        finally:
+            state.all_ws.discard(ws)
+            for store in (state.shell_subs, state.thread_subs):
+                for key in [k for k in store if k[0] == ws_id]:
+                    sub = store.pop(key)
+                    sub.closed = True
+                    if sub.pump_task:
+                        sub.pump_task.cancel()
+        return ws
+
+    # --- T3 Code Local Voice Mock Endpoints ---
+    async def t3_voice_status(req: web.Request) -> web.Response:
+        if not auth_ok(req):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return web.json_response({
+            "supported": True,
+            "modelId": "handy-computer/parakeet-unified-en-0.6b-gguf",
+            "supportsStreaming": True,
+            "supportsStreamPcm16": True,
+            "acceleration": "cpu",
+            "modelLoadState": "loaded",
+        })
+
+    async def t3_voice_transcribe(req: web.Request) -> web.Response:
+        if not auth_ok(req):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        raw = await req.read()
+        if len(raw) < 4:
+            return web.json_response({"error": "bad binary framing"}, status=400)
+        hdr = struct.unpack("<I", raw[:4])[0]
+        json_len = hdr & 0x3FFFFFFF
+        opts = json.loads(raw[4:4 + json_len].decode("utf-8"))
+        pcm_len = len(raw) - 4 - json_len
+        await asyncio.sleep(0.05)
+        hint = opts.get("mockText") or f"transcribed {pcm_len} bytes via t3 audio.cpp"
+        return web.json_response({"text": hint})
+
+    async def t3_synth_stream(req: web.Request) -> web.Response:
+        if not auth_ok(req):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await req.json()
+        text = body.get("text", "")
+        dur = max(0.4, min(4.0, len(text) * 0.04))
+        wav = make_sine_wav(dur, 24000, 392.0)
+        tok = f"syn-{uuid.uuid4().hex[:10]}"
+        state.synthesis_tokens[tok] = wav
+        await asyncio.sleep(0.04)
+        return web.json_response({"token": tok})
+
+    async def t3_synth_audio(req: web.Request) -> web.Response:
+        tok = req.query.get("token", "")
+        wav = state.synthesis_tokens.pop(tok, None)
+        if wav is None:
+            return web.json_response({"error": "invalid token"}, status=404)
+        return web.Response(body=wav, content_type="audio/wav")
+
+    # --- Cloud Speech Simulator Endpoints (STT + TTS only; zero brain LLM mocks) ---
+    async def cloud_deepgram_stt(req: web.Request) -> web.Response:
+        body = await req.read()
+        sr = int(req.query.get("sample_rate", "16000"))
+        pcm_bytes = max(0, len(body) - (44 if body[:4] == b"RIFF" else 0))
+        audio_sec = pcm_bytes / (sr * 2)
+        state.cloud_usage["deepgram_audio_in_sec"] += audio_sec
+        state.cloud_usage["estimated_cost_usd"] += (audio_sec / 60.0) * RATES["deepgram_nova_per_min"]
+        await asyncio.sleep(0.06)
+        text = req.headers.get("X-Sim-Transcript") or "check the auth thread"
+        return web.json_response({
+            "simulated_cloud": True,
+            "audio_seconds": round(audio_sec, 3),
+            "metadata": {"duration": round(audio_sec, 3)},
+            "results": {"channels": [{"alternatives": [{"transcript": text, "confidence": 0.97}]}]},
+        })
+
+    async def cloud_groq_stt(req: web.Request) -> web.Response:
+        reader = await req.multipart()
+        audio_bytes = b""
+        while True:
+            part = await reader.next()
+            if part is None:
                 break
-    new_id = f"thr-new-{uuid.uuid4().hex[:6]}"
-    ws_strat = {"type": "worktree", "branch": body.get("branch")} if body.get("worktree") else {"type": "root"}
-    thr = {
-        "id": new_id,
-        "projectId": proj,
-        "title": body.get("title") or "New Task",
-        "branch": body.get("branch") or f"feat/{new_id}",
-        "status": "running",
-        "lastError": None,
-        "pendingRuntimeRequest": None,
-        "latestVisibleMessage": {"id": "msg-cli", "role": "assistant", "text": "Started via CLI.", "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
-        "lineage": {"relationshipToParent": None},
-        "latestRunQuiet": False,
-        "workspaceStrategy": ws_strat,
-    }
-    STATE.threads[new_id] = thr
-    STATE.launched_threads.append({"projectId": proj, "message": body.get("message", ""), "workspaceStrategy": ws_strat, "threadId": new_id, "via": "t3-cli"})
-    await STATE.broadcast_shell({"type": "thread.updated", "thread": thr})
-    return web.json_response({"threadId": new_id, "thread": thr})
+            if part.name == "file":
+                audio_bytes = await part.read()
+        pcm_bytes = max(0, len(audio_bytes) - (44 if audio_bytes[:4] == b"RIFF" else 0))
+        audio_sec = pcm_bytes / (16000 * 2)
+        billed_sec = max(10.0, audio_sec)
+        state.cloud_usage["deepgram_audio_in_sec"] += audio_sec
+        state.cloud_usage["estimated_cost_usd"] += (billed_sec / 3600.0) * 0.04
+        await asyncio.sleep(0.06)
+        text = req.headers.get("X-Sim-Transcript") or "check the auth thread"
+        return web.json_response({"simulated_cloud": True, "duration": round(audio_sec, 3), "text": text})
 
+    async def cloud_opencode_go_stt(req: web.Request) -> web.Response:
+        body = await req.json()
+        if not body.get("messages"):
+            return web.json_response({"error": "messages required"}, status=400)
+        await asyncio.sleep(0.06)
+        text = req.headers.get("X-Sim-Transcript") or "check the auth thread"
+        return web.json_response({
+            "simulated_cloud": True,
+            "model": body.get("model", "mimo-v2.6-flash"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}}],
+        })
 
-async def handle_t3cli_send(request: web.Request) -> web.Response:
-    body = await request.json()
-    tid = body.get("threadId")
-    msg = body.get("message", "")
-    STATE.commands_log.append({"rpc": "cli.thread.send", "payload": body, "ts": time.time()})
-    thr = STATE.threads.get(tid)
-    if not thr:
-        return web.json_response({"error": "not found"}, status=404)
-    if thr.get("pendingRuntimeRequest"):
-        rid = thr["pendingRuntimeRequest"]["id"]
-        STATE.runtime_responses.append({"threadId": tid, "requestId": rid, "decision": "accept" if "approve" in msg.lower() else "decline", "via": "t3-cli"})
-    return web.json_response({"ok": True, "reply": f"Dispatched to {thr['title']}."})
+    async def cloud_deepgram_tts(req: web.Request) -> web.Response:
+        body = await req.json()
+        text = body.get("text", "")
+        state.cloud_usage["tts_chars"] += len(text)
+        state.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * 30.0
+        await asyncio.sleep(0.05)
+        wav = make_sine_wav(max(0.5, min(3.5, len(text) * 0.04)), 24000, 350.0)
+        return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
 
-
-# --- T3 Code Local Voice Mock Endpoints (for Candidate 3 --speech-backend t3 contract test) ---
-async def handle_t3_voice_status(request: web.Request) -> web.Response:
-    if not is_authed(request):
-        return web.json_response({"error": "unauthorized"}, status=401)
-    return web.json_response({
-        "supported": True,
-        "modelId": "handy-computer/parakeet-unified-en-0.6b-gguf",
-        "supportsStreaming": True,
-        "supportsStreamPcm16": True,
-        "acceleration": "cpu",
-        "modelLoadState": "loaded",
-    })
-
-
-async def handle_t3_voice_transcribe(request: web.Request) -> web.Response:
-    if not is_authed(request):
-        return web.json_response({"error": "unauthorized"}, status=401)
-    raw = await request.read()
-    if len(raw) < 4:
-        return web.json_response({"error": "bad binary framing"}, status=400)
-    hdr = struct.unpack("<I", raw[:4])[0]
-    json_len = hdr & 0x3FFFFFFF
-    opts = json.loads(raw[4:4 + json_len].decode("utf-8"))
-    pcm_len = len(raw) - 4 - json_len
-    await asyncio.sleep(0.08)
-    hint = opts.get("mockText") or f"transcribed {pcm_len} bytes via t3 audio.cpp"
-    return web.json_response({"text": hint})
-
-
-async def handle_t3_synth_stream(request: web.Request) -> web.Response:
-    if not is_authed(request):
-        return web.json_response({"error": "unauthorized"}, status=401)
-    body = await request.json()
-    text = body.get("text", "")
-    dur = max(0.4, min(4.0, len(text) * 0.04))
-    wav = make_sine_wav(dur, 24000, 392.0)
-    tok = f"syn-{uuid.uuid4().hex[:10]}"
-    STATE.synthesis_tokens[tok] = wav
-    await asyncio.sleep(0.06)
-    return web.json_response({"token": tok})
-
-
-async def handle_t3_synth_audio(request: web.Request) -> web.Response:
-    tok = request.query.get("token", "")
-    wav = STATE.synthesis_tokens.pop(tok, None)
-    if wav is None:
-        return web.json_response({"error": "invalid token"}, status=404)
-    return web.Response(body=wav, content_type="audio/wav")
-
-
-# --- OpenCode Second AgentBackend Mock ---
-async def handle_opencode_sessions(request: web.Request) -> web.Response:
-    if request.method == "POST":
-        body = await request.json()
-        s = {"id": f"oc-{uuid.uuid4().hex[:6]}", "project": body.get("project", "web-app"), "title": body.get("title", "OpenCode task"), "status": "running"}
-        STATE.opencode_sessions.append(s)
-        return web.json_response(s, status=201)
-    return web.json_response({"sessions": STATE.opencode_sessions})
-
-
-# --- Simulated Cloud Voice & Brain Endpoints (EXPLICITLY TAGGED simulated_cloud) ---
-def _route_tool_calls(user_text: str) -> tuple[str, list[dict[str, Any]]]:
-    low = user_text.lower()
-    calls: list[dict[str, Any]] = []
-    if "rate limit" in low or ("start" in low and "api" in low):
-        calls.append({"name": "get_thread_status", "arguments": {"query": "auth fix"}})
-        calls.append({"name": "launch_thread", "arguments": {"project": "api-server", "title": "Fix rate limiter", "message": "Fix the rate limiter in api-server", "worktree": True}})
-        reply = "Auth refresh in web-app passed all twenty four tests. I started a new worktree thread in api-server to fix the rate limiter."
-    elif "frontend" in low or "safari" in low or "button" in low:
-        calls.append({"name": "send_message", "arguments": {"threadId": "thr-frontend", "message": user_text, "mode": "queue"}})
-        reply = "Sent that to Frontend UI in web-app to rerun the button tests and check mobile Safari."
-    elif "approve once" in low or "allow once" in low:
-        calls.append({"name": "respond_approval", "arguments": {"decision": "accept"}})
-        reply = "Approved once for the pending Deploy Script command."
-    elif "yeah" in low or "okay" in low or "uh-huh" in low or "uh huh" in low:
-        reply = "Please say approve once or decline explicitly for the pending Deploy Script command."
-    elif "api failure" in low or "hold on" in low or "stop talking" in low:
-        calls.append({"name": "get_thread_status", "arguments": {"query": "api-server"}})
-        reply = "The API auth middleware hit a rate limit test timeout on port 8080."
-    elif "list thread" in low or "what thread" in low or "have access to" in low:
-        calls.append({"name": "list_threads", "arguments": {}})
-        reply = ""
-    elif "auth" in low:
-        reply = "Do you mean Auth Refresh in web-app, or Auth Middleware in api-server?"
-    else:
-        reply = "Got it. I checked your active threads and nothing else needs attention right now."
-    return reply, calls
-
-
-async def handle_cloud_groq_chat(request: web.Request) -> web.Response:
-    """OpenAI/Groq chat completions simulator with schema check & realistic ~260ms latency."""
-    body = await request.json()
-    messages = body.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return web.json_response({"error": "messages array required"}, status=400)
-    last_user = ""
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            last_user = str(m.get("content", ""))
-            break
-    if "User said:" in last_user:
-        last_user = last_user.split("User said:", 1)[1].strip()
-    elif "\nUser:" in last_user:
-        last_user = last_user.split("\nUser:", 1)[1].strip()
-    await asyncio.sleep(0.26)  # realistic Groq TTFB + short generation
-    reply, calls = _route_tool_calls(last_user)
-    prompt_chars = sum(len(json.dumps(m)) for m in messages) + len(json.dumps(body.get("tools", [])))
-    p_toks = max(120, prompt_chars // 4)
-    c_toks = max(20, len(reply) // 4 + len(calls) * 24)
-    STATE.cloud_usage["groq_requests"] += 1
-    STATE.cloud_usage["groq_prompt_tokens"] += p_toks
-    STATE.cloud_usage["groq_completion_tokens"] += c_toks
-    tool_calls_out = [
-        {"id": f"call_{i}", "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
-        for i, c in enumerate(calls)
-    ]
-    return web.json_response({
-        "id": f"chatcmpl-sim-{uuid.uuid4().hex[:8]}",
-        "model": body.get("model", "openai/gpt-oss-20b"),
-        "simulated_cloud": True,
-        "choices": [{
-            "index": 0,
-            "finish_reason": "tool_calls" if tool_calls_out else "stop",
-            "message": {"role": "assistant", "content": reply, "tool_calls": tool_calls_out},
-        }],
-        "usage": {"prompt_tokens": p_toks, "completion_tokens": c_toks, "total_tokens": p_toks + c_toks},
-    })
-
-
-async def handle_cloud_deepgram_stt(request: web.Request) -> web.Response:
-    """Deepgram-style STT simulator (counts real audio seconds uploaded)."""
-    body = await request.read()
-    sr = int(request.query.get("sample_rate", "16000"))
-    # Assume PCM16 if raw, else subtract WAV header
-    pcm_bytes = max(0, len(body) - (44 if body[:4] == b"RIFF" else 0))
-    audio_sec = pcm_bytes / (sr * 2)
-    STATE.cloud_usage["deepgram_audio_in_sec"] += audio_sec
-    STATE.cloud_usage["estimated_cost_usd"] += (audio_sec / 60.0) * RATES["deepgram_nova_per_min"]
-    await asyncio.sleep(0.22)
-    text = request.headers.get("X-Sim-Transcript") or "check the auth thread"
-    return web.json_response({
-        "simulated_cloud": True,
-        "audio_seconds": round(audio_sec, 3),
-        "metadata": {"duration": round(audio_sec, 3)},
-        "results": {"channels": [{"alternatives": [{"transcript": text, "confidence": 0.97}]}]},
-    })
-
-
-async def handle_cloud_groq_stt(request: web.Request) -> web.Response:
-    """Groq Whisper multipart STT simulator."""
-    reader = await request.multipart()
-    audio_bytes = b""
-    while True:
-        part = await reader.next()
-        if part is None:
-            break
-        if part.name == "file":
-            audio_bytes = await part.read()
-    pcm_bytes = max(0, len(audio_bytes) - (44 if audio_bytes[:4] == b"RIFF" else 0))
-    audio_sec = pcm_bytes / (16000 * 2)
-    billed_sec = max(10.0, audio_sec)
-    STATE.cloud_usage["deepgram_audio_in_sec"] += audio_sec
-    STATE.cloud_usage["estimated_cost_usd"] += (billed_sec / 3600.0) * 0.04
-    await asyncio.sleep(0.18)
-    text = request.headers.get("X-Sim-Transcript") or "check the auth thread"
-    return web.json_response({
-        "simulated_cloud": True,
-        "duration": round(audio_sec, 3),
-        "text": text,
-    })
-
-
-async def handle_cloud_opencode_go_stt(request: web.Request) -> web.Response:
-    """OpenCode Go mimo-v2.6-flash multimodal audio STT simulator."""
-    body = await request.json()
-    msgs = body.get("messages") or []
-    if not msgs:
-        return web.json_response({"error": "messages required"}, status=400)
-    await asyncio.sleep(0.20)
-    text = request.headers.get("X-Sim-Transcript") or "check the auth thread"
-    return web.json_response({
-        "simulated_cloud": True,
-        "model": body.get("model", "mimo-v2.6-flash"),
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}}],
-    })
-
-
-async def handle_cloud_opencode_go_chat(request: web.Request) -> web.Response:
-    """OpenCode Go chat completions simulator returning content=None on tool calls (matches real API)."""
-    body = await request.json()
-    messages = body.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return web.json_response({"error": "messages array required"}, status=400)
-    last_user = ""
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            last_user = str(m.get("content", ""))
-            break
-    if "User said:" in last_user:
-        last_user = last_user.split("User said:", 1)[1].strip()
-    elif "\nUser:" in last_user:
-        last_user = last_user.split("\nUser:", 1)[1].strip()
-    await asyncio.sleep(0.22)
-    reply, calls = _route_tool_calls(last_user)
-    STATE.cloud_usage["groq_requests"] += 1
-    tool_calls_out = [
-        {"id": f"call_{i}", "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
-        for i, c in enumerate(calls)
-    ]
-    return web.json_response({
-        "id": f"chatcmpl-go-sim-{uuid.uuid4().hex[:8]}",
-        "model": body.get("model", "glm-5.3-flash"),
-        "simulated_cloud": True,
-        "choices": [{
-            "index": 0,
-            "finish_reason": "tool_calls" if tool_calls_out else "stop",
-            "message": {"role": "assistant", "content": None if tool_calls_out else reply, "tool_calls": tool_calls_out},
-        }],
-        "usage": {"prompt_tokens": 220, "completion_tokens": 35, "total_tokens": 255},
-    })
-
-
-async def handle_cloud_deepgram_tts(request: web.Request) -> web.Response:
-    body = await request.json()
-    text = body.get("text", "")
-    STATE.cloud_usage["openai_tts_chars"] += len(text)
-    STATE.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * 30.0
-    await asyncio.sleep(0.20)
-    wav = make_sine_wav(max(0.5, min(3.5, len(text) * 0.045)), 24000, 350.0)
-    return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
-
-
-async def handle_cloud_openai_tts(request: web.Request) -> web.Response:
-    body = await request.json()
-    text = body.get("input", "")
-    STATE.cloud_usage["openai_tts_chars"] += len(text)
-    STATE.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * RATES["openai_tts_per_1m_chars"]
-    await asyncio.sleep(0.24)
-    wav = make_sine_wav(max(0.5, min(3.5, len(text) * 0.045)), 16000, 330.0)
-    return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
-
-
-async def handle_cloud_openrouter_chat(request: web.Request) -> web.Response:
-    """OpenRouter chat completions simulator with usage.cost tracking."""
-    body = await request.json()
-    messages = body.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return web.json_response({"error": "messages array required"}, status=400)
-    last_user = ""
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            last_user = str(m.get("content", ""))
-            break
-    if "User said:" in last_user:
-        last_user = last_user.split("User said:", 1)[1].strip()
-    elif "\nUser:" in last_user:
-        last_user = last_user.split("\nUser:", 1)[1].strip()
-    await asyncio.sleep(0.20)
-    reply, calls = _route_tool_calls(last_user)
-    prompt_chars = sum(len(json.dumps(m)) for m in messages) + len(json.dumps(body.get("tools", [])))
-    p_toks = max(120, prompt_chars // 4)
-    c_toks = max(20, len(reply) // 4 + len(calls) * 24)
-    cost = (p_toks / 1_000_000.0) * 0.06 + (c_toks / 1_000_000.0) * 0.16
-    STATE.cloud_usage["groq_requests"] += 1
-    STATE.cloud_usage["groq_prompt_tokens"] += p_toks
-    STATE.cloud_usage["groq_completion_tokens"] += c_toks
-    STATE.cloud_usage["estimated_cost_usd"] += cost
-    tool_calls_out = [
-        {"id": f"call_{i}", "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
-        for i, c in enumerate(calls)
-    ]
-    return web.json_response({
-        "id": f"chatcmpl-or-sim-{uuid.uuid4().hex[:8]}",
-        "model": body.get("model", "deepseek/deepseek-v4.1-flash-1214"),
-        "simulated_cloud": True,
-        "choices": [{
-            "index": 0,
-            "finish_reason": "tool_calls" if tool_calls_out else "stop",
-            "message": {"role": "assistant", "content": reply, "tool_calls": tool_calls_out},
-        }],
-        "usage": {
-            "prompt_tokens": p_toks,
-            "completion_tokens": c_toks,
-            "total_tokens": p_toks + c_toks,
-            "cost": round(cost, 8),
-        },
-    })
-
-
-async def handle_cloud_openrouter_speech(request: web.Request) -> web.Response:
-    """OpenRouter /audio/speech simulator (returns 24 kHz WAV or raw PCM16 when response_format=='pcm')."""
-    body = await request.json()
-    text = body.get("input", "")
-    fmt = body.get("response_format", "wav")
-    STATE.cloud_usage["openai_tts_chars"] += len(text)
-    STATE.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * RATES["openai_tts_per_1m_chars"]
-    await asyncio.sleep(0.18)
-    wav = make_sine_wav(max(0.5, min(3.5, len(text) * 0.045)), 24000, 340.0)
-    if fmt == "pcm":
-        return web.Response(body=wav[44:], content_type="application/octet-stream", headers={"X-Simulated-Cloud": "true"})
-    return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
-
-
-async def handle_cloud_gemini_live_ws(request: web.WebSocketResponse) -> web.WebSocketResponse:
-    """Gemini Live BidiGenerateContent WS simulator supporting both v1beta audio+activityEnd and text."""
-    ws = web.WebSocketResponse(heartbeat=20.0)
-    await ws.prepare(request)
-    STATE.cloud_usage["gemini_ws_sessions"] += 1
-    pcm_in_bytes = 0
-    try:
+    async def cloud_deepgram_tts_ws(req: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=20.0)
+        await ws.prepare(req)
+        sr = int(req.query.get("sample_rate", "48000"))
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 continue
             data = json.loads(msg.data)
-            if "setup" in data:
-                await ws.send_json({"setupComplete": {}, "simulated_cloud": True})
-                continue
-            if "toolResponse" in data:
-                await ws.send_json({"serverContent": {"turnComplete": True}})
-                continue
-            if "realtimeInput" in data:
-                ri = data["realtimeInput"]
-                if "audio" in ri:
-                    pcm_in_bytes += len(base64.b64decode(ri["audio"].get("data", "")))
-                for ch in ri.get("mediaChunks", []):
-                    pcm_in_bytes += len(base64.b64decode(ch.get("data", "")))
-                if "activityEnd" in ri or ri.get("audioStreamEnd"):
-                    in_sec = pcm_in_bytes / (16000 * 2)
-                    pcm_in_bytes = 0
-                    await asyncio.sleep(0.30)
-                    user_text = ri.get("simTranscript") or request.headers.get("X-Sim-Transcript") or ""
-                    reply, calls = _route_tool_calls(user_text)
-                    out_sec = max(1.0, len(reply) * 0.055)
-                    STATE.cloud_usage["gemini_audio_in_sec"] += in_sec
-                    STATE.cloud_usage["gemini_audio_out_sec"] += out_sec
-                    wav = make_sine_wav(min(3.5, out_sec), 24000, 440.0)
-                    payload: dict[str, Any] = {
-                        "simulated_cloud": True,
-                        "serverContent": {
-                            "modelTurn": {
-                                "parts": [
-                                    {"text": reply},
-                                    {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav).decode("ascii")}},
-                                ]
-                            },
-                            "turnComplete": not bool(calls),
-                        },
-                    }
-                    if calls:
-                        payload["toolCall"] = {"functionCalls": [{"id": f"fc_{i}", "name": c["name"], "args": c["arguments"]} for i, c in enumerate(calls)]}
-                    await ws.send_json(payload)
-                continue
-            if "clientContent" in data:
-                turns = data["clientContent"].get("turns", [])
-                user_text = ""
-                for t in turns:
-                    for p in t.get("parts", []):
-                        if "text" in p:
-                            user_text += p["text"]
-                in_sec = pcm_in_bytes / (16000 * 2)
-                pcm_in_bytes = 0
-                await asyncio.sleep(0.35)  # realistic Gemini Live TTFB
-                reply, calls = _route_tool_calls(user_text)
-                out_sec = max(1.0, len(reply) * 0.055)
-                in_toks = in_sec * RATES["audio_tokens_per_sec"]
-                out_toks = out_sec * RATES["audio_tokens_per_sec"]
-                STATE.cloud_usage["gemini_audio_in_sec"] += in_sec
-                STATE.cloud_usage["gemini_audio_out_sec"] += out_sec
-                STATE.cloud_usage["gemini_text_in_tokens"] += max(100, len(user_text) // 4)
-                STATE.cloud_usage["gemini_text_out_tokens"] += max(15, len(reply) // 4)
-                STATE.cloud_usage["estimated_cost_usd"] += (
-                    (in_toks / 1_000_000.0) * RATES["gemini_live_audio_in_per_1m"]
-                    + (out_toks / 1_000_000.0) * RATES["gemini_live_audio_out_per_1m"]
-                )
-                wav = make_sine_wav(min(3.5, out_sec), 24000, 440.0)
-                await ws.send_json({
-                    "simulated_cloud": True,
-                    "toolCall": {"functionCalls": [{"id": f"fc_{i}", "name": c["name"], "args": c["arguments"]} for i, c in enumerate(calls)]} if calls else None,
-                    "serverContent": {
-                        "modelTurn": {
-                            "parts": [
-                                {"text": reply},
-                                {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav).decode("ascii")}},
-                            ]
-                        },
-                        "turnComplete": True,
-                    },
-                })
-    finally:
-        pass
-    return ws
+            if data.get("type") == "Speak":
+                text = data.get("text", "")
+                state.cloud_usage["tts_chars"] += len(text)
+                state.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * 30.0
+                pcm = make_sine_pcm16(max(0.4, min(2.5, len(text) * 0.03)), sr, 350.0)
+                chunk_size = 4800
+                for off in range(0, len(pcm), chunk_size):
+                    await ws.send_bytes(pcm[off:off + chunk_size])
+                    await asyncio.sleep(0.005)
+            elif data.get("type") == "Flush":
+                await ws.send_json({"type": "Flushed"})
+            elif data.get("type") == "Close":
+                break
+        await ws.close()
+        return ws
 
+    async def cloud_inworld_tts_ws(req: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=20.0)
+        await ws.prepare(req)
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            if data.get("type") == "speak":
+                text = data.get("text", "")
+                state.cloud_usage["tts_chars"] += len(text)
+                state.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * RATES["inworld_tts_per_1m_chars"]
+                pcm = make_sine_pcm16(max(0.4, min(2.5, len(text) * 0.03)), 24000, 370.0)
+                chunk_size = 4800
+                for off in range(0, len(pcm), chunk_size):
+                    await ws.send_bytes(pcm[off:off + chunk_size])
+                    await asyncio.sleep(0.005)
+                await ws.send_json({"type": "flushed", "done": True})
+                break
+        await ws.close()
+        return ws
 
-def create_app() -> web.Application:
-    app = web.Application(client_max_size=16 * 1024 * 1024)
-    app.router.add_post("/api/auth/websocket-ticket/rpc", handle_ws_ticket)
-    app.router.add_post("/api/auth/websocket-ticket", handle_ws_ticket)
-    app.router.add_get("/ws", handle_ws)
-    app.router.add_post("/sim/reset", handle_reset)
-    app.router.add_get("/sim/state", handle_state)
-    app.router.add_post("/sim/trigger", handle_trigger)
-    app.router.add_get("/sim/t3cli/threads", handle_t3cli_list)
-    app.router.add_post("/sim/t3cli/start", handle_t3cli_start)
-    app.router.add_post("/sim/t3cli/send", handle_t3cli_send)
-    app.router.add_get("/api/voice/status", handle_t3_voice_status)
-    app.router.add_post("/api/voice/transcribe", handle_t3_voice_transcribe)
-    app.router.add_post("/api/voice/synthesis/local/stream", handle_t3_synth_stream)
-    app.router.add_get("/api/voice/synthesis/audio", handle_t3_synth_audio)
-    app.router.add_get("/opencode/sessions", handle_opencode_sessions)
-    app.router.add_post("/opencode/sessions", handle_opencode_sessions)
-    app.router.add_post("/cloud-sim/groq/chat", handle_cloud_groq_chat)
-    app.router.add_post("/cloud-sim/groq/stt", handle_cloud_groq_stt)
-    app.router.add_post("/cloud-sim/opencode-go/stt", handle_cloud_opencode_go_stt)
-    app.router.add_post("/cloud-sim/opencode-go/chat", handle_cloud_opencode_go_chat)
-    app.router.add_post("/cloud-sim/deepgram-stt", handle_cloud_deepgram_stt)
-    app.router.add_post("/cloud-sim/deepgram-tts", handle_cloud_deepgram_tts)
-    app.router.add_post("/cloud-sim/openai-tts", handle_cloud_openai_tts)
-    app.router.add_post("/cloud-sim/openrouter/chat/completions", handle_cloud_openrouter_chat)
-    app.router.add_post("/cloud-sim/openrouter/audio/transcriptions", handle_cloud_groq_stt)
-    app.router.add_post("/cloud-sim/openrouter/audio/speech", handle_cloud_openrouter_speech)
-    app.router.add_get("/cloud-sim/gemini-live", handle_cloud_gemini_live_ws)
+    async def cloud_openai_tts(req: web.Request) -> web.Response:
+        body = await req.json()
+        text = body.get("input", "")
+        state.cloud_usage["tts_chars"] += len(text)
+        state.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * RATES["openai_tts_per_1m_chars"]
+        await asyncio.sleep(0.05)
+        wav = make_sine_wav(max(0.5, min(3.5, len(text) * 0.04)), 24000, 330.0)
+        return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
+
+    async def cloud_openrouter_speech(req: web.Request) -> web.Response:
+        body = await req.json()
+        text = body.get("input", "")
+        fmt = body.get("response_format", "wav")
+        state.cloud_usage["tts_chars"] += len(text)
+        state.cloud_usage["estimated_cost_usd"] += (len(text) / 1_000_000.0) * RATES["openai_tts_per_1m_chars"]
+        await asyncio.sleep(0.05)
+        wav = make_sine_wav(max(0.5, min(3.5, len(text) * 0.04)), 24000, 340.0)
+        if fmt == "pcm":
+            return web.Response(body=wav[44:], content_type="application/octet-stream", headers={"X-Simulated-Cloud": "true"})
+        return web.Response(body=wav, content_type="audio/wav", headers={"X-Simulated-Cloud": "true"})
+
+    # --- Control API ---
+    async def sim_reset(_: web.Request) -> web.Response:
+        state.reset()
+        return web.json_response({"ok": True})
+
+    async def sim_config(req: web.Request) -> web.Response:
+        body = await req.json()
+        state.config.update(body)
+        return web.json_response({"ok": True, "config": state.config})
+
+    async def sim_trigger(req: web.Request) -> web.Response:
+        body = await req.json()
+        ev = str(body.get("event", ""))
+        if ev in ("approval", "approval_fresh"):
+            state.approval_seq += 1
+            rr_id = str(body.get("requestId") or f"req-cmd-{state.approval_seq}")
+            tid = str(body.get("threadId") or "thr-deploy")
+            cmd_text = str(body.get("command") or "rm -rf dist && pnpm build")
+            ts = now_iso()
+            pr_min = {"id": rr_id, "kind": "command", "createdAt": ts, "blocking": True}
+            state.threads[tid]["pendingRuntimeRequest"] = pr_min
+            state.threads[tid]["status"] = "waiting"
+            state.thread_runtime_requests[tid] = [pr_min]
+            state.thread_turn_items[tid] = [
+                {
+                    "id": f"ti-appr-{state.approval_seq}",
+                    "type": "approval_request",
+                    "requestId": rr_id,
+                    "requestKind": "command",
+                    "prompt": cmd_text,
+                    "reason": "Clean build artifacts and verify bundle.",
+                    "options": ["accept", "acceptForSession", "acceptAlways", "decline"],
+                }
+            ]
+            seq = state.next_seq()
+            await state.enqueue_shell({
+                "kind": "thread.updated",
+                "sequence": seq,
+                "location": "active",
+                "thread": state.shell_thread(tid),
+            })
+            return web.json_response({"ok": True, "requestId": rr_id, "threadId": tid})
+
+        if ev == "question":
+            tid = str(body.get("threadId") or "thr-api-auth")
+            rr_id = str(body.get("requestId") or "req-q-1")
+            ts = now_iso()
+            pr_min = {"id": rr_id, "kind": "user_input", "createdAt": ts, "blocking": True}
+            state.threads[tid]["pendingRuntimeRequest"] = pr_min
+            state.threads[tid]["status"] = "waiting"
+            state.thread_runtime_requests[tid] = [pr_min]
+            seq = state.next_seq()
+            await state.enqueue_shell({
+                "kind": "thread.updated",
+                "sequence": seq,
+                "location": "active",
+                "thread": state.shell_thread(tid),
+            })
+            return web.json_response({"ok": True, "requestId": rr_id, "threadId": tid})
+
+        if ev == "burst_complete":
+            async def emit_burst() -> None:
+                specs = [
+                    ("thr-frontend", "completed", "Frontend tests passed and Safari layout fixed.", None),
+                    ("thr-api-auth", "failed", "Rate limit integration test timed out on port 8080.", "Rate limit integration test timed out on port 8080."),
+                    ("thr-docs", "completed", "Docs API guide links verified and PR ready.", None),
+                ]
+                for idx, (tid, status, txt, err) in enumerate(specs):
+                    if idx > 0:
+                        await asyncio.sleep(0.2)
+                    if tid in state.threads:
+                        state.threads[tid]["status"] = status
+                        state.threads[tid]["lastError"] = err
+                        state.threads[tid]["latestVisibleMessage"] = {
+                            "id": f"msg-burst-{idx}-{state.seq}",
+                            "role": "assistant",
+                            "text": txt,
+                            "updatedAt": now_iso(),
+                        }
+                        seq = state.next_seq()
+                        await state.enqueue_shell({
+                            "kind": "thread.updated",
+                            "sequence": seq,
+                            "location": "active",
+                            "thread": state.shell_thread(tid),
+                        })
+
+            asyncio.create_task(emit_burst())
+            return web.json_response({"ok": True, "scheduled": 3})
+
+        if ev == "snapshot_required":
+            await state.enqueue_shell({"kind": "snapshot-required"})
+            return web.json_response({"ok": True})
+
+        return web.json_response({"error": f"unknown event {ev}"}, status=400)
+
+    async def sim_state(_: web.Request) -> web.Response:
+        return web.json_response({
+            "config": state.config,
+            "projects": state.projects,
+            "threads": [state.shell_thread(tid) for tid in state.threads],
+            "coordinator_threads_created": state.coordinator_threads_created,
+            "orphan_coordinator_threads": max(0, len(set(state.coordinator_threads_created)) - 1),
+            "launched_threads": state.launched_threads,
+            "commands_log": state.commands_log,
+            "runtime_responses": state.runtime_responses,
+            "hydrated_projections": state.hydrated_projections,
+            "ack_counts": state.ack_counts,
+            "missing_ack_waits": state.missing_ack_waits,
+            "interrupt_counts": state.interrupt_counts,
+            "steer_counts": state.steer_counts,
+            "protocol_violations": state.protocol_violations,
+            "cloud_usage": state.cloud_usage,
+        })
+
+    app.add_routes([
+        web.post("/api/auth/websocket-ticket/rpc", ws_ticket),
+        web.post("/api/auth/websocket-ticket", ws_ticket),
+        web.get("/ws", ws_handler),
+        web.get("/api/voice/status", t3_voice_status),
+        web.post("/api/voice/transcribe", t3_voice_transcribe),
+        web.post("/api/voice/synthesis/local/stream", t3_synth_stream),
+        web.get("/api/voice/synthesis/audio", t3_synth_audio),
+        web.post("/cloud-sim/deepgram-stt", cloud_deepgram_stt),
+        web.post("/cloud-sim/deepgram-tts", cloud_deepgram_tts),
+        web.get("/cloud-sim/deepgram/v1/speak", cloud_deepgram_tts_ws),
+        web.get("/cloud-sim/inworld/tts/ws", cloud_inworld_tts_ws),
+        web.post("/cloud-sim/groq/stt", cloud_groq_stt),
+        web.post("/cloud-sim/opencode-go/stt", cloud_opencode_go_stt),
+        web.post("/cloud-sim/openrouter/audio/transcriptions", cloud_groq_stt),
+        web.post("/cloud-sim/openrouter/audio/speech", cloud_openrouter_speech),
+        web.post("/cloud-sim/openai-tts", cloud_openai_tts),
+        web.post("/sim/reset", sim_reset),
+        web.post("/sim/config", sim_config),
+        web.post("/sim/trigger", sim_trigger),
+        web.get("/sim/state", sim_state),
+    ])
     return app
 
 
@@ -916,8 +1435,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18770)
+    parser.add_argument("--no-strict-ack", action="store_true")
     args = parser.parse_args()
-    web.run_app(create_app(), host=args.host, port=args.port, print=lambda s: print(s, flush=True))
+    web.run_app(
+        create_app(strict_ack=not args.no_strict_ack),
+        host=args.host,
+        port=args.port,
+        print=lambda s: print(s, flush=True),
+    )
 
 
 if __name__ == "__main__":

@@ -1,7 +1,6 @@
 mod assets;
 mod audio;
 mod backend;
-mod brain;
 mod cli;
 mod config;
 mod registry;
@@ -13,14 +12,13 @@ mod transport;
 mod voice_loop;
 
 use anyhow::{Context, Result, bail};
-use backend::{ShellEvent, t3code::T3CodeDualBackend};
-use brain::VoiceBrain;
+use backend::{
+    ConversationBackend,
+    t3code::{T3CoordinatorBackend, T3CoordinatorConfig, probe_ws_handshake},
+};
 use clap::Parser;
 use cli::{Cli, Commands};
-use config::{
-    AppConfig, CliOverrides, brain_api_key_env, resolve_secret, stt_api_key_env, tts_api_key_env,
-};
-use registry::SessionRegistry;
+use config::{AppConfig, CliOverrides, resolve_secret, stt_api_key_env, tts_api_key_env};
 use serde_json::json;
 use sim::{AssetPaths, SimRunArgs, run_sim};
 use speech::{
@@ -51,20 +49,15 @@ fn run_init(path: &Path, preset: &str, force: bool) -> Result<()> {
         );
     }
     let body = match preset {
-        "featherweight-cloud" => include_str!("../configs/featherweight-cloud.example.json"),
-        "hybrid-openrouter" => include_str!("../configs/hybrid-openrouter.example.json"),
+        "local" | "local-pocket" => include_str!("../configs/local-pocket.example.json"),
         "local-phonon" => include_str!("../configs/local-phonon.example.json"),
-        "local-pocket" => include_str!("../configs/local-pocket.example.json"),
-        "gemini-live" => include_str!("../configs/gemini-live.example.json"),
-        "local" | "local-lightweight" => include_str!("../configs/local.example.json"),
-        "local-smart" => include_str!("../configs/local-smart.example.json"),
-        "hybrid" | "hybrid-groq" => include_str!("../configs/hybrid.example.json"),
-        "hybrid-opencode-go" => include_str!("../configs/hybrid-opencode-go.example.json"),
         "hybrid-deepgram" => include_str!("../configs/hybrid-deepgram.example.json"),
-        "cloud" => include_str!("../configs/cloud.example.json"),
+        "featherweight-cloud" | "cloud" => {
+            include_str!("../configs/featherweight-cloud.example.json")
+        }
         "t3-audio-cpp" => include_str!("../configs/t3-audio-cpp.example.json"),
         other => bail!(
-            "Unknown preset '{other}': expected featherweight-cloud|hybrid-openrouter|hybrid-opencode-go|local-phonon|local-pocket|gemini-live|local|local-smart|hybrid|hybrid-deepgram|cloud|t3-audio-cpp"
+            "Unknown preset '{other}': expected local-pocket|local-phonon|hybrid-deepgram|featherweight-cloud|t3-audio-cpp"
         ),
     };
     if let Some(parent) = path.parent()
@@ -84,18 +77,7 @@ async fn run_doctor(
     t3_url_override: Option<&str>,
     as_json: bool,
 ) -> Result<()> {
-    let cfg = AppConfig::load(
-        config,
-        CliOverrides {
-            speech_mode: None,
-            brain_mode: None,
-            speech_backend: None,
-            device: None,
-            cloud_base_url: None,
-            coalesce_ms: None,
-            sim_port: None,
-        },
-    )?;
+    let cfg = AppConfig::load(config, CliOverrides::default())?;
     let secrets = cfg.secrets_map()?;
 
     let ort_ok = assets.lib_dir.join(ort_dylib_filename()).is_file();
@@ -128,15 +110,33 @@ async fn run_doctor(
             .join("phonon-31m-en/model.q8.gguf")
             .is_file();
 
+    let t3_backend_cfg = cfg.backends.iter().find(|b| b.id == "t3code");
     let t3_url = t3_url_override
         .map(String::from)
+        .or_else(|| t3_backend_cfg.map(|b| b.url.clone()))
         .unwrap_or_else(|| cfg.speech.t3_voice_url.clone());
-    let t3_probe = match T3AudioCppAdapter::new(t3_url.clone(), None)
+    let t3_token = t3_backend_cfg.and_then(|b| {
+        resolve_secret(
+            b.token_env.as_deref().unwrap_or("PACE_T3_TOKEN"),
+            b.token.as_deref(),
+            &secrets,
+        )
+    });
+
+    let t3_ws_probe = match probe_ws_handshake(&t3_url, t3_token.as_deref()).await {
+        Ok(()) => json!({ "reachable": true, "url": t3_url }),
+        Err(e) => json!({ "reachable": false, "url": t3_url, "error": e.to_string() }),
+    };
+
+    let t3_voice_url = t3_url_override
+        .map(String::from)
+        .unwrap_or_else(|| cfg.speech.t3_voice_url.clone());
+    let t3_probe = match T3AudioCppAdapter::new(t3_voice_url.clone(), t3_token.clone())
         .probe_status()
         .await
     {
-        Ok((status, _)) => json!({ "reachable": true, "url": t3_url, "http_status": status }),
-        Err(e) => json!({ "reachable": false, "url": t3_url, "error": e.to_string() }),
+        Ok((status, _)) => json!({ "reachable": true, "url": t3_voice_url, "http_status": status }),
+        Err(e) => json!({ "reachable": false, "url": t3_voice_url, "error": e.to_string() }),
     };
 
     let has_env = |k: &str| resolve_secret(k, None, &secrets).is_some();
@@ -161,7 +161,15 @@ async fn run_doctor(
         "cpu_avx2": avx2_ok,
         "speech_mode": cfg.effective_speech_mode(),
         "speech_backend_label": cfg.speech_backend_label(),
-        "brain_backend_label": cfg.brain_backend_label(),
+        "coordinator": {
+            "title": cfg.coordinator.title,
+            "thread_id": cfg.coordinator.thread_id,
+            "project_id": cfg.coordinator.project_id,
+            "state_file": cfg.effective_coordinator_state_file(),
+            "approval_policy": cfg.approval_policy.to_string(),
+            "ack_policy": cfg.ack_policy.to_string(),
+            "t3_ws_probe": t3_ws_probe
+        },
         "assets": {
             "models_dir": assets.models_dir,
             "bin_dir": assets.bin_dir,
@@ -179,14 +187,11 @@ async fn run_doctor(
             "phonon_31m": phonon_ok
         },
         "secrets_present": {
-            "OPENCODE_API_KEY": has_env("OPENCODE_API_KEY"),
-            "OPENROUTER_API_KEY": has_env("OPENROUTER_API_KEY"),
-            "GROQ_API_KEY": has_env("GROQ_API_KEY"),
             "DEEPGRAM_API_KEY": has_env("DEEPGRAM_API_KEY"),
             "INWORLD_API_KEY": has_env("INWORLD_API_KEY"),
+            "GROQ_API_KEY": has_env("GROQ_API_KEY"),
             "OPENAI_API_KEY": has_env("OPENAI_API_KEY"),
             "FISH_API_KEY": has_env("FISH_API_KEY"),
-            "GEMINI_API_KEY": has_env("GEMINI_API_KEY"),
             "MISTRAL_API_KEY": has_env("MISTRAL_API_KEY"),
             "DISCORD_BOT_TOKEN": discord_tok_ok,
             "PACE_T3_TOKEN": has_env("PACE_T3_TOKEN"),
@@ -205,10 +210,12 @@ async fn run_doctor(
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "PACE {} | speech={} | brain={} | local_assets={}/{}/{} | sip_pw={} | discord_dave={}",
+            "PACE {} | speech={} | coordinator={} (approval={}, ack={}) | local_assets={}/{}/{} | sip_pw={} | discord_dave={}",
             env!("CARGO_PKG_VERSION"),
             cfg.effective_speech_mode(),
-            cfg.brain_backend_label(),
+            cfg.coordinator.title,
+            cfg.approval_policy,
+            cfg.ack_policy,
             if ort_ok { "ort" } else { "missing-ort" },
             if silero_ok && turn_ok && (moonshine_v2_ok || parakeet_ok || cohere_ok || moonshine_ok)
             {
@@ -233,13 +240,7 @@ async fn init_voice_pipeline(
     assets: &AssetPaths,
     secrets: &std::collections::HashMap<String, String>,
     verbose: bool,
-) -> Result<(
-    VoicePipelineDeps,
-    Arc<Mutex<SessionRegistry>>,
-    Arc<T3CodeDualBackend>,
-    tokio::task::JoinHandle<()>,
-    String,
-)> {
+) -> Result<(VoicePipelineDeps, Arc<dyn ConversationBackend>, String)> {
     let ort_lib = assets.lib_dir.join(ort_dylib_filename());
     let ort_dev = init_ort(&ort_lib, cfg.requested_device())
         .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
@@ -261,33 +262,24 @@ async fn init_voice_pipeline(
         t3_cfg.token.as_deref(),
         secrets,
     );
-    let t3_backend = T3CodeDualBackend::new(
-        t3_cfg.url.clone(),
-        t3_token.clone(),
-        t3_cfg.cli_path.clone(),
-    );
-    t3_backend.connect_ws().await.with_context(|| {
+    let t3_backend = T3CoordinatorBackend::new(T3CoordinatorConfig {
+        server_url: t3_cfg.url.clone(),
+        token: t3_token.clone(),
+        explicit_thread_id: cfg.coordinator.thread_id.clone(),
+        explicit_project_id: cfg.coordinator.project_id.clone(),
+        coordinator_title: cfg.coordinator.title.clone(),
+        state_file: cfg.effective_coordinator_state_file(),
+        model_selection: cfg.coordinator.model_selection.clone(),
+        coalesce_ms: cfg.effective_coalesce_ms(),
+        verbose,
+    });
+    t3_backend.connect().await.with_context(|| {
         format!(
             "Failed to connect to T3 Code backend at {} (set PACE_T3_TOKEN if required)",
             t3_cfg.url
         )
     })?;
-    let mut ev_rx = t3_backend.subscribe_events();
-    let (projects, threads) = t3_backend.subscribe_shell().await?;
-    let registry = Arc::new(Mutex::new(SessionRegistry::new(
-        cfg.effective_coalesce_ms(),
-    )));
-    registry
-        .lock()
-        .await
-        .apply_event(ShellEvent::Snapshot { projects, threads });
-
-    let reg_ev = registry.clone();
-    let ev_task = tokio::spawn(async move {
-        while let Ok(ev) = ev_rx.recv().await {
-            reg_ev.lock().await.apply_event(ev);
-        }
-    });
+    let backend: Arc<dyn ConversationBackend> = t3_backend;
 
     let shared_t3_audio = if cfg.speech.backend == "t3" {
         Some(Arc::new(T3AudioCppAdapter::new(
@@ -300,8 +292,6 @@ async fn init_voice_pipeline(
 
     let stt = if let Some(t3a) = &shared_t3_audio {
         LiveStt::T3(t3a.clone())
-    } else if cfg.uses_gemini_live_audio() {
-        LiveStt::GeminiLiveBypass
     } else if cfg.speech.stt.mode == "local" {
         LiveStt::Local(load_local_stt(
             &cfg.speech.stt.provider,
@@ -323,8 +313,6 @@ async fn init_voice_pipeline(
 
     let tts = if let Some(t3a) = &shared_t3_audio {
         LiveTts::T3(t3a.clone())
-    } else if cfg.uses_gemini_live_audio() {
-        LiveTts::GeminiLiveBypass
     } else if cfg.speech.tts.mode == "local" {
         if matches!(cfg.speech.tts.provider.as_str(), "phonon" | "phonon-31m") {
             LiveTts::LocalPhonon(PhononTtsSidecar::new(
@@ -355,46 +343,42 @@ async fn init_voice_pipeline(
         ))
     };
 
-    let brain_key = if cfg.brain.mode == "cloud" {
-        resolve_secret(brain_api_key_env(&cfg.brain.provider), None, secrets)
-    } else {
-        None
-    };
-    let brain = VoiceBrain::new(cfg.brain.clone(), cfg.cloud_base_url.clone(), brain_key);
-
     let deps = VoicePipelineDeps {
-        registry: registry.clone(),
-        backend: t3_backend.clone(),
+        backend: backend.clone(),
         vad,
         turn,
         stt: Arc::new(Mutex::new(stt)),
         tts: Arc::new(tts),
-        brain,
+        approval_policy: cfg.approval_policy,
+        ack_policy: cfg.ack_policy,
         probe_ms: cfg.speech.turn.probe_ms,
         fast_commit_ms: cfg.speech.turn.fast_commit_ms,
         walking_hold_ms: cfg.speech.turn.walking_hold_ms,
         hotwords_enabled: cfg.speech.stt.hotwords_enabled.unwrap_or(true),
         verbose,
     };
-    Ok((deps, registry, t3_backend, ev_task, ort_dev.actual))
+    Ok((deps, backend, ort_dev.actual))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_start(
     config: Option<&Path>,
     transport_override: Option<&str>,
+    thread_id: Option<&str>,
+    project: Option<&str>,
+    approval_policy: Option<&str>,
+    ack_policy: Option<&str>,
     assets: &AssetPaths,
     verbose: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load(
         config,
         CliOverrides {
-            speech_mode: None,
-            brain_mode: None,
-            speech_backend: None,
-            device: None,
-            cloud_base_url: None,
-            coalesce_ms: None,
-            sim_port: None,
+            thread_id,
+            project,
+            approval_policy,
+            ack_policy,
+            ..Default::default()
         },
     )?;
     if let Some(t) = transport_override {
@@ -411,7 +395,7 @@ async fn run_start(
                             cfg.sip.password_env
                         )
                     })?;
-            let (deps, _reg, _backend, ev_task, actual_dev) =
+            let (deps, backend, actual_dev) =
                 init_voice_pipeline(&cfg, assets, &secrets, verbose).await?;
 
             let shutdown = CancellationToken::new();
@@ -490,12 +474,13 @@ async fn run_start(
             ));
 
             println!(
-                "PACE SIP/RTP daemon listening on {} (rtp={}:{}, advertise_ip={}, codec=PCMU/8000, speech={}, device={})",
+                "PACE SIP/RTP daemon listening on {} (rtp={}:{}, codec=PCMU/8000, speech={}, approval={}, ack={}, device={})",
                 cfg.sip.bind_addr,
                 cfg.sip.advertise_ip,
                 cfg.sip.rtp_port,
-                cfg.sip.advertise_ip,
                 cfg.speech_backend_label(),
+                cfg.approval_policy,
+                cfg.ack_policy,
                 actual_dev
             );
             let res = sip_rtp::serve_sip_daemon(
@@ -508,9 +493,9 @@ async fn run_start(
                 verbose,
             )
             .await;
-            ev_task.abort();
             bridge_task.abort();
             loop_task.abort();
+            let _ = backend.disconnect().await;
             res
         }
         "discord" => {
@@ -533,7 +518,7 @@ async fn run_start(
                         "discord.allowed_user_ids is empty; refusing to start Discord voice daemon without an owner allowlist"
                     );
                 }
-                let (deps, registry, backend, ev_task, actual_dev) =
+                let (deps, backend, actual_dev) =
                     init_voice_pipeline(&cfg, assets, &secrets, verbose).await?;
 
                 let shutdown = CancellationToken::new();
@@ -556,9 +541,10 @@ async fn run_start(
                 ));
 
                 println!(
-                    "PACE Discord Voice DAVE daemon starting (speech={}, brain={}, device={}, allowed_users={})",
+                    "PACE Discord Voice DAVE daemon starting (speech={}, approval={}, ack={}, device={}, allowed_users={})",
                     cfg.speech_backend_label(),
-                    cfg.brain_backend_label(),
+                    cfg.approval_policy,
+                    cfg.ack_policy,
                     actual_dev,
                     cfg.discord.allowed_user_ids.len()
                 );
@@ -569,13 +555,12 @@ async fn run_start(
                     in_tx,
                     turn_rx,
                     call_started_tx,
-                    registry,
-                    backend,
+                    backend.clone(),
                     verbose,
                 )
                 .await;
-                ev_task.abort();
                 loop_task.abort();
+                let _ = backend.disconnect().await;
                 res
             }
             #[cfg(not(feature = "discord-dave"))]
@@ -594,8 +579,6 @@ async fn run_start(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Explicitly install ring provider so rustls 0.23 never panics if multiple backends appear
-    // (avoids pulling aws-lc-sys C/NASM builds into portable cross-OS binaries).
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
@@ -645,6 +628,10 @@ async fn main() -> Result<()> {
         Commands::Start {
             config,
             transport,
+            thread_id,
+            project,
+            approval_policy,
+            ack_policy,
             assets_dir,
             models_dir,
             bin_dir,
@@ -659,19 +646,45 @@ async fn main() -> Result<()> {
                 None,
                 None,
             );
-            run_start(config.as_deref(), transport.as_deref(), &assets, verbose).await
+            run_start(
+                config.as_deref(),
+                transport.as_deref(),
+                thread_id.as_deref(),
+                project.as_deref(),
+                approval_policy.as_deref(),
+                ack_policy.as_deref(),
+                &assets,
+                verbose,
+            )
+            .await
         }
         Commands::Repl {
             config,
             sim_port,
             cloud_base_url,
-        } => repl::run_repl(config.as_deref(), sim_port, cloud_base_url.as_deref()).await,
+            thread_id,
+            project,
+            approval_policy,
+            ack_policy,
+        } => {
+            repl::run_repl(repl::ReplArgs {
+                config_path: config.as_deref(),
+                sim_port,
+                cloud_base_url: cloud_base_url.as_deref(),
+                thread_id: thread_id.as_deref(),
+                project: project.as_deref(),
+                approval_policy: approval_policy.as_deref(),
+                ack_policy: ack_policy.as_deref(),
+            })
+            .await
+        }
         Commands::Sim {
             sim_port,
             config,
             speech_mode,
-            brain_mode,
             speech_backend,
+            approval_policy,
+            ack_policy,
             device,
             cloud_base_url,
             coalesce_ms,
@@ -695,8 +708,9 @@ async fn main() -> Result<()> {
                 sim_port,
                 config: config.as_deref(),
                 speech_mode: speech_mode.as_deref(),
-                brain_mode: brain_mode.as_deref(),
                 speech_backend: speech_backend.as_deref(),
+                approval_policy: approval_policy.as_deref(),
+                ack_policy: ack_policy.as_deref(),
                 device: device.as_deref(),
                 cloud_base_url: cloud_base_url.as_deref(),
                 coalesce_ms,

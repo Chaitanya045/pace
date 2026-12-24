@@ -1,12 +1,11 @@
-//! Interactive 5-step `pace setup` wizard (MIT `cliclack`) plus `--non-interactive` mode.
+//! Interactive 4-step `pace setup` wizard (MIT `cliclack`) plus `--non-interactive` mode.
 
 use crate::assets::{
     assets_for_mode, default_config_path, default_data_dir, default_secrets_path,
     download_verified_asset, load_manifest_lock, save_manifest_lock, write_secrets_0600,
 };
-use crate::config::{
-    AppConfig, BackendEndpointConfig, brain_api_key_env, stt_api_key_env, tts_api_key_env,
-};
+use crate::backend::{ApprovalPolicy, t3code::ensure_coordinator_workspace};
+use crate::config::{AppConfig, BackendEndpointConfig, stt_api_key_env, tts_api_key_env};
 use crate::speech::{
     init_ort, ort_dylib_filename, tts::PocketTtsServer, turn::SmartTurnDetector, vad::SileroVad,
 };
@@ -83,7 +82,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
     let transport = if let Some(t) = args.transport {
         t.to_string()
     } else if interactive {
-        cliclack::select("Step 1/5: How will you talk to PACE from your phone?")
+        cliclack::select("Step 1/4: How will you talk to PACE from your phone?")
             .item(
                 "discord",
                 "Discord Voice (Recommended)",
@@ -101,59 +100,44 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
     };
     cfg.transport.mode = transport.clone();
 
-    // Step 2: Speech + Brain preset
+    // Step 2: Speech preset (zero brain API keys — T3 Code coordinator handles all reasoning)
     let preset = if let Some(p) = args.preset {
         p.to_string()
     } else if interactive {
-        cliclack::select("Step 2/5: Choose your Speech + Brain stack:")
+        cliclack::select("Step 2/4: Choose your Speech stack (T3 Code handles reasoning):")
             .item(
-                "featherweight-cloud",
-                "Featherweight Cloud (~75 MB RAM)",
-                "Deepgram Flux WS + OpenRouter DeepSeek v4.1 Flash + Inworld TTS-2 WS",
-            )
-            .item(
-                "hybrid-openrouter",
-                "Hybrid OpenRouter (<120 MB RAM, 1 key)",
-                "Deepgram Flux WS or OpenRouter STT + DeepSeek v4.1 Flash + OpenRouter /audio/speech",
-            )
-            .item(
-                "hybrid-opencode-go",
-                "Hybrid OpenCode Go (1 subscription key)",
-                "Moonshine v2 Small local STT + OpenCode Go deepseek-v4.1-flash-fast + Pocket wer_rl",
+                "local-pocket",
+                "100% Local Pocket wer_rl (Recommended, $0 offline)",
+                "Moonshine v2 Small INT8 STT + Pocket 100M wer_rl TTS (zero API keys)",
             )
             .item(
                 "local-phonon",
-                "Local Phonon 31M + OpenRouter (~$0.001/walk)",
-                "Moonshine v2 Small INT8 + OpenRouter DeepSeek + Phonon 31M Q8 (AVX2+FMA)",
+                "100% Local Phonon 31M ($0 offline, fast)",
+                "Moonshine v2 Small INT8 STT + Phonon 31M Q8 TTS (AVX2+FMA)",
             )
             .item(
-                "local-pocket",
-                "100% Local Pocket wer_rl ($0 offline)",
-                "Moonshine v2 Small INT8 + deterministic router + Pocket 100M wer_rl (michael)",
+                "hybrid-deepgram",
+                "Hybrid Deepgram STT + Local Pocket TTS",
+                "Deepgram Nova-3 STT (en-IN) + Local Pocket 100M wer_rl TTS",
             )
             .item(
-                "gemini-live",
-                "Gemini Live 1 Persistent S2S (~81 MB RAM)",
-                "1 WebSocket session, VAD-gated uplink, ApprovalEgressHold safety",
+                "featherweight-cloud",
+                "Featherweight Cloud Speech (~75 MB RAM)",
+                "Deepgram Nova-3 STT + Inworld TTS-2 Flash WS",
             )
             .item(
-                "hybrid-groq",
-                "Hybrid Groq (free tier)",
-                "Groq Whisper Large v3 Turbo + gpt-oss-20b + Local Pocket wer_rl",
-            )
-            .item(
-                "local-smart",
-                "100% Local Smart ($0 offline)",
-                "Parakeet TDT v2 INT8 + Ollama qwen3:1.7b + Pocket 100M wer_rl",
+                "t3-audio-cpp",
+                "T3 Audio.cpp Local Speech",
+                "Reuse T3 Code's built-in /api/voice local STT + TTS",
             )
             .interact()?
             .to_string()
     } else {
-        "hybrid-opencode-go".to_string()
+        "local-pocket".to_string()
     };
     apply_preset(&mut cfg, &preset)?;
 
-    // Step 3: Credentials & transport discovery
+    // Step 3: Transport, speech keys, and T3 Code coordinator settings
     if transport == "discord" {
         if interactive {
             cliclack::note(
@@ -265,12 +249,6 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
                 needed_keys.push(k);
             }
         }
-        if cfg.brain.mode == "cloud" {
-            let k = brain_api_key_env(&cfg.brain.provider);
-            if !needed_keys.contains(&k) {
-                needed_keys.push(k);
-            }
-        }
         if cfg.speech.tts.mode == "cloud" {
             let k = tts_api_key_env(&cfg.speech.tts.provider);
             if !needed_keys.contains(&k) {
@@ -292,48 +270,60 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
                 secrets.insert(key_name.to_string(), entered.trim().to_string());
             }
         }
+
+        let proj_in: String = cliclack::input(
+            "Step 3/4: Optional T3 Code project ID/title for PACE Voice (blank for dedicated workspace):",
+        )
+        .required(false)
+        .interact()?;
+        if !proj_in.trim().is_empty() {
+            cfg.coordinator.project_id = Some(proj_in.trim().to_string());
+        }
+
+        let appr_choice = cliclack::select("Command approval policy:")
+            .item(
+                "notify-only",
+                "Notify Only (Recommended)",
+                "Speak hydrated command aloud; approve via Discord buttons or T3 UI",
+            )
+            .item(
+                "voice-strict",
+                "Voice Strict (Hands-free walking)",
+                "Allow explicit 'approve once' / 'decline' for <=160-char hydrated commands",
+            )
+            .interact()?;
+        cfg.approval_policy = if appr_choice == "voice-strict" {
+            ApprovalPolicy::VoiceStrict
+        } else {
+            ApprovalPolicy::NotifyOnly
+        };
     }
 
-    // Step 4: Agent backend auto-detection
     let t3_ok = probe_http_ok(&http, "http://127.0.0.1:3773").await;
-    let oc_ok = probe_http_ok(&http, "http://127.0.0.1:4096/api/info").await;
-    cfg.backends = vec![
-        BackendEndpointConfig {
-            id: "t3code".to_string(),
-            url: "http://127.0.0.1:3773".to_string(),
-            token: None,
-            token_env: Some("PACE_T3_TOKEN".to_string()),
-            cli_path: None,
-        },
-        BackendEndpointConfig {
-            id: "opencode".to_string(),
-            url: "http://127.0.0.1:4096".to_string(),
-            token: None,
-            token_env: None,
-            cli_path: None,
-        },
-    ];
+    cfg.backends = vec![BackendEndpointConfig {
+        id: "t3code".to_string(),
+        url: "http://127.0.0.1:3773".to_string(),
+        token: None,
+        token_env: Some("PACE_T3_TOKEN".to_string()),
+        cli_path: None,
+    }];
+
+    // Seed dedicated ~/.local/share/pace/voice-coordinator/AGENTS.md only during `pace setup`.
+    let seeded_dir = ensure_coordinator_workspace(None).ok();
     if interactive {
-        let mut msg = format!(
-            "T3 Code (:3773): {}\nOpenCode (:4096): {}",
-            if t3_ok { "reachable" } else { "not running" },
-            if oc_ok { "reachable" } else { "not running" }
-        );
-        let has_codex = which_exists("codex");
-        let has_claude = which_exists("claude");
-        if has_codex || has_claude {
-            msg.push_str("\nDetected CLI agents on PATH: ");
-            let mut found = Vec::new();
-            if has_codex {
-                found.push("codex");
-            }
-            if has_claude {
-                found.push("claude");
-            }
-            msg.push_str(&found.join(", "));
-            msg.push_str(" (T3 Code bridges them today; native adapters planned for v0.3)");
-        }
-        cliclack::note("Step 4/5: Agent backend auto-detection", msg)?;
+        let seed_note = seeded_dir
+            .as_ref()
+            .map(|p| format!("\nCoordinator skill: {}", p.join("AGENTS.md").display()))
+            .unwrap_or_default();
+        cliclack::note(
+            "T3 Code Coordinator",
+            format!(
+                "T3 Code (:3773): {}\nApproval policy: {}{}",
+                if t3_ok { "reachable" } else { "not running" },
+                cfg.approval_policy,
+                seed_note
+            ),
+        )?;
     }
 
     if !secrets.is_empty() {
@@ -347,7 +337,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
     }
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg)?)?;
 
-    // Step 5: Asset download & live smoke checks
+    // Step 4: Asset download & live smoke checks
     if !args.skip_download {
         let specs = assets_for_mode(
             &cfg.speech.stt.mode,
@@ -384,13 +374,12 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         ))?;
     } else {
         println!(
-            "PACE setup complete: config={} transport={} speech={}/{} brain={}/{}",
+            "PACE setup complete: config={} transport={} speech={}/{} approval_policy={}",
             cfg_path.display(),
             cfg.transport.mode,
             cfg.speech.stt.mode,
             cfg.speech.stt.provider,
-            cfg.brain.mode,
-            cfg.brain.provider
+            cfg.approval_policy
         );
     }
 
@@ -402,99 +391,28 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
     cfg.speech.turn.fast_commit_ms = 600;
     cfg.speech.turn.walking_hold_ms = 1450;
     match preset {
-        "featherweight-cloud" => {
-            cfg.speech.backend = "cloud".to_string();
-            cfg.speech.stt.mode = "cloud".to_string();
-            cfg.speech.stt.provider = "deepgram".to_string();
-            cfg.speech.stt.model = Some("nova-3".to_string());
-            cfg.speech.stt.language = Some("en-IN".to_string());
-            cfg.speech.tts.mode = "cloud".to_string();
-            cfg.speech.tts.provider = "inworld-ws".to_string();
-            cfg.speech.tts.model = Some("inworld-tts-2-flash".to_string());
-            cfg.speech.tts.voice = Some("Dennis".to_string());
-            cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "openrouter".to_string();
-            cfg.brain.model = Some("deepseek/deepseek-v4.1-flash-1214".to_string());
-            cfg.brain.zdr = Some(true);
-        }
-        "hybrid-openrouter" => {
-            cfg.speech.backend = "cloud".to_string();
-            cfg.speech.stt.mode = "cloud".to_string();
-            cfg.speech.stt.provider = "openrouter".to_string();
-            cfg.speech.stt.model = Some("openai/whisper-large-v3-turbo".to_string());
-            cfg.speech.stt.language = Some("en".to_string());
-            cfg.speech.tts.mode = "cloud".to_string();
-            cfg.speech.tts.provider = "openrouter".to_string();
-            cfg.speech.tts.model = Some("inworld/inworld-tts-2-flash".to_string());
-            cfg.speech.tts.voice = Some("Dennis".to_string());
-            cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "openrouter".to_string();
-            cfg.brain.model = Some("deepseek/deepseek-v4.1-flash-1214".to_string());
-            cfg.brain.zdr = Some(true);
-        }
-        "hybrid-opencode-go" => {
-            cfg.speech.backend = "auto".to_string();
+        "local" | "local-pocket" => {
+            cfg.speech.backend = "local".to_string();
             cfg.speech.stt.mode = "local".to_string();
             cfg.speech.stt.provider = "moonshine-v2-small".to_string();
             cfg.speech.stt.model = None;
             cfg.speech.stt.language = Some("en".to_string());
             cfg.speech.tts.mode = "local".to_string();
             cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.model = None;
             cfg.speech.tts.voice = Some("michael".to_string());
             cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
-            cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "opencode-go".to_string();
-            cfg.brain.model = Some("deepseek-v4.1-flash-fast".to_string());
         }
         "local-phonon" => {
-            cfg.speech.backend = "auto".to_string();
-            cfg.speech.stt.mode = "local".to_string();
-            cfg.speech.stt.provider = "moonshine-v2-small".to_string();
-            cfg.speech.stt.language = Some("en".to_string());
-            cfg.speech.tts.mode = "local".to_string();
-            cfg.speech.tts.provider = "phonon".to_string();
-            cfg.speech.tts.voice = Some("Easton".to_string());
-            cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "openrouter".to_string();
-            cfg.brain.model = Some("deepseek/deepseek-v4.1-flash-1214".to_string());
-            cfg.brain.zdr = Some(true);
-        }
-        "local-pocket" => {
             cfg.speech.backend = "local".to_string();
             cfg.speech.stt.mode = "local".to_string();
             cfg.speech.stt.provider = "moonshine-v2-small".to_string();
+            cfg.speech.stt.model = None;
             cfg.speech.stt.language = Some("en".to_string());
             cfg.speech.tts.mode = "local".to_string();
-            cfg.speech.tts.provider = "pocket".to_string();
-            cfg.speech.tts.voice = Some("michael".to_string());
-            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
-            cfg.brain.mode = "local".to_string();
-            cfg.brain.provider = "deterministic-router".to_string();
-            cfg.brain.model = None;
-        }
-        "gemini-live" => {
-            cfg.speech.backend = "cloud".to_string();
-            cfg.speech.stt.mode = "cloud".to_string();
-            cfg.speech.stt.provider = "deepgram".to_string();
-            cfg.speech.tts.mode = "cloud".to_string();
-            cfg.speech.tts.provider = "deepgram-ws".to_string();
-            cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "gemini-live".to_string();
-            cfg.brain.model = Some("models/gemini-live-1".to_string());
-        }
-        "hybrid-groq" | "hybrid" => {
-            cfg.speech.backend = "auto".to_string();
-            cfg.speech.stt.mode = "cloud".to_string();
-            cfg.speech.stt.provider = "groq".to_string();
-            cfg.speech.stt.model = Some("whisper-large-v3-turbo".to_string());
-            cfg.speech.stt.language = Some("en".to_string());
-            cfg.speech.tts.mode = "local".to_string();
-            cfg.speech.tts.provider = "pocket".to_string();
-            cfg.speech.tts.voice = Some("michael".to_string());
-            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
-            cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "groq".to_string();
-            cfg.brain.model = Some("openai/gpt-oss-20b".to_string());
+            cfg.speech.tts.provider = "phonon".to_string();
+            cfg.speech.tts.model = None;
+            cfg.speech.tts.voice = Some("Easton".to_string());
         }
         "hybrid-deepgram" => {
             cfg.speech.backend = "auto".to_string();
@@ -504,52 +422,30 @@ pub fn apply_preset(cfg: &mut AppConfig, preset: &str) -> Result<()> {
             cfg.speech.stt.language = Some("en-IN".to_string());
             cfg.speech.tts.mode = "local".to_string();
             cfg.speech.tts.provider = "pocket".to_string();
+            cfg.speech.tts.model = None;
             cfg.speech.tts.voice = Some("michael".to_string());
             cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
-            cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "groq".to_string();
-            cfg.brain.model = Some("openai/gpt-oss-20b".to_string());
         }
-        "local-lightweight" | "local" => {
-            cfg.speech.backend = "local".to_string();
-            cfg.speech.stt.mode = "local".to_string();
-            cfg.speech.stt.provider = "parakeet-v2".to_string();
-            cfg.speech.tts.mode = "local".to_string();
-            cfg.speech.tts.provider = "pocket".to_string();
-            cfg.speech.tts.voice = Some("michael".to_string());
-            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
-            cfg.brain.mode = "local".to_string();
-            cfg.brain.provider = "deterministic-router".to_string();
-            cfg.brain.model = None;
-        }
-        "local-smart" => {
-            cfg.speech.backend = "local".to_string();
-            cfg.speech.stt.mode = "local".to_string();
-            cfg.speech.stt.provider = "parakeet-v2".to_string();
-            cfg.speech.tts.mode = "local".to_string();
-            cfg.speech.tts.provider = "pocket".to_string();
-            cfg.speech.tts.voice = Some("michael".to_string());
-            cfg.speech.pocket_language = "english_2026-10_wer_rl".to_string();
-            cfg.brain.mode = "local".to_string();
-            cfg.brain.provider = "ollama".to_string();
-            cfg.brain.model = Some("qwen3:1.7b".to_string());
-        }
-        "cloud" => {
+        "featherweight-cloud" | "cloud" => {
             cfg.speech.backend = "cloud".to_string();
             cfg.speech.stt.mode = "cloud".to_string();
             cfg.speech.stt.provider = "deepgram".to_string();
             cfg.speech.stt.model = Some("nova-3".to_string());
             cfg.speech.stt.language = Some("en-IN".to_string());
             cfg.speech.tts.mode = "cloud".to_string();
-            cfg.speech.tts.provider = "deepgram-ws".to_string();
-            cfg.speech.tts.model = Some("aura-2-arcas-en".to_string());
-            cfg.brain.mode = "cloud".to_string();
-            cfg.brain.provider = "openrouter".to_string();
-            cfg.brain.model = Some("deepseek/deepseek-v4.1-flash-1214".to_string());
-            cfg.brain.zdr = Some(true);
+            cfg.speech.tts.provider = "inworld-ws".to_string();
+            cfg.speech.tts.model = Some("inworld-tts-2-flash".to_string());
+            cfg.speech.tts.voice = Some("Dennis".to_string());
+        }
+        "t3-audio-cpp" => {
+            cfg.speech.backend = "t3".to_string();
+            cfg.speech.stt.mode = "local".to_string();
+            cfg.speech.stt.provider = "t3-audio-cpp".to_string();
+            cfg.speech.tts.mode = "local".to_string();
+            cfg.speech.tts.provider = "t3-audio-cpp".to_string();
         }
         other => bail!(
-            "Unknown preset '{other}': expected featherweight-cloud|hybrid-openrouter|hybrid-opencode-go|local-phonon|local-pocket|gemini-live|hybrid-groq|hybrid-deepgram|local-lightweight|local-smart|cloud"
+            "Unknown preset '{other}': expected local-pocket|local-phonon|hybrid-deepgram|featherweight-cloud|t3-audio-cpp"
         ),
     }
     Ok(())
@@ -571,7 +467,10 @@ async fn run_local_smoke_checks(cfg: &AppConfig, data_dir: &Path, interactive: b
         }
     }
     if cfg.speech.tts.mode == "local"
-        && !matches!(cfg.speech.tts.provider.as_str(), "phonon" | "phonon-31m")
+        && !matches!(
+            cfg.speech.tts.provider.as_str(),
+            "phonon" | "phonon-31m" | "t3-audio-cpp"
+        )
     {
         let bin = data_dir.join("bin/pocket-tts");
         if bin.is_file() {
@@ -674,31 +573,6 @@ fn detect_tailscale_ipv4() -> Option<String> {
     if ip.is_empty() { None } else { Some(ip) }
 }
 
-fn which_exists(bin: &str) -> bool {
-    let Some(path_env) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_env) {
-        let cand = dir.join(bin);
-        if !cand.is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if cand
-                .metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-            {
-                return true;
-            }
-        }
-        #[cfg(not(unix))]
-        return true;
-    }
-    false
-}
-
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -760,7 +634,7 @@ fn install_user_service(cfg_path: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(&dir)?;
         let unit = dir.join("pace.service");
         let body = format!(
-            "[Unit]\nDescription=PACE (Pocket Agent Control Engine) Voice Coordinator\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironment=MALLOC_ARENA_MAX=2\nExecStart={} start --config {}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+            "[Unit]\nDescription=PACE (Pocket Agent Control Engine) Voice Bridge\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironment=MALLOC_ARENA_MAX=2\nExecStart={} start --config {}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
             quote_systemd_arg(&exe_str)?,
             quote_systemd_arg(&cfg_str)?
         );
@@ -774,52 +648,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preset_mapping_covers_opencode_go_groq_and_local() {
+    fn preset_mapping_covers_all_five_speech_presets() {
         let mut cfg = AppConfig::default();
-        apply_preset(&mut cfg, "hybrid-opencode-go").unwrap();
-        assert_eq!(cfg.speech.stt.provider, "moonshine-v2-small");
-        assert_eq!(cfg.brain.provider, "opencode-go");
-        assert_eq!(cfg.brain.model.as_deref(), Some("deepseek-v4.1-flash-fast"));
-        assert_eq!(cfg.speech.tts.mode, "local");
-        assert_eq!(cfg.speech.tts.voice.as_deref(), Some("michael"));
-
-        apply_preset(&mut cfg, "featherweight-cloud").unwrap();
-        assert_eq!(cfg.brain.provider, "openrouter");
-        assert_eq!(cfg.speech.tts.provider, "inworld-ws");
-
-        apply_preset(&mut cfg, "hybrid-openrouter").unwrap();
-        assert_eq!(cfg.speech.stt.provider, "openrouter");
-        assert_eq!(cfg.speech.tts.provider, "openrouter");
-
-        apply_preset(&mut cfg, "local-phonon").unwrap();
-        assert_eq!(cfg.speech.tts.provider, "phonon");
 
         apply_preset(&mut cfg, "local-pocket").unwrap();
         assert_eq!(cfg.speech.stt.provider, "moonshine-v2-small");
-        assert_eq!(cfg.brain.provider, "deterministic-router");
+        assert_eq!(cfg.speech.tts.provider, "pocket");
+        assert_eq!(cfg.speech.tts.voice.as_deref(), Some("michael"));
 
-        apply_preset(&mut cfg, "gemini-live").unwrap();
-        assert_eq!(cfg.brain.provider, "gemini-live");
+        apply_preset(&mut cfg, "local-phonon").unwrap();
+        assert_eq!(cfg.speech.stt.provider, "moonshine-v2-small");
+        assert_eq!(cfg.speech.tts.provider, "phonon");
+        assert_eq!(cfg.speech.tts.voice.as_deref(), Some("Easton"));
 
-        apply_preset(&mut cfg, "hybrid-groq").unwrap();
-        assert_eq!(cfg.speech.stt.provider, "groq");
-        assert_eq!(cfg.brain.provider, "groq");
+        apply_preset(&mut cfg, "hybrid-deepgram").unwrap();
+        assert_eq!(cfg.speech.stt.mode, "cloud");
+        assert_eq!(cfg.speech.stt.provider, "deepgram");
         assert_eq!(cfg.speech.tts.mode, "local");
+        assert_eq!(cfg.speech.tts.provider, "pocket");
 
-        apply_preset(&mut cfg, "local-lightweight").unwrap();
-        assert_eq!(cfg.speech.stt.provider, "parakeet-v2");
-        assert_eq!(cfg.brain.provider, "deterministic-router");
+        apply_preset(&mut cfg, "featherweight-cloud").unwrap();
+        assert_eq!(cfg.speech.stt.provider, "deepgram");
+        assert_eq!(cfg.speech.tts.provider, "inworld-ws");
+        assert_eq!(cfg.speech.tts.voice.as_deref(), Some("Dennis"));
 
-        apply_preset(&mut cfg, "local-smart").unwrap();
-        assert_eq!(cfg.brain.provider, "ollama");
-        assert_eq!(cfg.brain.model.as_deref(), Some("qwen3:1.7b"));
-
-        apply_preset(&mut cfg, "cloud").unwrap();
-        assert_eq!(cfg.speech.tts.provider, "deepgram-ws");
+        apply_preset(&mut cfg, "t3-audio-cpp").unwrap();
+        assert_eq!(cfg.speech.backend, "t3");
+        assert_eq!(cfg.speech.stt.provider, "t3-audio-cpp");
+        assert_eq!(cfg.speech.tts.provider, "t3-audio-cpp");
     }
 
     #[test]
-    fn service_escaping_and_path_lookup_are_safe() {
+    fn service_escaping_is_safe() {
         assert_eq!(
             xml_escape("/opt/a&b/<c>\"'"),
             "/opt/a&amp;b/&lt;c&gt;&quot;&apos;"
@@ -829,6 +689,5 @@ mod tests {
             r#""/home/u/my \"pace\"%%dir/bin""#
         );
         assert!(quote_systemd_arg("/tmp/bad\npath").is_err());
-        assert!(!which_exists("pace_definitely_nonexistent_bin_9x7z"));
     }
 }
