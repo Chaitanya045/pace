@@ -1,6 +1,6 @@
 # SIP call transport
 
-PACE includes an embedded RFC 3261 SIP/RTP UA server as a secondary self-hosted transport for hands-free mobile walking calls via free Linphone CallKit over Tailscale with zero Docker or Asterisk sidecars. It enforces source CIDR allowlists, caller URI allowlists, MD5 Digest Auth, `OPTIONS` and RFC 5626 keepalives, `Via` `rport`/`received` decoration, compact SIP headers, symmetric RTP on a fixed RTP port (`5062` default), continuous 20 ms u-law comfort silence, and `PCMU/8000` only SDP negotiation.
+PACE includes an embedded RFC 3261 SIP/RTP UA server as a secondary self-hosted transport for hands-free mobile walking calls via free Linphone CallKit over Tailscale with zero Docker or Asterisk sidecars. It enforces source CIDR allowlists, caller URI allowlists, MD5 Digest Auth, `OPTIONS` and RFC 5626 keepalives, `Via` `rport` and `received` decoration, compact SIP headers, symmetric RTP on a fixed RTP port (`5062` default), continuous 20 ms u-law comfort silence, and `PCMU/8000` only SDP negotiation.
 
 ## Sub-features
 
@@ -12,7 +12,7 @@ PACE includes an embedded RFC 3261 SIP/RTP UA server as a secondary self-hosted 
 
 ## How to get to it (user POV)
 
-- Run `pace setup --transport sip` to auto-detect Tailscale IPv4 and generate a `0600` `secrets.json`, or export `PACE_SIP_PASSWORD` and run `pace start --config pace.json --transport sip [--verbose]`.
+- Run `pace setup --transport sip` to auto-detect Tailscale IPv4 and generate a `0600` `secrets.json`, or export `PACE_SIP_PASSWORD` and run `pace start --config pace.json --transport sip [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none] [--verbose]`.
 - Run `pace sip-selftest` in a terminal.
 
 ## Driving it with control-pace
@@ -29,5 +29,5 @@ Preconditions:
 ## Gotchas
 
 - **Verified-unreachable real phone and Tailscale path:** `pace sip-selftest` runs over ephemeral `127.0.0.1` UDP sockets. Real Tailscale `100.64.0.0/10` routing, host firewall rules for UDP `5060` and `sip.rtp_port` (`5062`), iOS CallKit background audio, Android foreground service audio, RFC 5626 keepalives, 30 s+ `nortp_timeout` comfort-silence behavior, and Bluetooth HFP/SCO routing require a physical phone and Tailscale mesh.
-- `pace start --transport discord` is no longer refused with `discord_dave_ready=false` in default builds; see [Discord Voice DAVE](./discord-voice-dave.md).
+- `pace start --transport discord` is no longer refused with `discord_dave_ready=false` in default builds. See [Discord Voice DAVE](./discord-voice-dave.md).
 - `pace start --transport sip` rejects passwords missing from env (`PACE_SIP_PASSWORD`), `secrets_file`, and a `0600` config file.
