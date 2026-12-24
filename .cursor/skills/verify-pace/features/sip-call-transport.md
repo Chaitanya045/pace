@@ -12,7 +12,7 @@ PACE includes an embedded RFC 3261 SIP/RTP UA server as a secondary self-hosted 
 
 ## How to get to it (user POV)
 
-- Run `pace setup --transport sip` to auto-detect Tailscale IPv4 and generate a `0600` `secrets.json`, or export `PACE_SIP_PASSWORD` and run `pace start --config pace.json --transport sip [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none] [--verbose]`.
+- Run `pace setup --transport sip` to auto-detect Tailscale IPv4 and generate a `0600` `secrets.json`, or export `PACE_SIP_PASSWORD` and run `pace start --config pace.json --transport sip [--listening-mode voiceprint-smart|wake-window|open-filtered] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none] [--assets-dir <dir>] [--models-dir <dir>] [--bin-dir <dir>] [--lib-dir <dir>] [--verbose]`.
 - Run `pace sip-selftest` in a terminal.
 
 ## Driving it with control-pace
@@ -31,3 +31,4 @@ Preconditions:
 - **Verified-unreachable real phone and Tailscale path:** `pace sip-selftest` runs over ephemeral `127.0.0.1` UDP sockets. Real Tailscale `100.64.0.0/10` routing, host firewall rules for UDP `5060` and `sip.rtp_port` (`5062`), iOS CallKit background audio, Android foreground service audio, RFC 5626 keepalives, 30 s+ `nortp_timeout` comfort-silence behavior, and Bluetooth HFP/SCO routing require a physical phone and Tailscale mesh.
 - `pace start --transport discord` is no longer refused with `discord_dave_ready=false` in default builds. See [Discord Voice DAVE](./discord-voice-dave.md).
 - `pace start --transport sip` rejects passwords missing from env (`PACE_SIP_PASSWORD`), `secrets_file`, and a `0600` config file.
+- Inbound PCMU audio is wrapped as `IngressAudio::live` into the v0.5.0 pipeline, and `control_tx` (`PipelineControl`) is currently a no-op on SIP (configure `listening.mode` in `pace.json` or via `--listening-mode`).

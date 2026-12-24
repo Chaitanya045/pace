@@ -1,6 +1,6 @@
 # PACE verification map
 
-This directory is the maintained source for verifying user-facing behavior of PACE v0.4.0. Read this index before driving the app, then open the matching feature file as the recipe.
+This directory is the maintained source for verifying user-facing behavior of PACE v0.5.0. Read this index before driving the app, then open the matching feature file as the recipe.
 
 ## Baseline preconditions
 
@@ -9,7 +9,7 @@ This directory is the maintained source for verifying user-facing behavior of PA
 - Each verification run picks a unique `--run-id` and loopback `--port` (default `18790`).
 - `control-pace.sh launch` has returned HTTP `200` readiness from `GET /sim/state`.
 - `control-pace.sh doctor` reports `sim_pid_alive: true`, `sim_http_ok: true`, `doctor_ok: true`, and `doctor.config_valid: true`.
-- For local speech runs, runtime assets resolve via `PACE_ASSETS_DIR` (or individual `PACE_MODELS_DIR`, `PACE_BIN_DIR`, `PACE_LIB_DIR`), `./models/silero_vad.onnx`, or XDG `$XDG_DATA_HOME/pace` (`~/.local/share/pace`), and `PACE_FIXTURES_DIR` points at `s1_multi_intent.wav` through `s5_barge_in.wav`.
+- For local speech runs, runtime assets resolve via `PACE_ASSETS_DIR` (or individual `PACE_MODELS_DIR`, `PACE_BIN_DIR`, `PACE_LIB_DIR`), `./models/silero_vad_16k_op15.onnx` (or legacy `./models/silero_vad.onnx`), or XDG `$XDG_DATA_HOME/pace` (`~/.local/share/pace`), and `PACE_FIXTURES_DIR` points at `s1_multi_intent.wav` through `s5_barge_in.wav`.
 - Never drive an instance started by another run or point verification mutations at live T3 Code `:3773`.
 
 ## Driving conventions
@@ -46,3 +46,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [SIP call transport](./sip-call-transport.md) covers CIDR and caller allowlist rejection, MD5 Digest Auth, `OPTIONS` and `rport`, PCMU-only SDP negotiation, RTP round-trip, default transport refusal, and daemon password enforcement.
 - [Local and cloud speech walk](./local-and-cloud-speech-walk.md) covers end-to-end walking audio turns across local Pocket, local Phonon, hybrid OpenRouter, hybrid Deepgram, featherweight cloud, T3 `audio.cpp`, and CPU-fallback modes against the T3 Code v2 coordinator simulator.
 - [Thread orchestration and approvals](./thread-orchestration-and-approvals.md) covers coordinator thread binding, first-turn `pace-voice` skill priming, restart idempotency, reasoning stream blocking, `getThreadProjection` approval hydration, `notify-only` vs `voice-strict` policies, negation-first approval gating, zero-dispatch burst coalescing, and REPL commands.
+- [CLI harnesses and voice skill](./cli-harnesses-and-skill.md) covers standalone `pace install-skill` (multi-root mirroring, symlink dedupe, zero `AGENTS.md`), `CliAgentBackend` (`custom-cli` live REPL streaming, `coordinator.command` guard, turn-1-only skill priming), and non-`t3code` `doctor` readiness reporting.
+- [Intentional-voice gating](./intentional-voice-gating.md) covers Stage-1 hardened DSP, `pace enroll` CAM++ voiceprint calibration (`0600`), streaming `backchannel-fp32.onnx`, `Zipformer2Kws` `wake-window`, listening modes (`voiceprint-smart`, `wake-window`, `open-filtered`), pre-dispatch `DdsdGate`, and `S6` `intentional_voice_checks`.
