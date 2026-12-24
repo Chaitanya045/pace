@@ -5,7 +5,7 @@ PACE routes spoken or typed turns to one persistent `PACE Voice` coordinator thr
 ## Sub-features
 
 - `coord-binding-and-idempotency` binds via `--thread-id`, `coordinator-state.json`, active `PACE Voice` title lookup (matching `workspace_dir` or `project_id` when set), or fresh `orchestration.launchThread`, priming the portable `pace-voice` skill strictly once on turn 1 (`skill_primed: true`), reconnecting to the same coordinator thread with zero orphan threads and zero `@effect/rpc` protocol violations.
-- `coord-stream-filter-and-disambiguation` validates UTF-16 `text-delta` offsets, never speaks `reasoning`, `plan`, or `proposed_plan` (`spoke_reasoning_false: true`), strips `thr-`, `proj-`, `req-`, and UUID tokens, and handles multi-intent worktree launch and ID-free disambiguation.
+- `coord-stream-filter-and-disambiguation` validates UTF-16 `text-delta` offsets, never speaks `reasoning`, `plan`, or `proposed_plan` (`spoke_reasoning_false: true`), emits a finalizing pre-tool `SpeakDelta { chunk: "", done: true }` flush on `message.updated` (`streaming: false`), strips `thr-`, `proj-`, `req-`, and UUID tokens, and handles multi-intent worktree launch and ID-free disambiguation.
 - `appr-hydration-and-notify-only` hydrates the exact `requestId` command prompt from `orchestration.getThreadProjection` (`hydrated_approval_ok: true`), downgrades prompts longer than 160 characters or missing prompts to `notify-only`, and refuses spoken approval locally under `notify-only` (`notify_only_refused_voice: true`).
 - `appr-voice-strict-fifo` under opt-in `voice-strict` rejects filler (`yeah`, `okay`, `uh-huh`), rejects `accept always` and `accept for session`, declines on negation (`don't approve once`), and sends `decision: "accept"` for the exact FIFO `requestId` only on explicit `approve once`.
 - `orch-zero-dispatch-burst` coalesces simultaneous worker completions and failures locally into one spoken notice with zero `message.dispatch` calls to the coordinator, excludes the coordinator thread itself, and passes `[Recent voice notices: "..."]` on the next user turn.
@@ -13,7 +13,7 @@ PACE routes spoken or typed turns to one persistent `PACE Voice` coordinator thr
 ## How to get to it (user POV)
 
 - Speak commands over Discord Voice DAVE (`pace start --transport discord`, with companion `Approve Once` and `Decline` buttons) or SIP/RTP (`pace start --transport sip`), with optional `--harness`, `--workspace`, `--model`, `--thread-id`, `--project`, `--approval-policy notify-only|voice-strict`, and `--ack-policy earcon|reflex-ack|none`.
-- Type commands into `pace repl [--config <file>] [--sim-port <port>] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none]` (supports `/status`, `/interrupt`, `quit`, and `exit`).
+- Type commands into `pace repl [--config <file>] [--sim-port <port>] [--cloud-base-url <url>] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none]` (supports `/status`, `/interrupt`, `quit`, and `exit`).
 - Run automated scenarios S1 to S5 and T3 v2 wire fidelity checks via `pace sim --sim-port <port>`.
 
 ## Driving it with control-pace

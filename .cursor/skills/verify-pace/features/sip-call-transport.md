@@ -12,7 +12,7 @@ PACE includes an embedded RFC 3261 SIP/RTP UA server as a secondary self-hosted 
 
 ## How to get to it (user POV)
 
-- Run `pace setup --transport sip` to auto-detect Tailscale IPv4 and generate a `0600` `secrets.json`, or export `PACE_SIP_PASSWORD` and run `pace start --config pace.json --transport sip [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none] [--verbose]`.
+- Run `pace setup --transport sip` to auto-detect Tailscale IPv4 and generate a `0600` `secrets.json`, or export `PACE_SIP_PASSWORD` and run `pace start --config pace.json --transport sip [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none] [--assets-dir <dir>] [--models-dir <dir>] [--bin-dir <dir>] [--lib-dir <dir>] [--verbose]`.
 - Run `pace sip-selftest` in a terminal.
 
 ## Driving it with control-pace

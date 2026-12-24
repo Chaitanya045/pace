@@ -32,6 +32,8 @@ Run the read-only health check first whenever starting a run or investigating a 
 
 ```sh
 .cursor/skills/verify-pace/scripts/control-pace.sh doctor --run-id dev1 --assets-dir "$PACE_ASSETS_DIR"
+# Pass PACE_T3_TOKEN=test-token for t3_ws_probe.reachable=true and t3_voice_probe.http_status=200:
+PACE_T3_TOKEN=test-token .cursor/skills/verify-pace/scripts/control-pace.sh doctor --run-id dev1 --assets-dir "$PACE_ASSETS_DIR"
 ```
 
 Pass optional `--config FILE` or `--t3-url URL` to override the config file or T3 probe target.
@@ -47,9 +49,10 @@ Read [features/README.md](./features/README.md) first, then follow the matching 
 
 ```sh
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sip-selftest
-HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- install-skill
+HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- install-skill --harness opencode --dir /tmp/pace-verify-proof/home/extra-skills
 HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- setup --non-interactive --transport discord --preset hybrid-openrouter --harness opencode --workspace /tmp/pace-verify-proof/ws --skip-download --config /tmp/pace-verify-proof/setup-discord.json --assets-dir /tmp/pace-verify-proof/assets
-HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --config /tmp/pace-verify-proof/setup-discord.json --json
+HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --config /tmp/pace-verify-proof/setup-discord.json --t3-url http://127.0.0.1:1 --json
+printf '/status\nFirst turn\nquit\n' | HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- repl --config /tmp/pace-verify-proof/custom-cli.json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --speech-mode local --out /tmp/pace-verify-proof/sim-local.json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid-openrouter.example.json --out /tmp/pace-verify-proof/sim-hybrid-openrouter.json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid-deepgram.example.json --out /tmp/pace-verify-proof/sim-hybrid-deepgram.json
@@ -80,7 +83,7 @@ After cleanup, verify that proof files still exist in `/tmp/pace-verify-proof` a
 
 - [.cursor/skills/verify-pace/scripts/control-pace.sh](./scripts/control-pace.sh) is executable and provides 6 subcommands.
   - `launch [--run-id ID] [--port PORT] [--proof-dir DIR]` verifies `aiohttp` in `SIM_PYTHON`, starts `tests/harness/sim_server.py`, cleans up scratch state on early exit or timeout, and waits for `/sim/state` readiness.
-  - `doctor [--run-id ID] [--config FILE] [--assets-dir DIR] [--t3-url URL]` runs read-only checks on the simulator PID, `/sim/state`, and `pace doctor --json` (capturing stderr separately and defaulting `--t3-url` to the simulator port).
+  - `doctor [--run-id ID] [--config FILE] [--assets-dir DIR] [--t3-url URL]` runs read-only checks on the simulator PID, `/sim/state`, and `pace doctor --json` (capturing stderr separately, honoring `SIM_PYTHON`, defaulting `--t3-url` to the simulator port only when `--config` is omitted or uses `harness: "t3code"` so non-`t3code` configs keep `t3_ws_probe.skipped: true`). Note that `t3_voice_probe` always GETs `speech.t3_voice_url` unless `--t3-url` is passed.
   - `cli -- <pace args>` executes `target/release/pace` (optionally saving output under `$PROOF_DIR/$PACE_CAPTURE_NAME.{stdout,stderr,exit}`, resolving `PROOF_DIR` from `PACE_PROOF_DIR` or `state.env` when `PACE_RUN_ID` is set).
   - `sim-state [--run-id ID]` prints `GET http://127.0.0.1:<port>/sim/state`.
   - `sim-reset [--run-id ID]` sends `POST http://127.0.0.1:<port>/sim/reset`.
