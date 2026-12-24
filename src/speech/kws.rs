@@ -25,7 +25,6 @@ pub const APPROVAL_ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 pub const ECHO_TAIL_GUARD: Duration = Duration::from_millis(220);
 
 /// Wake-word detection hit emitted by streaming `Zipformer2Kws`.
-#[allow(dead_code)] // Consumed in Wave 3 wake-window loop
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeHit {
     pub keyword: String,
@@ -60,7 +59,6 @@ pub fn strip_wake_prefix(text: &str) -> (bool, String) {
 }
 
 /// Listening state for the Active Conversation Window state machine.
-#[allow(dead_code)] // Consumed in Wave 3 voice loop
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeWindowState {
     Standby,
@@ -78,7 +76,6 @@ pub enum WakeWindowState {
 /// - 30 s approval window (`is_approval: true`)
 /// - Timed `SoftMuted { until }` state
 /// - Smart earcon suppression (`should_play_wake_earcon(in_speech)`)
-#[allow(dead_code)] // Consumed in Wave 3 voice loop
 #[derive(Debug, Clone)]
 pub struct WakeWindowStateMachine {
     state: WakeWindowState,
@@ -582,7 +579,6 @@ struct Hypothesis {
 }
 
 /// Pure-Rust `ort` Streaming Zipformer2 KWS engine (`zh-en-3M` `chunk-8`).
-#[allow(dead_code)] // Consumed in Wave 3 wake-window mode
 pub struct Zipformer2Kws {
     encoder: Session,
     decoder: Session,
@@ -590,7 +586,9 @@ pub struct Zipformer2Kws {
     fbank: OnlineKaldiFbank,
     feat_buf: VecDeque<[f32; 80]>,
     context_graph: ContextGraph,
+    #[allow(dead_code)]
     id_to_token: HashMap<i32, String>,
+    #[allow(dead_code)]
     token_to_id: HashMap<String, i32>,
     chunk_len_t: usize,
     chunk_shift: usize,
@@ -603,7 +601,6 @@ pub struct Zipformer2Kws {
     num_trailing_blanks_req: usize,
 }
 
-#[allow(dead_code)]
 impl Zipformer2Kws {
     /// Load streaming Zipformer2 KWS from `kws_dir` (`encoder/decoder/joiner` ONNX + `tokens.txt`
     /// + optional `en.phone`) and compile `wake_keywords` into an Aho-Corasick `ContextGraph`.

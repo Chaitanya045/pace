@@ -966,7 +966,6 @@ impl AppConfig {
             .unwrap_or_else(|| crate::assets::default_config_dir().join("coordinator-state.json"))
     }
 
-    #[allow(dead_code)] // Consumed in Wave 2/3 speaker verification & enrollment
     pub fn effective_voiceprint_path(&self) -> PathBuf {
         self.listening
             .speaker_verif

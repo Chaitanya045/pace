@@ -41,7 +41,7 @@ pub enum Commands {
     Enroll {
         #[arg(long)]
         profile: Option<String>,
-        #[arg(long)]
+        #[arg(long, num_args = 1..)]
         from_wavs: Vec<PathBuf>,
         #[arg(long)]
         test: Option<PathBuf>,

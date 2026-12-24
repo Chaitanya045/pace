@@ -6,9 +6,11 @@
 #[cfg(feature = "discord-dave")]
 use crate::backend::{ConversationBackend, ConversationEvent, HydratedApproval};
 #[cfg(feature = "discord-dave")]
-use crate::config::DiscordConfig;
+use crate::config::{DiscordConfig, ListeningMode};
 #[cfg(feature = "discord-dave")]
-use crate::voice_loop::{CompanionNotice, OutboundTurn};
+use crate::speech::vad::IngressAudio;
+#[cfg(feature = "discord-dave")]
+use crate::voice_loop::{CompanionNotice, OutboundTurn, PipelineControl};
 #[cfg(feature = "discord-dave")]
 use anyhow::{Context, Result, bail};
 #[cfg(feature = "discord-dave")]
@@ -16,9 +18,9 @@ use rubato::{FftFixedInOut, Resampler};
 #[cfg(feature = "discord-dave")]
 use serenity::{
     all::{
-        ButtonStyle, ChannelId, CreateActionRow, CreateButton, CreateCommand, CreateEmbed,
-        CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, GuildId,
-        Interaction, Ready, VoiceState,
+        ButtonStyle, ChannelId, CommandOptionType, CreateActionRow, CreateButton, CreateCommand,
+        CreateCommandOption, CreateEmbed, CreateInteractionResponse,
+        CreateInteractionResponseMessage, CreateMessage, GuildId, Interaction, Ready, VoiceState,
     },
     client::{Context as SerenityContext, EventHandler as SerenityEventHandler},
     model::gateway::GatewayIntents,
@@ -37,6 +39,8 @@ use songbird::{
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "discord-dave")]
 use std::num::NonZeroU8;
+#[cfg(feature = "discord-dave")]
+use std::str::FromStr;
 #[cfg(feature = "discord-dave")]
 use std::sync::Arc;
 #[cfg(feature = "discord-dave")]
@@ -373,6 +377,8 @@ struct PaceDiscordHandler {
     active_track: Arc<Mutex<Option<TrackHandle>>>,
     ingress_tx: mpsc::Sender<AudioIngressEvent>,
     call_started_tx: mpsc::UnboundedSender<()>,
+    control_tx: mpsc::UnboundedSender<PipelineControl>,
+    unmute_opens_window: bool,
     pending_approvals: Arc<Mutex<HashMap<String, HydratedApproval>>>,
     backend: Arc<dyn ConversationBackend>,
     http_slot: Arc<Mutex<Option<Arc<serenity::http::Http>>>>,
@@ -448,6 +454,31 @@ impl SerenityEventHandler for PaceDiscordHandler {
                 CreateCommand::new("join").description("Have PACE join your current voice channel"),
                 CreateCommand::new("leave").description("Disconnect PACE from voice"),
                 CreateCommand::new("status").description("Show active coding agent threads"),
+                CreateCommand::new("mode")
+                    .description("Switch PACE intentional-voice listening mode")
+                    .add_option(
+                        CreateCommandOption::new(
+                            CommandOptionType::String,
+                            "mode",
+                            "Listening mode",
+                        )
+                        .required(true)
+                        .add_string_choice("voiceprint-smart", "voiceprint-smart")
+                        .add_string_choice("wake-window", "wake-window")
+                        .add_string_choice("open-filtered", "open-filtered"),
+                    ),
+                CreateCommand::new("listen").description("Open the active listening window now"),
+                CreateCommand::new("standby").description("Return PACE to standby listening"),
+                CreateCommand::new("enroll")
+                    .description("Start 5-clip live voiceprint enrollment in voice")
+                    .add_option(
+                        CreateCommandOption::new(
+                            CommandOptionType::String,
+                            "profile",
+                            "Voiceprint profile name (default: default)",
+                        )
+                        .required(false),
+                    ),
             ];
             if let Err(e) = GuildId::new(gid).set_commands(&ctx.http, commands).await
                 && self.verbose
@@ -466,6 +497,7 @@ impl SerenityEventHandler for PaceDiscordHandler {
         if !self.allowed_users.contains(&new.user_id.get()) {
             return;
         }
+        let was_self_muted = old.as_ref().is_some_and(|o| o.self_mute);
         let Some(guild_id) = new.guild_id.or_else(|| old.and_then(|o| o.guild_id)) else {
             return;
         };
@@ -473,6 +505,9 @@ impl SerenityEventHandler for PaceDiscordHandler {
             && guild_id.get() != cfg_gid
         {
             return;
+        }
+        if self.unmute_opens_window && was_self_muted && !new.self_mute {
+            let _ = self.control_tx.send(PipelineControl::OpenActiveWindow);
         }
 
         let mut joined_this_event = false;
@@ -558,6 +593,74 @@ impl SerenityEventHandler for PaceDiscordHandler {
                         .status_summary()
                         .await
                         .unwrap_or_else(|e| format!("Status unavailable: {e}")),
+                    "mode" => {
+                        let mode_raw = cmd
+                            .data
+                            .options
+                            .iter()
+                            .find(|o| o.name == "mode")
+                            .and_then(|o| o.value.as_str())
+                            .unwrap_or("");
+                        match ListeningMode::from_str(mode_raw) {
+                            Ok(mode) => {
+                                let _ = self.control_tx.send(PipelineControl::SetMode(mode));
+                                format!("Listening mode switched to **{mode}**.")
+                            }
+                            Err(e) => format!("Invalid mode: {e}"),
+                        }
+                    }
+                    "listen" => {
+                        let _ = self.control_tx.send(PipelineControl::OpenActiveWindow);
+                        "Active listening window opened.".to_string()
+                    }
+                    "standby" => {
+                        let _ = self.control_tx.send(PipelineControl::EnterStandby);
+                        "PACE entered standby listening.".to_string()
+                    }
+                    "enroll" => {
+                        let profile = cmd
+                            .data
+                            .options
+                            .iter()
+                            .find(|o| o.name == "profile")
+                            .and_then(|o| o.value.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("default")
+                            .to_string();
+                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                        if self
+                            .control_tx
+                            .send(PipelineControl::StartEnrollment {
+                                profile: profile.clone(),
+                                reply_tx,
+                            })
+                            .is_err()
+                        {
+                            "Voice pipeline is not running.".to_string()
+                        } else {
+                            let http_bg = ctx.http.clone();
+                            let follow_cid = self
+                                .cfg
+                                .companion_text_channel_id
+                                .map(ChannelId::new)
+                                .unwrap_or(cmd.channel_id);
+                            tokio::spawn(async move {
+                                if let Ok(res) = reply_rx.await {
+                                    let msg = match res {
+                                        Ok(summary) => {
+                                            format!("Voice enrollment complete: {summary}")
+                                        }
+                                        Err(e) => format!("Voice enrollment failed: {e}"),
+                                    };
+                                    let _ = follow_cid.say(&http_bg, msg).await;
+                                }
+                            });
+                            format!(
+                                "Started 5-clip voice enrollment for profile **{profile}** in voice. Speak 5 short sentences when prompted."
+                            )
+                        }
+                    }
                     _ => "Unknown command.".to_string(),
                 };
                 let _ = cmd
@@ -634,9 +737,11 @@ pub async fn serve_discord_daemon(
     cfg: DiscordConfig,
     bot_token: String,
     shutdown: CancellationToken,
-    in_tx: mpsc::UnboundedSender<Vec<i16>>,
+    in_tx: mpsc::UnboundedSender<IngressAudio>,
     mut out_rx: mpsc::UnboundedReceiver<OutboundTurn>,
     call_started_tx: mpsc::UnboundedSender<()>,
+    control_tx: mpsc::UnboundedSender<PipelineControl>,
+    unmute_opens_window: bool,
     backend: Arc<dyn ConversationBackend>,
     verbose: bool,
 ) -> Result<()> {
@@ -728,12 +833,12 @@ pub async fn serve_discord_daemon(
                             silence.on_voice_frame();
                             let mono_16k = resampler.process_interleaved(&pcm_48k_stereo);
                             if !mono_16k.is_empty() {
-                                let _ = in_tx_bg.send(mono_16k);
+                                let _ = in_tx_bg.send(IngressAudio::live(mono_16k));
                             }
                         }
                         AudioIngressEvent::SilentTick => {
                             if let Some(zeros) = silence.on_silent_tick() {
-                                let _ = in_tx_bg.send(zeros);
+                                let _ = in_tx_bg.send(IngressAudio::synthetic_silence(zeros));
                             }
                             if watchdog.should_rejoin(Instant::now()) {
                                 if verbose {
@@ -883,6 +988,8 @@ pub async fn serve_discord_daemon(
         active_track,
         ingress_tx,
         call_started_tx,
+        control_tx,
+        unmute_opens_window,
         pending_approvals,
         backend,
         http_slot,

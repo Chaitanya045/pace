@@ -10,7 +10,8 @@ PACE runs zero custom LLM brain. Your chosen coding agent handles all reasoning 
 - Portable `pace-voice` Agent Skill (`skills/pace-voice/SKILL.md`) installed automatically by `pace setup` or on demand with `pace install-skill` into `~/.agents/skills/pace-voice/SKILL.md` and existing harness skill directories, primed once on turn 1 of a new session.
 - User-chosen workspace directory (`coordinator.workspace_dir` or `--workspace`) on your machine with zero dummy projects and zero `AGENTS.md` edits.
 - Six speech presets covering local ONNX and Pocket TTS, local Phonon 31M Q8, hybrid OpenRouter STT (`deepgram/nova-3` or `openai/whisper-large-v3-turbo`), hybrid Deepgram STT, featherweight cloud speech, and T3 `audio.cpp`.
-- Two-mode `ApprovalPolicy` for T3 Code (`notify-only` default, opt-in `voice-strict`) with `orchestration.getThreadProjection` command hydration and automatic `notify-only` downgrade for commands over 160 characters.
+- 4-stage intentional-voice cascade (`voiceprint-smart`, `wake-window`, `open-filtered`): hardened Silero VAD v6 + 80 Hz HPF + SFM/pitch/siren gating, local 3D-Speaker CAM++ voiceprint verification, streaming `backchannel-fp32` nod suppression, local streaming Zipformer2 KWS (`Hey PACE` / `Okay PACE`), and pre-dispatch DDSD fast-path + OpenRouter ZDR micro-gate.
+- Two-mode `ApprovalPolicy` for T3 Code (`notify-only` default, opt-in `voice-strict`) with `orchestration.getThreadProjection` command hydration, strict `VerifiedOwner` voiceprint enforcement when enrolled, and automatic `notify-only` downgrade for commands over 160 characters.
 - Configurable `AckPolicy` (`earcon` default warm 90 ms chime, plus opt-in `none` and `reflex-ack`), paired with immediate pre-tool clause flushing so agent progress sentences speak before slow tools finish.
 
 ## Quickstart
@@ -49,13 +50,15 @@ Phone in pocket (Bluetooth earbuds)
   |  Discord Voice DAVE E2EE (48 kHz Opus + Krisp)   OR   Linphone SIP/RTP over Tailscale
   v
 PACE single binary (Rust)
-  - Silero VAD v6.3 + 2-tier Smart Turn v3.2 (240 ms probe, 600 ms fast commit, 1450 ms walking hold)
-  - Duck-and-Verify barge-in + CancelAwarePcmPipe (<25 ms cutoff) + SmartClauseChunker
+  - Stage 1: Hardened Silero VAD v6 (strict 512-sample FIFO, 80 Hz HPF, DTX-aware adaptive floor, SFM/pitch/siren, 5-of-7 onset) + 2-tier Smart Turn v3.2
+  - Stage 2: Local 3D-Speaker CAM++ voiceprint verification (raw HPF voiced PCM) + streaming backchannel-fp32 + adaptive Duck-and-Verify barge-in
+  - Stage 3/4: Local Zipformer2 KWS (wake-window) + pre-dispatch DDSD fast-path & OpenRouter ZDR micro-gate (runs before playback cancel or coordinator dispatch)
+  - CancelAwarePcmPipe (<25 ms cutoff) + SmartClauseChunker
   - STT: Local (Moonshine v2 Small, Parakeet TDT v2, Cohere Nano, Moonshine Tiny, T3 audio.cpp)
          OR Cloud (OpenRouter Deepgram Nova-3 / Whisper, Deepgram Nova-3, Groq, OpenCode Go, Mistral, OpenAI)
   - TTS: Local (Kyutai Pocket 100M wer_rl, Phonon 31M Q8, T3 audio.cpp)
          OR Cloud (Inworld TTS-2 Flash WS, Deepgram Aura-2 WS, OpenRouter, Fish, OpenAI)
-  - Host safety: getThreadProjection approval hydration, 160-char voice cap,
+  - Host safety: getThreadProjection approval hydration, 160-char voice cap, VerifiedOwner voiceprint gate,
                  negation-first classifier, acceptAlways and acceptForSession ban, owner allowlist
   - AckPolicy (earcon default, none, reflex-ack) + portable pace-voice skill priming
   v
@@ -94,6 +97,24 @@ Set `coordinator.harness` in config (or pass `--harness <name> --workspace <dir>
 
 `pace setup` and `pace install-skill` write `skills/pace-voice/SKILL.md` atomically to `~/.agents/skills/pace-voice/SKILL.md` and mirror it into existing harness skill folders (`~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.cursor/skills`, `~/.gemini/config/skills`, and `~/.t3/userdata/providers/antigravity/*/config/skills`, deduplicating symlinks). On turn 1 of a new thread or CLI session, PACE prepends a one-line skill directive once and persists `skill_primed: true` in `coordinator-state.json`. PACE never creates or modifies `AGENTS.md` in any workspace.
 
+## Intentional-voice listening modes and enrollment
+
+PACE v0.5 filters bystanders, ambient noise, backchannel nods (`mm-hmm`, `right`), and side conversations before cancelling playback or touching your coding agent:
+
+- `voiceprint-smart` (recommended with OpenRouter): Uses your locally enrolled 3D-Speaker CAM++ voiceprint (`~/.config/pace/voiceprint.json`, `0600`) to drop bystanders before STT (`0` STT calls) and runs the pre-dispatch DDSD fast-path + OpenRouter ZDR micro-gate to drop owner side-talk, TV/podcast narration, and prompt injections. Gracefully degrades to `wake-window` (or `open-filtered`) until you enroll.
+- `wake-window` (recommended for 100% local offline): Runs local streaming Zipformer2 KWS (`Hey PACE`, `Okay PACE`, `Stop listening`) while in standby and opens a 20 s active conversation window (30 s for pending approvals) after each reply finishes.
+- `open-filtered`: Keeps the mic open through Stage-1 acoustic DSP, backchannel suppression, and pre-dispatch DDSD filtering without requiring a wake word.
+
+Enroll your voiceprint offline from 2–5 short 16 kHz PCM16 WAV clips or live inside Discord voice:
+
+```sh
+pace enroll --from-wavs clip1.wav clip2.wav clip3.wav clip4.wav clip5.wav
+pace enroll --test probe.wav
+pace enroll --reset
+```
+
+In Discord voice, owner-allowlisted slash commands control listening live: `/enroll [profile]`, `/mode <voiceprint-smart|wake-window|open-filtered>`, `/listen`, and `/standby` (plus `/join`, `/leave`, `/status`).
+
 ## Approval and acknowledgment policies
 
 ### Approval policy (`approval_policy`)
@@ -123,14 +144,15 @@ The host-side classifier intercepts approval utterances before the coordinator s
 ## Useful commands
 
 ```sh
-pace setup [--non-interactive] [--transport discord|sip] [--preset <name>] [--harness <name>] [--workspace <dir>] [--model <slug>] [--skip-download]
+pace setup [--non-interactive] [--transport discord|sip] [--preset <name>] [--harness <name>] [--workspace <dir>] [--model <slug>] [--listening-mode voiceprint-smart|wake-window|open-filtered] [--skip-download]
+pace enroll [--profile <name>] [--from-wavs <wav>...] [--test <wav>] [--reset]
 pace install-skill [--harness <name>] [--dir <path>]
 pace init --preset <name> --path pace.json [--force]
 pace doctor --config ~/.config/pace/pace.json --json
 pace sip-selftest
-pace start --config ~/.config/pace/pace.json [--transport discord|sip] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none]
+pace start --config ~/.config/pace/pace.json [--transport discord|sip] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none] [--listening-mode voiceprint-smart|wake-window|open-filtered]
 pace repl [--config ~/.config/pace/pace.json] [--sim-port 18770] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict]
-pace sim --sim-port 18770 [--config <file>] [--speech-mode local|cloud] [--speech-backend t3] [--out <file>]
+pace sim --sim-port 18770 [--config <file>] [--speech-mode local|cloud] [--speech-backend t3] [--listening-mode <mode>] [--out <file>]
 ```
 
 ## Runtime assets (not in git)
@@ -140,7 +162,10 @@ pace sim --sim-port 18770 [--config <file>] [--speech-mode local|cloud] [--speec
 - `lib/libonnxruntime.so` (or `.dylib` on macOS, ONNX Runtime v1.24.1)
 - `bin/pocket-tts` (Kyutai Pocket TTS v4.0.1)
 - `models/pocket-tts/english_2026-10_wer_rl.yaml` and `models/pocket-tts/voices/{michael,eve}.safetensors`
-- `models/silero_vad.onnx` (Silero VAD v6.3)
+- `models/silero_vad_16k_op15.onnx` (Silero VAD v6.3, MIT; falls back to legacy `silero_vad.onnx`)
+- `models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx` (3D-Speaker CAM++ speaker verification, Apache-2.0)
+- `models/backchannel-fp32.onnx` (Pipecat streaming backchannel detector, BSD-2-Clause)
+- `models/kws-zh-en-3m/` (Zipformer2 zh-en-3M streaming KWS `chunk-8`, Apache-2.0, downloaded for `wake-window` / `voiceprint-smart`)
 - `models/smart-turn-v3.2-cpu.onnx` (Smart Turn v3.2)
 - `models/moonshine-v2-small/` (`quantized_26_11_07`), `models/parakeet-tdt-0.6b-v2-int8/`, or `models/cohere-transcribe-2.0-nano-int8/` (only for local STT presets)
 - `models/hf-pocket-tts/` (ungated Kyutai Pocket TTS weights)

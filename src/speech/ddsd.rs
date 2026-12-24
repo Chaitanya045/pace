@@ -31,7 +31,6 @@ PRAGMATICS RULES:
 
 Reply ONLY with strict minified JSON: {"d":"A"} or {"d":"I"} or {"d":"M"}. No explanation, no markdown."#;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DdsdInput {
     pub transcript: String,
@@ -48,7 +47,6 @@ pub struct DdsdInput {
     pub sec_since_bot_reply: Option<f32>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DdsdDecision {
     Accept,
@@ -56,7 +54,6 @@ pub enum DdsdDecision {
     PauseListening,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DdsdResult {
     pub decision: DdsdDecision,
@@ -67,7 +64,6 @@ pub struct DdsdResult {
     pub stripped_transcript: String,
 }
 
-#[allow(dead_code)]
 pub struct DdsdGate {
     cfg: DdsdConfig,
     api_key: Option<String>,

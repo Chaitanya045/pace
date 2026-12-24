@@ -298,13 +298,13 @@ impl DuckAndVerifyGuard {
         self.ducked
     }
 
+    #[allow(dead_code)]
     pub fn on_playout_signal(&mut self, vad_prob: f32, rms: f32, frame_ms: usize) -> BargeInAction {
         self.on_playout_signal_adaptive(vad_prob, rms, 0.0, frame_ms)
     }
 
     /// Ambient-adaptive barge-in guard using `effective_rms_floor = self.rms_floor.max(noise_floor_rms * 2.5)`
     /// so elevated walking/street noise floors do not trigger false TTS ducking or hard stops.
-    #[allow(dead_code)] // Consumed in Wave 3 playout loop
     pub fn on_playout_signal_adaptive(
         &mut self,
         vad_prob: f32,

@@ -13,6 +13,8 @@ mod transport;
 mod voice_loop;
 
 use anyhow::{Context, Result, bail};
+use assets::resolve_silero_vad_path;
+use audio::{FRAME_SAMPLES, WavAudio};
 use backend::{
     ConversationBackend, build_conversation_backend,
     cli_harness::{default_binary_for_harness, resolve_binary_on_path},
@@ -20,24 +22,33 @@ use backend::{
 };
 use clap::Parser;
 use cli::{Cli, Commands};
-use config::{AppConfig, CliOverrides, resolve_secret, stt_api_key_env, tts_api_key_env};
+use config::{
+    AppConfig, CliOverrides, ListeningMode, resolve_secret, stt_api_key_env, tts_api_key_env,
+};
 use serde_json::json;
 use sim::{AssetPaths, SimRunArgs, run_sim};
 use speech::{
+    backchannel::BackchannelDetector,
     cloud::{CloudSttClient, CloudTtsClient},
-    init_ort, ort_dylib_filename,
+    ddsd::DdsdGate,
+    init_ort,
+    kws::Zipformer2Kws,
+    ort_dylib_filename,
+    speaker::{SpeakerVerifier, VoiceprintStore, cosine_similarity, evaluate_sv_score},
     stt::load_local_stt,
     t3_audio_cpp::T3AudioCppAdapter,
     tts::{PhononTtsSidecar, PocketTtsServer},
     turn::SmartTurnDetector,
-    vad::SileroVad,
+    vad::{IngressAudio, SIREN_PEAK_BIN_CONC_MAX, SileroVad},
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use transport::{discord_dave::DiscordDaveTransport, sip_rtp};
-use voice_loop::{LiveStt, LiveTts, OutboundTurn, VoicePipelineDeps, run_voice_pipeline};
+use voice_loop::{
+    LiveStt, LiveTts, OutboundTurn, PipelineControl, VoicePipelineDeps, run_voice_pipeline,
+};
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -87,6 +98,13 @@ async fn run_doctor(
 
     let ort_ok = assets.lib_dir.join(ort_dylib_filename()).is_file();
     let silero_ok = assets.models_dir.join("silero_vad.onnx").is_file();
+    let silero_op15_ok = assets.models_dir.join("silero_vad_16k_op15.onnx").is_file();
+    let campplus_ok = assets
+        .models_dir
+        .join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx")
+        .is_file();
+    let backchannel_ok = assets.models_dir.join("backchannel-fp32.onnx").is_file();
+    let kws_ok = assets.models_dir.join("kws-zh-en-3m/tokens.txt").is_file();
     let turn_ok = assets.models_dir.join("smart-turn-v3.2-cpu.onnx").is_file();
     let moonshine_ok = assets
         .models_dir
@@ -177,6 +195,22 @@ async fn run_doctor(
     let sip_pw_ok =
         resolve_secret(&cfg.sip.password_env, cfg.sip.password.as_deref(), &secrets).is_some();
 
+    let vp_path = cfg.effective_voiceprint_path();
+    let voiceprint_enrolled = VoiceprintStore::load(&vp_path)
+        .map(|s| !s.profiles.is_empty())
+        .unwrap_or(false);
+    let effective_listening_mode =
+        if cfg.listening.mode == ListeningMode::VoiceprintSmart && !voiceprint_enrolled {
+            if kws_ok {
+                ListeningMode::WakeWindow
+            } else {
+                ListeningMode::OpenFiltered
+            }
+        } else {
+            cfg.listening.mode
+        };
+    let ddsd_openrouter_ready = cfg.listening.ddsd.enabled && has_env("OPENROUTER_API_KEY");
+
     #[cfg(target_arch = "x86_64")]
     let avx2_ok = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
@@ -189,6 +223,15 @@ async fn run_doctor(
         "cpu_avx2": avx2_ok,
         "speech_mode": cfg.effective_speech_mode(),
         "speech_backend_label": cfg.speech_backend_label(),
+        "listening": {
+            "mode": cfg.listening.mode.to_string(),
+            "effective_mode": effective_listening_mode.to_string(),
+            "voiceprint_enrolled": voiceprint_enrolled,
+            "voiceprint_path": vp_path,
+            "ddsd_enabled": cfg.listening.ddsd.enabled,
+            "ddsd_model": cfg.listening.ddsd.model,
+            "ddsd_openrouter_ready": ddsd_openrouter_ready
+        },
         "coordinator": {
             "harness": cfg.coordinator.harness,
             "workspace_dir": cfg.coordinator.workspace_dir,
@@ -212,6 +255,10 @@ async fn run_doctor(
             "ort_dylib": ort_ok,
             "ort_dylib_name": ort_dylib_filename(),
             "silero_vad_onnx": silero_ok,
+            "silero_vad_16k_op15_onnx": silero_op15_ok,
+            "campplus_sv_onnx": campplus_ok,
+            "backchannel_fp32_onnx": backchannel_ok,
+            "kws_zipformer_zh_en": kws_ok,
             "smart_turn_v3_2_onnx": turn_ok,
             "moonshine_tiny_en_int8": moonshine_ok,
             "moonshine_v2_small": moonshine_v2_ok,
@@ -256,7 +303,9 @@ async fn run_doctor(
             cfg.approval_policy,
             cfg.ack_policy,
             if ort_ok { "ort" } else { "missing-ort" },
-            if silero_ok && turn_ok && (moonshine_v2_ok || parakeet_ok || cohere_ok || moonshine_ok)
+            if (silero_ok || silero_op15_ok)
+                && turn_ok
+                && (moonshine_v2_ok || parakeet_ok || cohere_ok || moonshine_ok)
             {
                 "onnx"
             } else {
@@ -274,6 +323,201 @@ async fn run_doctor(
     Ok(())
 }
 
+fn extract_voiced_hpf_from_wav(vad: &mut SileroVad, path: &Path) -> Result<(Vec<i16>, usize)> {
+    let wav = WavAudio::load_pcm16(path)?;
+    if wav.sample_rate != 16_000 {
+        bail!(
+            "Expected 16 kHz PCM16 WAV for {}, got {} Hz (convert with `ffmpeg -i {} -ar 16000 -ac 1 out.wav`)",
+            path.display(),
+            wav.sample_rate,
+            path.display()
+        );
+    }
+    vad.reset_all();
+    let mut voiced_hpf = Vec::new();
+    let mut all_hpf = Vec::new();
+    let mut voiced_steps = 0usize;
+    for chunk in wav.samples_i16.chunks(FRAME_SAMPLES) {
+        let steps = vad.process_ingress(&IngressAudio::live(chunk.to_vec()))?;
+        for step in steps {
+            all_hpf.extend_from_slice(&step.hpf_pcm16);
+            if !step.is_dtx_zero
+                && step.voiced_like
+                && step.peak_bin_conc <= SIREN_PEAK_BIN_CONC_MAX
+            {
+                voiced_hpf.extend_from_slice(&step.hpf_pcm16);
+                voiced_steps += 1;
+            }
+        }
+    }
+    if !voiced_hpf.is_empty() {
+        Ok((voiced_hpf, voiced_steps * 32))
+    } else if !all_hpf.is_empty() {
+        let ms = all_hpf.len() / 16;
+        Ok((all_hpf, ms))
+    } else {
+        bail!("WAV file {} contained no audio samples", path.display())
+    }
+}
+
+fn run_enroll(
+    profile: Option<String>,
+    from_wavs: Vec<PathBuf>,
+    test: Option<PathBuf>,
+    reset: bool,
+    config: Option<&Path>,
+    assets: &AssetPaths,
+) -> Result<()> {
+    let cfg = AppConfig::load(config, CliOverrides::default())?;
+    let vp_path = cfg.effective_voiceprint_path();
+    let profile_name = profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+
+    if reset {
+        let mut store = VoiceprintStore::load(&vp_path)?;
+        let removed = store.profiles.remove(&profile_name).is_some();
+        if store.profiles.is_empty() && vp_path.exists() {
+            std::fs::remove_file(&vp_path)
+                .with_context(|| format!("Failed to remove {}", vp_path.display()))?;
+        } else if removed {
+            store.save_0600(&vp_path)?;
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "reset",
+                "profile": profile_name,
+                "removed": removed,
+                "path": vp_path
+            }))?
+        );
+        return Ok(());
+    }
+
+    if !from_wavs.is_empty() {
+        if from_wavs.len() < 2 {
+            bail!(
+                "Voiceprint enrollment requires at least 2 WAV clips (5 recommended) for LOO self-calibration"
+            );
+        }
+        let ort_lib = assets.lib_dir.join(ort_dylib_filename());
+        init_ort(&ort_lib, cfg.requested_device())
+            .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
+        let mut vad = SileroVad::load(&resolve_silero_vad_path(&assets.models_dir))?;
+        let sv_path = assets
+            .models_dir
+            .join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx");
+        let mut sv = SpeakerVerifier::load(&sv_path)?;
+
+        let mut voiced_clips = Vec::with_capacity(from_wavs.len());
+        for wav_path in &from_wavs {
+            let (clip, _) = extract_voiced_hpf_from_wav(&mut vad, wav_path)?;
+            voiced_clips.push(clip);
+        }
+        let vp = sv.enroll_from_voiced_clips(&profile_name, &voiced_clips)?;
+        let mut store = VoiceprintStore::load(&vp_path)?;
+        store.profiles.insert(vp.name.clone(), vp.clone());
+        store.save_0600(&vp_path)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "profile": vp.name,
+                "clip_count": vp.clip_count,
+                "loo_min": round2(vp.loo_min as f64),
+                "loo_mean": round2(vp.loo_mean as f64),
+                "loo_max": round2(vp.loo_max as f64),
+                "t_base": round2(vp.t_base as f64),
+                "t_strict": round2(vp.t_strict as f64),
+                "path": vp_path
+            }))?
+        );
+        return Ok(());
+    }
+
+    if let Some(test_wav) = test {
+        let store = VoiceprintStore::load(&vp_path)?;
+        let vp = store
+            .profiles
+            .get(&profile_name)
+            .or_else(|| store.profiles.values().next())
+            .with_context(|| {
+                format!(
+                    "No enrolled voiceprint found at {}; run `pace enroll --from-wavs ...` or Discord `/enroll` first",
+                    vp_path.display()
+                )
+            })?;
+        let ort_lib = assets.lib_dir.join(ort_dylib_filename());
+        init_ort(&ort_lib, cfg.requested_device())
+            .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
+        let mut vad = SileroVad::load(&resolve_silero_vad_path(&assets.models_dir))?;
+        let sv_path = assets
+            .models_dir
+            .join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx");
+        let mut sv = SpeakerVerifier::load(&sv_path)?;
+
+        let (voiced_hpf, voiced_ms) = extract_voiced_hpf_from_wav(&mut vad, &test_wav)?;
+        let emb = sv.embed(&voiced_hpf)?;
+        let cos = cosine_similarity(&emb, &vp.centroid);
+        let verdict_normal = evaluate_sv_score(
+            cos,
+            voiced_ms,
+            false,
+            false,
+            cfg.listening.speaker_verif.min_score_floor,
+            vp,
+        );
+        let verdict_active_window = evaluate_sv_score(
+            cos,
+            voiced_ms,
+            true,
+            false,
+            cfg.listening.speaker_verif.min_score_floor,
+            vp,
+        );
+        let verdict_strict = evaluate_sv_score(
+            cos,
+            voiced_ms,
+            false,
+            true,
+            cfg.listening.speaker_verif.min_score_floor,
+            vp,
+        );
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "profile": vp.name,
+                "wav": test_wav,
+                "voiced_ms": voiced_ms,
+                "cosine": round2(cos as f64),
+                "t_base": round2(vp.t_base as f64),
+                "t_strict": round2(vp.t_strict as f64),
+                "verdict_normal": verdict_normal,
+                "verdict_active_window": verdict_active_window,
+                "verdict_strict_security": verdict_strict
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "PACE Speaker Voiceprint Enrollment (3D-Speaker CAM++, stored 0600 at {})",
+        vp_path.display()
+    );
+    println!("  Enroll offline from 2-5 16 kHz PCM16 WAV clips:");
+    println!("    pace enroll --from-wavs clip1.wav clip2.wav clip3.wav clip4.wav clip5.wav");
+    println!("  Verify a WAV clip against your enrolled voiceprint:");
+    println!("    pace enroll --test probe.wav");
+    println!("  Remove an enrolled voiceprint:");
+    println!("    pace enroll --reset");
+    println!("  Live voice enrollment in Discord:");
+    println!("    Join your PACE voice channel and run `/enroll`");
+    Ok(())
+}
+
 async fn init_voice_pipeline(
     cfg: &AppConfig,
     assets: &AssetPaths,
@@ -283,13 +527,91 @@ async fn init_voice_pipeline(
     let ort_lib = assets.lib_dir.join(ort_dylib_filename());
     let ort_dev = init_ort(&ort_lib, cfg.requested_device())
         .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
-    let vad = SileroVad::load(&assets.models_dir.join("silero_vad.onnx"))?;
+    let vad = SileroVad::load(&resolve_silero_vad_path(&assets.models_dir))?;
     let turn = SmartTurnDetector::load(
         &assets.models_dir.join("smart-turn-v3.2-cpu.onnx"),
         cfg.speech.turn.probe_ms,
         cfg.speech.turn.fast_commit_ms,
         cfg.speech.turn.walking_hold_ms,
     )?;
+
+    let sv_path = assets
+        .models_dir
+        .join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx");
+    let speaker_verifier = if cfg.listening.speaker_verif.enabled && sv_path.is_file() {
+        Some(Arc::new(Mutex::new(SpeakerVerifier::load(&sv_path)?)))
+    } else {
+        None
+    };
+
+    let voiceprint_path = cfg.effective_voiceprint_path();
+    let voiceprint = if voiceprint_path.is_file() {
+        match VoiceprintStore::load(&voiceprint_path) {
+            Ok(store) => {
+                let candidate = store
+                    .profiles
+                    .get("default")
+                    .or_else(|| store.profiles.values().next())
+                    .cloned();
+                match (candidate, &speaker_verifier) {
+                    (Some(vp), Some(sv_arc)) => {
+                        let expected_sha = sv_arc.lock().await.model_sha256().to_string();
+                        if vp.model_sha256.eq_ignore_ascii_case(&expected_sha) {
+                            Some(vp)
+                        } else {
+                            eprintln!(
+                                "[pace] voiceprint '{}' at {} has mismatched CAM++ SHA-256; ignoring until re-enrolled",
+                                vp.name,
+                                voiceprint_path.display()
+                            );
+                            None
+                        }
+                    }
+                    (vp, _) => vp,
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[pace] failed to read voiceprint {}: {e}; continuing unenrolled",
+                    voiceprint_path.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let bc_path = assets.models_dir.join("backchannel-fp32.onnx");
+    let backchannel = if cfg.listening.backchannel.enabled && bc_path.is_file() {
+        Some(BackchannelDetector::load(&bc_path)?)
+    } else {
+        None
+    };
+
+    let kws_dir = assets.models_dir.join("kws-zh-en-3m");
+    let need_kws = cfg.listening.mode == ListeningMode::WakeWindow
+        || (cfg.listening.mode == ListeningMode::VoiceprintSmart && voiceprint.is_none());
+    let kws = if need_kws && kws_dir.join("tokens.txt").is_file() {
+        match Zipformer2Kws::load(&kws_dir, &cfg.listening.wake_keywords) {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                eprintln!(
+                    "[pace] failed to load Zipformer2 KWS from {}: {e}",
+                    kws_dir.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let ddsd = Arc::new(DdsdGate::new(
+        cfg.listening.ddsd.clone(),
+        resolve_secret("OPENROUTER_API_KEY", None, secrets),
+        None,
+    ));
 
     let (backend, _session_label) = build_conversation_backend(cfg, secrets, None, verbose).await?;
 
@@ -380,6 +702,13 @@ async fn init_voice_pipeline(
         walking_hold_ms: cfg.speech.turn.walking_hold_ms,
         hotwords_enabled: cfg.speech.stt.hotwords_enabled.unwrap_or(true),
         verbose,
+        listening: cfg.listening.clone(),
+        speaker_verifier,
+        voiceprint,
+        voiceprint_path,
+        backchannel,
+        kws,
+        ddsd,
     };
     Ok((deps, backend, ort_dev.actual))
 }
@@ -395,6 +724,7 @@ async fn run_start(
     project: Option<&str>,
     approval_policy: Option<&str>,
     ack_policy: Option<&str>,
+    listening_mode: Option<&str>,
     assets: &AssetPaths,
     verbose: bool,
 ) -> Result<()> {
@@ -408,6 +738,7 @@ async fn run_start(
             project,
             approval_policy,
             ack_policy,
+            listening_mode,
             ..Default::default()
         },
     )?;
@@ -435,11 +766,12 @@ async fn run_start(
                 sd_ctrl.cancel();
             });
 
-            let (in_tx, in_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+            let (in_tx, in_rx) = mpsc::unbounded_channel::<IngressAudio>();
             let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<OutboundTurn>();
             let (sip_out_tx, sip_out_rx) =
                 mpsc::unbounded_channel::<(Vec<u8>, CancellationToken)>();
             let (call_started_tx, call_started_rx) = mpsc::unbounded_channel::<()>();
+            let (_control_tx, control_rx) = mpsc::unbounded_channel::<PipelineControl>();
 
             let sd_bridge = shutdown.clone();
             let bridge_task = tokio::spawn(async move {
@@ -500,6 +832,7 @@ async fn run_start(
                 shutdown.clone(),
                 in_rx,
                 call_started_rx,
+                control_rx,
                 turn_tx,
             ));
 
@@ -526,6 +859,7 @@ async fn run_start(
             .await;
             bridge_task.abort();
             loop_task.abort();
+            drop(_control_tx);
             let _ = backend.disconnect().await;
             res
         }
@@ -559,22 +893,25 @@ async fn run_start(
                     sd_ctrl.cancel();
                 });
 
-                let (in_tx, in_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+                let (in_tx, in_rx) = mpsc::unbounded_channel::<IngressAudio>();
                 let (turn_tx, turn_rx) = mpsc::unbounded_channel::<OutboundTurn>();
                 let (call_started_tx, call_started_rx) = mpsc::unbounded_channel::<()>();
+                let (control_tx, control_rx) = mpsc::unbounded_channel::<PipelineControl>();
 
                 let loop_task = tokio::spawn(run_voice_pipeline(
                     deps,
                     shutdown.clone(),
                     in_rx,
                     call_started_rx,
+                    control_rx,
                     turn_tx,
                 ));
 
                 println!(
-                    "PACE Discord Voice DAVE daemon starting (harness={}, speech={}, approval={}, ack={}, device={}, allowed_users={})",
+                    "PACE Discord Voice DAVE daemon starting (harness={}, speech={}, listening={}, approval={}, ack={}, device={}, allowed_users={})",
                     cfg.coordinator.harness,
                     cfg.speech_backend_label(),
+                    cfg.listening.mode,
                     cfg.approval_policy,
                     cfg.ack_policy,
                     actual_dev,
@@ -587,6 +924,8 @@ async fn run_start(
                     in_tx,
                     turn_rx,
                     call_started_tx,
+                    control_tx,
+                    cfg.listening.unmute_opens_window,
                     backend.clone(),
                     verbose,
                 )
@@ -625,7 +964,7 @@ async fn main() -> Result<()> {
             skip_download,
             config,
             assets_dir,
-            listening_mode: _,
+            listening_mode,
         } => {
             setup::run_setup(setup::SetupArgs {
                 non_interactive,
@@ -634,13 +973,33 @@ async fn main() -> Result<()> {
                 harness: harness.as_deref(),
                 workspace: workspace.as_deref(),
                 model: model.as_deref(),
+                listening_mode: listening_mode.as_deref(),
                 skip_download,
                 config_path: config.as_deref(),
                 assets_dir: assets_dir.as_deref(),
             })
             .await
         }
-        Commands::Enroll { .. } => bail!("pace enroll will be wired in Wave 3"),
+        Commands::Enroll {
+            profile,
+            from_wavs,
+            test,
+            reset,
+            config,
+            assets_dir,
+            models_dir,
+            lib_dir,
+        } => {
+            let assets = AssetPaths::resolve(
+                assets_dir.as_deref(),
+                models_dir.as_deref(),
+                None,
+                lib_dir.as_deref(),
+                None,
+                None,
+            );
+            run_enroll(profile, from_wavs, test, reset, config.as_deref(), &assets)
+        }
         Commands::InstallSkill { harness, dir } => {
             let extra = dir.into_iter().collect::<Vec<_>>();
             let installed = skill::install_pace_voice_skill(harness.as_deref(), &extra)?;
@@ -683,7 +1042,7 @@ async fn main() -> Result<()> {
             project,
             approval_policy,
             ack_policy,
-            listening_mode: _,
+            listening_mode,
             assets_dir,
             models_dir,
             bin_dir,
@@ -708,6 +1067,7 @@ async fn main() -> Result<()> {
                 project.as_deref(),
                 approval_policy.as_deref(),
                 ack_policy.as_deref(),
+                listening_mode.as_deref(),
                 &assets,
                 verbose,
             )
@@ -746,7 +1106,7 @@ async fn main() -> Result<()> {
             speech_backend,
             approval_policy,
             ack_policy,
-            listening_mode: _,
+            listening_mode,
             device,
             cloud_base_url,
             coalesce_ms,
@@ -773,6 +1133,7 @@ async fn main() -> Result<()> {
                 speech_backend: speech_backend.as_deref(),
                 approval_policy: approval_policy.as_deref(),
                 ack_policy: ack_policy.as_deref(),
+                listening_mode: listening_mode.as_deref(),
                 device: device.as_deref(),
                 cloud_base_url: cloud_base_url.as_deref(),
                 coalesce_ms,

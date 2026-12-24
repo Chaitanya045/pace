@@ -72,7 +72,6 @@ pub fn default_secrets_path() -> PathBuf {
     default_config_dir().join("secrets.json")
 }
 
-#[allow(dead_code)] // Consumed in Wave 2/3 speaker verification & enrollment
 pub fn default_voiceprint_path() -> PathBuf {
     default_config_dir().join("voiceprint.json")
 }
@@ -122,7 +121,6 @@ pub fn write_secrets_0600(path: &Path, secrets: &HashMap<String, String>) -> Res
 
 /// Resolves the Silero VAD ONNX path, preferring v6.3 opset-15 (`silero_vad_16k_op15.onnx`)
 /// with fallback to legacy `silero_vad.onnx`.
-#[allow(dead_code)] // Consumed in Wave 2/3 runtime & doctor wiring
 pub fn resolve_silero_vad_path(models_dir: &Path) -> PathBuf {
     let op15 = models_dir.join("silero_vad_16k_op15.onnx");
     if op15.is_file() {
@@ -158,7 +156,6 @@ pub fn intentional_voice_assets() -> Vec<AssetSpec> {
 }
 
 /// Returns the pinned archive spec for the streaming Zipformer zh-en 3M keyword spotter (`chunk-8`).
-#[allow(dead_code)] // Consumed in Wave 2/3 setup & KWS download wiring
 pub fn kws_zh_en_archive_spec() -> AssetSpec {
     AssetSpec {
         id: "kws-zh-en-3m",
@@ -591,7 +588,6 @@ pub fn verify_and_extract_targz_member(
 /// Extracts named regular-file members from a `.tar.bz2` archive into caller-supplied destinations.
 /// Rejects path traversal / absolute paths, skips non-regular files (symlinks, dirs), writes via
 /// atomic `.extract.part` -> rename, and errors if any requested member is missing.
-#[allow(dead_code)] // Consumed in Wave 2/3 KWS download & tests
 pub fn verify_and_extract_tarbz2_members(
     archive_path: &Path,
     members: &[(&str, PathBuf)],
@@ -835,7 +831,6 @@ pub async fn download_verified_asset(
 
 /// Downloads and verifies the streaming Zipformer zh-en 3M KWS `.tar.bz2` archive and extracts
 /// the 5 required chunk-8 files into `data_dir/models/kws-zh-en-3m/`.
-#[allow(dead_code)] // Consumed in Wave 2/3 setup & KWS initialization
 pub async fn download_verified_kws_zh_en(
     client: &Client,
     data_dir: &Path,

@@ -216,7 +216,6 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Enrolled speaker voiceprint with Leave-One-Out (LOO) self-calibrated thresholds.
-#[allow(dead_code)] // Consumed in Wave 3 enrollment & voice loop
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceprintProfile {
     pub name: String,
@@ -232,13 +231,11 @@ pub struct VoiceprintProfile {
 }
 
 /// Persistent `0600` voiceprint store (`~/.config/pace/voiceprint.json`).
-#[allow(dead_code)] // Consumed in Wave 3 enrollment & voice loop
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VoiceprintStore {
     pub profiles: BTreeMap<String, VoiceprintProfile>,
 }
 
-#[allow(dead_code)]
 impl VoiceprintStore {
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -334,14 +331,12 @@ pub fn calibrate_profile_from_embeddings(
 }
 
 /// Local `3D-Speaker CAM++` ONNX speaker verifier (`[1, T, 80]` -> `[1, 512]`, L2-normalized).
-#[allow(dead_code)] // Consumed in Wave 3 voice loop & enrollment
 pub struct SpeakerVerifier {
     session: Session,
     fbank: KaldiFbankExtractor,
     model_sha256: String,
 }
 
-#[allow(dead_code)]
 impl SpeakerVerifier {
     pub fn load(model_path: &Path) -> Result<Self> {
         let (model_sha256, _) = sha256_file_hex(model_path)
@@ -413,7 +408,6 @@ impl SpeakerVerifier {
 /// **Security invariant:** When `strict_security == true` (pending approval / destructive action),
 /// ZERO duration relaxation and ZERO active-window relaxation are applied:
 /// requires `cos >= profile.t_strict.max(0.48)`, with no `Uncertain` gray band.
-#[allow(dead_code)] // Consumed in Wave 3 voice loop & DDSD gating
 pub fn evaluate_sv_score(
     cos: f32,
     voiced_ms: usize,

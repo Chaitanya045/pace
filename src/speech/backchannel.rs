@@ -11,7 +11,6 @@ use std::path::Path;
 pub const BACKCHANNEL_CHUNK_SAMPLES: usize = 640; // 40 ms @ 16 kHz (2 x 20 ms frames)
 
 /// Streaming neural backchannel vs floor-take probability verdict for a 40 ms audio chunk.
-#[allow(dead_code)] // Consumed in Wave 3 playout barge-in guard
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackchannelVerdict {
     pub p_backchannel: f32,
@@ -69,14 +68,12 @@ impl ChunkAccumulator {
 }
 
 /// Streaming Pipecat backchannel detector loading pure FP32 `backchannel-fp32.onnx` (`intra_threads = 1`).
-#[allow(dead_code)] // Consumed in Wave 3 voice loop
 pub struct BackchannelDetector {
     session: Session,
     caches: Vec<CacheBuffer>,
     accumulator: ChunkAccumulator,
 }
 
-#[allow(dead_code)]
 impl BackchannelDetector {
     pub fn load(model_path: &Path) -> Result<Self> {
         let session = load_session(model_path, 1)?;

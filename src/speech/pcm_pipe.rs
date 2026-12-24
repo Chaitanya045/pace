@@ -630,18 +630,15 @@ fn synth_earcon(sample_rate: u32) -> Vec<u8> {
 }
 
 /// Rising C5 (523.25 Hz) -> G5 (783.99 Hz) 85 ms wake-window earcon at -18 dBFS.
-#[allow(dead_code)] // Consumed in Wave 2/3 wake-window audio cues
 pub fn wake_earcon_pcm16_le(sample_rate: u32) -> Vec<u8> {
     synth_two_tone_earcon(sample_rate, 85, 523.25, 783.99, 0.125)
 }
 
 /// Falling G5 (783.99 Hz) -> C5 (523.25 Hz) 90 ms standby earcon at -22 dBFS.
-#[allow(dead_code)] // Consumed in Wave 2/3 wake-window audio cues
 pub fn standby_earcon_pcm16_le(sample_rate: u32) -> Vec<u8> {
     synth_two_tone_earcon(sample_rate, 90, 783.99, 523.25, 0.0794)
 }
 
-#[allow(dead_code)] // Helper for wake/standby earcons consumed in Wave 2/3
 fn synth_two_tone_earcon(
     sample_rate: u32,
     duration_ms: usize,

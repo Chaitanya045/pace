@@ -2,7 +2,8 @@
 
 use crate::assets::{
     assets_for_mode, default_config_path, default_data_dir, default_secrets_path,
-    download_verified_asset, load_manifest_lock, save_manifest_lock, write_secrets_0600,
+    download_verified_asset, download_verified_kws_zh_en, load_manifest_lock,
+    resolve_silero_vad_path, save_manifest_lock, write_secrets_0600,
 };
 use crate::backend::{
     AckPolicy, ApprovalPolicy,
@@ -10,8 +11,8 @@ use crate::backend::{
     t3code::register_t3_project,
 };
 use crate::config::{
-    AppConfig, BackendEndpointConfig, expand_tilde, load_secrets_map, stt_api_key_env,
-    tts_api_key_env,
+    AppConfig, BackendEndpointConfig, ListeningMode, expand_tilde, load_secrets_map,
+    stt_api_key_env, tts_api_key_env,
 };
 use crate::skill::{canonical_skill_path, install_pace_voice_skill};
 use crate::speech::{
@@ -25,6 +26,7 @@ use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +37,7 @@ pub struct SetupArgs<'a> {
     pub harness: Option<&'a str>,
     pub workspace: Option<&'a Path>,
     pub model: Option<&'a str>,
+    pub listening_mode: Option<&'a str>,
     pub skip_download: bool,
     pub config_path: Option<&'a Path>,
     pub assets_dir: Option<&'a Path>,
@@ -464,7 +467,61 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         let _ = register_t3_project(&workspace_dir, None, None);
     }
 
-    // Step 4/5: Approval policy
+    // Step 4/5: Approval policy & intentional-voice listening mode
+    let has_openrouter_key = std::env::var("OPENROUTER_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.is_empty())
+        || secrets
+            .get("OPENROUTER_API_KEY")
+            .is_some_and(|v| !v.is_empty());
+
+    let chosen_listening_mode = if let Some(lm) = args.listening_mode {
+        ListeningMode::from_str(lm)?
+    } else if interactive {
+        let mut sel = cliclack::select("Intentional-voice listening mode:");
+        if has_openrouter_key {
+            sel = sel
+                .item(
+                    "voiceprint-smart",
+                    "Voiceprint-Smart (Recommended)",
+                    "CAM++ speaker verification + OpenRouter ZDR micro-gate (ignores bystanders & side-talk)",
+                )
+                .item(
+                    "wake-window",
+                    "Wake-Window (100% local offline)",
+                    "Local Zipformer2 'Hey PACE' wake word + 20 s active conversation window",
+                )
+                .item(
+                    "open-filtered",
+                    "Open-Filtered",
+                    "Stage-1 acoustic DSP + backchannel filter (always-listening)",
+                );
+        } else {
+            sel = sel
+                .item(
+                    "wake-window",
+                    "Wake-Window (Recommended for local-only)",
+                    "Local Zipformer2 'Hey PACE' wake word + 20 s active conversation window (zero API keys)",
+                )
+                .item(
+                    "voiceprint-smart",
+                    "Voiceprint-Smart",
+                    "CAM++ speaker verification + DDSD gate (adds ZDR micro-gate when OPENROUTER_API_KEY is set)",
+                )
+                .item(
+                    "open-filtered",
+                    "Open-Filtered",
+                    "Stage-1 acoustic DSP + backchannel filter (always-listening)",
+                );
+        }
+        ListeningMode::from_str(sel.interact()?)?
+    } else if has_openrouter_key {
+        ListeningMode::VoiceprintSmart
+    } else {
+        ListeningMode::WakeWindow
+    };
+    cfg.listening.mode = chosen_listening_mode;
+
     if interactive {
         if harness == "t3code" {
             let appr_choice = cliclack::select("Step 4/5: Command approval policy:")
@@ -558,6 +615,12 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         for spec in &specs {
             let _ = download_verified_asset(&download_http, spec, &data_dir, &mut lock).await?;
         }
+        if matches!(
+            cfg.listening.mode,
+            ListeningMode::WakeWindow | ListeningMode::VoiceprintSmart
+        ) {
+            let _ = download_verified_kws_zh_en(&download_http, &data_dir, &mut lock).await?;
+        }
         save_manifest_lock(&data_dir, &lock)?;
         run_local_smoke_checks(&cfg, &data_dir, interactive).await?;
     }
@@ -578,7 +641,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
             }
         }
         cliclack::outro(format!(
-            "All set! Config saved to {}. Run `pace start --config {}` to start walking.",
+            "All set! Config saved to {}. Run `pace start --config {}` to start walking.\nTip: Enroll your voiceprint via `/enroll` in Discord or `pace enroll --from-wavs clip1.wav clip2.wav clip3.wav clip4.wav clip5.wav`.",
             cfg_path.display(),
             cfg_path.display()
         ))?;
@@ -588,16 +651,20 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| canonical_skill_path().display().to_string());
         println!(
-            "PACE setup complete: config={} transport={} speech={}/{} harness={} workspace={} approval_policy={} ack_policy={} skill={}",
+            "PACE setup complete: config={} transport={} speech={}/{} listening={} harness={} workspace={} approval_policy={} ack_policy={} skill={}",
             cfg_path.display(),
             cfg.transport.mode,
             cfg.speech.stt.mode,
             cfg.speech.stt.provider,
+            cfg.listening.mode,
             cfg.coordinator.harness,
             workspace_dir.display(),
             cfg.approval_policy,
             cfg.ack_policy,
             skill_summary
+        );
+        println!(
+            "Tip: Enroll your voiceprint via `/enroll` in Discord or `pace enroll --from-wavs <wavs...>`."
         );
     }
 
@@ -711,7 +778,7 @@ async fn run_local_smoke_checks(cfg: &AppConfig, data_dir: &Path, interactive: b
     let ort_lib = data_dir.join("lib").join(ort_dylib_filename());
     if ort_lib.is_file() {
         let _ = init_ort(&ort_lib, "cpu")?;
-        let _ = SileroVad::load(&data_dir.join("models/silero_vad.onnx"))?;
+        let _ = SileroVad::load(&resolve_silero_vad_path(&data_dir.join("models")))?;
         let _ = SmartTurnDetector::load(
             &data_dir.join("models/smart-turn-v3.2-cpu.onnx"),
             240,

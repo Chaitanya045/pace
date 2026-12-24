@@ -23,6 +23,13 @@
     "pocket_language": "english_2026-10_wer_rl",
     "t3_voice_url": "http://127.0.0.1:3773"
   },
+  "listening": {
+    "mode": "wake-window",
+    "active_window_ms": 20000,
+    "approval_window_ms": 30000,
+    "wake_keywords": ["hey pace", "okay pace"],
+    "unmute_opens_window": false
+  },
   "coordinator": {
     "harness": "t3code",
     "title": "PACE Voice"

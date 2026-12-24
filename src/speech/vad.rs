@@ -20,14 +20,12 @@ pub const SIREN_PEAK_BIN_CONC_MAX: f32 = 0.82;
 
 /// Tagged audio ingress chunk carrying transport-level synthetic silence metadata so
 /// `SilenceFeeder` / Opus DTX digital zeros never collapse the adaptive noise floor.
-#[allow(dead_code)] // Consumed in Wave 3 voice-loop ingress wiring
 #[derive(Debug, Clone)]
 pub struct IngressAudio {
     pub samples: Vec<i16>,
     pub is_synthetic_silence: bool,
 }
 
-#[allow(dead_code)] // Consumed in Wave 3 voice-loop ingress wiring
 impl IngressAudio {
     pub fn live(samples: Vec<i16>) -> Self {
         Self {
@@ -45,7 +43,6 @@ impl IngressAudio {
 }
 
 /// Output emitted strictly when a full 512-sample (32 ms) Silero VAD + acoustic DSP window ran.
-#[allow(dead_code)] // Consumed in Wave 3 voice-loop Stage-1 gating
 #[derive(Debug, Clone)]
 pub struct VadStep512 {
     pub prob: f32,
@@ -282,14 +279,12 @@ impl Default for SpectralAnalyzer {
 }
 
 /// 5-of-7 voiced speech onset hysteresis ring buffer operating strictly on genuine 512-sample steps.
-#[allow(dead_code)] // Consumed in Wave 3 voice-loop onset gating
 #[derive(Debug, Clone)]
 pub struct OnsetHysteresis {
     ring: VecDeque<bool>,
     triggered: bool,
 }
 
-#[allow(dead_code)]
 impl OnsetHysteresis {
     pub const WINDOW_LEN: usize = 7;
     pub const REQUIRED_HITS: usize = 5;
@@ -343,7 +338,6 @@ impl Default for OnsetHysteresis {
 }
 
 /// Summary statistics for voiced-only utterance commit gating.
-#[allow(dead_code)] // Consumed in Wave 3 voice-loop commit gate
 #[derive(Debug, Clone)]
 pub struct VoicedCommitStats {
     pub voiced_ms: usize,
@@ -358,7 +352,6 @@ pub struct VoicedCommitStats {
 /// - `voiced_ms >= 224`
 /// - `voiced_snr_p90_db >= 6.0`
 /// - `harmonic_ratio >= 0.25`
-#[allow(dead_code)] // Consumed in Wave 3 voice-loop commit gate
 pub fn evaluate_voiced_commit(steps: &[VadStep512]) -> VoicedCommitStats {
     let mut voiced_snrs: Vec<f32> = Vec::new();
     let mut harmonic_hits = 0usize;
@@ -446,13 +439,11 @@ impl SileroVad {
     }
 
     /// Resets all streaming state including the learned adaptive noise floor.
-    #[allow(dead_code)]
     pub fn reset_all(&mut self) {
         self.reset();
         self.noise_floor.reset();
     }
 
-    #[allow(dead_code)] // Consumed in Wave 3 adaptive barge-in guard
     pub fn noise_floor_rms(&self) -> f32 {
         self.noise_floor.floor_rms()
     }
@@ -465,7 +456,6 @@ impl SileroVad {
     /// Processes an `IngressAudio` chunk and emits `VadStep512` strictly for each genuine
     /// 512-sample (32 ms) window that executed — never emitting stale probabilities when the
     /// FIFO has fewer than 512 samples.
-    #[allow(dead_code)] // Consumed in Wave 3 voice loop
     pub fn process_ingress(&mut self, ingress: &IngressAudio) -> Result<Vec<VadStep512>> {
         self.process_slice(&ingress.samples, ingress.is_synthetic_silence)
     }

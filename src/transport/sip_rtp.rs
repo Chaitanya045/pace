@@ -2,6 +2,7 @@ use crate::audio::{
     WavAudio, resample_8k_to_16k_streaming, resample_16k_to_8k, resample_24k_to_8k,
 };
 use crate::config::{Ipv4Cidr, SipConfig};
+use crate::speech::vad::IngressAudio;
 use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
 use std::collections::HashMap;
@@ -439,7 +440,7 @@ pub async fn serve_sip_daemon(
     cfg: SipConfig,
     password: String,
     shutdown: CancellationToken,
-    in_tx: mpsc::UnboundedSender<Vec<i16>>,
+    in_tx: mpsc::UnboundedSender<IngressAudio>,
     out_rx: mpsc::UnboundedReceiver<(Vec<u8>, CancellationToken)>,
     call_started_tx: Option<mpsc::UnboundedSender<()>>,
     verbose: bool,
@@ -482,7 +483,7 @@ async fn serve_sip_daemon_with_sockets(
     cfg: SipConfig,
     password: String,
     shutdown: CancellationToken,
-    in_tx: mpsc::UnboundedSender<Vec<i16>>,
+    in_tx: mpsc::UnboundedSender<IngressAudio>,
     mut out_rx: mpsc::UnboundedReceiver<(Vec<u8>, CancellationToken)>,
     call_started_tx: Option<mpsc::UnboundedSender<()>>,
     verbose: bool,
@@ -791,7 +792,10 @@ async fn serve_sip_daemon_with_sockets(
                                 );
                             }
                             if tx
-                                .send(pcmu_8k_to_pcm16_16k_streaming(payload, &mut prev_sample))
+                                .send(IngressAudio::live(pcmu_8k_to_pcm16_16k_streaming(
+                                    payload,
+                                    &mut prev_sample,
+                                )))
                                 .is_err()
                             {
                                 break;
@@ -861,7 +865,7 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
     let cli_rtp = UdpSocket::bind("127.0.0.1:0").await?;
     let cli_rtp_port = cli_rtp.local_addr()?.port();
 
-    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<IngressAudio>();
     let (out_tx, out_rx) = mpsc::unbounded_channel::<(Vec<u8>, CancellationToken)>();
     let shutdown = CancellationToken::new();
 
@@ -903,8 +907,8 @@ pub async fn run_loopback_selftest() -> Result<SipLoopbackReport> {
                 _ = sd_echo.cancelled() => break,
                 next = in_rx.recv() => next,
             };
-            let Some(pcm16_16k) = chunk else { break };
-            let pcm16_8k = resample_16k_to_8k(&pcm16_16k);
+            let Some(ingress) = chunk else { break };
+            let pcm16_8k = resample_16k_to_8k(&ingress.samples);
             for s in pcm16_8k {
                 collected_pcmu.push(linear_to_ulaw(s / 2));
             }

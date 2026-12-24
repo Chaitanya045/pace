@@ -107,6 +107,7 @@ pub fn pcm16_to_f32(samples: &[i16]) -> Vec<f32> {
     samples.iter().map(|&s| s as f32 / 32768.0).collect()
 }
 
+#[allow(dead_code)]
 pub fn pcm16_rms(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -185,7 +186,6 @@ pub fn resample_8k_to_16k_streaming(samples: &[i16], prev_sample: &mut Option<i1
 }
 
 /// 2nd-order `f64` Direct Form II transposed Butterworth high-pass filter at 80 Hz (16 kHz).
-#[allow(dead_code)] // Consumed in Wave 2/3 Stage-1 acoustic front-end
 #[derive(Debug, Clone)]
 pub struct ButterworthHpf80 {
     b0: f64,
@@ -197,7 +197,6 @@ pub struct ButterworthHpf80 {
     z2: f64,
 }
 
-#[allow(dead_code)] // Consumed in Wave 2/3 Stage-1 acoustic front-end
 impl ButterworthHpf80 {
     pub fn new() -> Self {
         let w0 = 2.0 * std::f64::consts::PI * 80.0 / 16_000.0;
@@ -232,6 +231,7 @@ impl ButterworthHpf80 {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn process_i16(&mut self, sample: i16) -> f32 {
         self.process_sample(sample as f32 / 32_768.0)
     }
@@ -244,7 +244,6 @@ impl Default for ButterworthHpf80 {
 }
 
 /// 2nd-order `f64` Direct Form II transposed Butterworth low-pass filter at 3400 Hz (16 kHz).
-#[allow(dead_code)] // Consumed in Wave 2/3 Stage-1 spectral/pitch analysis
 #[derive(Debug, Clone)]
 pub struct ButterworthLpf3400 {
     b0: f64,
@@ -256,7 +255,6 @@ pub struct ButterworthLpf3400 {
     z2: f64,
 }
 
-#[allow(dead_code)] // Consumed in Wave 2/3 Stage-1 spectral/pitch analysis
 impl ButterworthLpf3400 {
     pub fn new() -> Self {
         let w0 = 2.0 * std::f64::consts::PI * 3_400.0 / 16_000.0;
@@ -291,6 +289,7 @@ impl ButterworthLpf3400 {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn process_i16(&mut self, sample: i16) -> f32 {
         self.process_sample(sample as f32 / 32_768.0)
     }
@@ -337,6 +336,7 @@ pub fn normalize_pcm16_for_stt_capped(samples: &[i16], voiced_snr_db: f32) -> (V
 
 /// Removes DC offset and applies gentle peak gain (target 22_000, max 4.0x / +12 dB when peak >= 120).
 /// Returns `(normalized_samples, rms_norm_0_to_1, raw_peak)`.
+#[allow(dead_code)]
 pub fn normalize_pcm16_for_stt(samples: &[i16]) -> (Vec<i16>, f32, i16) {
     normalize_pcm16_for_stt_capped(samples, f32::INFINITY)
 }
