@@ -22,6 +22,7 @@ pub struct CloudSttClient {
     endpoint: Option<String>,
     api_key: Option<String>,
     sim_base_url: Option<String>,
+    session_id: String,
 }
 
 impl CloudSttClient {
@@ -42,6 +43,7 @@ impl CloudSttClient {
         };
         Self {
             client: Client::builder()
+                .user_agent(concat!("pace/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
@@ -51,6 +53,7 @@ impl CloudSttClient {
             endpoint: endpoint.map(|s| s.trim_end_matches('/').to_string()),
             api_key,
             sim_base_url: sim_base_url.map(|s| s.trim_end_matches('/').to_string()),
+            session_id: format!("pace-{}", uuid::Uuid::new_v4().simple()),
         }
     }
 
@@ -133,23 +136,28 @@ impl CloudSttClient {
                         "Transcribe the user's speech verbatim in plain text with no commentary. Known project and thread vocabulary: {prompt_vocab}"
                     )
                 };
-                let mut req = self.client.post(&url).json(&json!({
-                    "model": self.model,
-                    "temperature": 0.0,
-                    "max_tokens": 128,
-                    "messages": [
-                        { "role": "system", "content": sys },
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "input_audio",
-                                    "input_audio": { "data": b64, "format": "wav" }
-                                }
-                            ]
-                        }
-                    ]
-                }));
+                let mut req = self
+                    .client
+                    .post(&url)
+                    .header("x-opencode-session", &self.session_id)
+                    .json(&json!({
+                        "model": self.model,
+                        "temperature": 0.0,
+                        "max_tokens": 256,
+                        "reasoning_effort": "none",
+                        "messages": [
+                            { "role": "system", "content": sys },
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "input_audio",
+                                        "input_audio": { "data": b64, "format": "wav" }
+                                    }
+                                ]
+                            }
+                        ]
+                    }));
                 if is_sim {
                     if let Some(hint) = sim_transcript_hint {
                         req = req.header("X-Sim-Transcript", hint);
@@ -162,8 +170,11 @@ impl CloudSttClient {
                     req = req.bearer_auth(key);
                 }
                 let body: Value = req.send().await?.error_for_status()?.json().await?;
-                let text = body["choices"][0]["message"]["content"]
+                let msg = &body["choices"][0]["message"];
+                let text = msg["content"]
                     .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| msg["reasoning"].as_str())
                     .unwrap_or("")
                     .trim()
                     .to_string();

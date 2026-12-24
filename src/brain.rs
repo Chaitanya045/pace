@@ -33,6 +33,7 @@ pub struct VoiceBrain {
     sim_base_url: Option<String>,
     api_key: Option<String>,
     http: Client,
+    session_id: String,
 }
 
 impl VoiceBrain {
@@ -42,9 +43,11 @@ impl VoiceBrain {
             sim_base_url: sim_base_url.map(|s| s.trim_end_matches('/').to_string()),
             api_key,
             http: Client::builder()
+                .user_agent(concat!("pace/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
+            session_id: format!("pace-{}", uuid::Uuid::new_v4().simple()),
         }
     }
 
@@ -434,7 +437,7 @@ impl VoiceBrain {
             "opencode-go" => {
                 payload["temperature"] = json!(0.2);
                 payload["max_tokens"] = json!(256);
-                payload["reasoning_effort"] = json!("low");
+                payload["reasoning_effort"] = json!("none");
             }
             "ollama" => {
                 payload["temperature"] = json!(0.1);
@@ -511,6 +514,9 @@ impl VoiceBrain {
         provider: &str,
     ) -> Result<Value> {
         let mut req = self.http.post(url).json(payload);
+        if provider == "opencode-go" {
+            req = req.header("x-opencode-session", &self.session_id);
+        }
         if send_auth {
             let key = self.api_key.as_deref().with_context(|| {
                 format!(
