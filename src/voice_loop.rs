@@ -1,7 +1,9 @@
 use crate::audio::{self, FRAME_MS, FRAME_SAMPLES};
 use crate::backend::t3code::T3CodeDualBackend;
-use crate::brain::VoiceBrain;
-use crate::registry::{SessionRegistry, sanitize_spoken};
+use crate::brain::{VoiceBrain, is_list_threads_query};
+use crate::registry::{
+    ApprovalDecision, MatchResult, SessionRegistry, classify_approval_utterance, sanitize_spoken,
+};
 use crate::speech::{
     cloud::{CloudSttClient, CloudTtsClient},
     normalizer::{NormalizationProfile, normalize_for_tts},
@@ -126,6 +128,11 @@ pub struct OutboundTurn {
     pub volume_rx: watch::Receiver<f32>,
     pub telemetry: Arc<PlaybackTelemetry>,
     pub companion_note_rx: tokio::sync::oneshot::Receiver<Option<CompanionNotice>>,
+}
+
+struct BackgroundFollowUp {
+    spoken_text: String,
+    notice: Option<CompanionNotice>,
 }
 
 struct ActivePlayback {
@@ -257,6 +264,10 @@ pub async fn run_voice_pipeline(
     let mut commit_target_ms = walking_hold_ms;
     let mut active_playback: Option<ActivePlayback> = None;
     let mut active_worker: Option<CancellationToken> = None;
+    let mut call_cancel = shutdown.child_token();
+    let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BackgroundFollowUp>();
+    let mut pending_bg_followups: VecDeque<BackgroundFollowUp> = VecDeque::new();
+    let mut turn_seq: u64 = 0;
     let mut duck_guard = DuckAndVerifyGuard::default();
     let mut seen_approvals: HashSet<String> = HashSet::new();
     let mut burst_tick = tokio::time::interval(Duration::from_millis(250));
@@ -289,6 +300,9 @@ pub async fn run_voice_pipeline(
                 if let Some(prev_w) = active_worker.take() {
                     prev_w.cancel();
                 }
+                call_cancel.cancel();
+                call_cancel = shutdown.child_token();
+                pending_bg_followups.clear();
                 brain.reset_conversation().await;
 
                 let greeting = "PACE connected. Ready when you are.".to_string();
@@ -297,8 +311,45 @@ pub async fn run_voice_pipeline(
                 }
                 speak_static_async(greeting, None, tts.clone(), &shutdown, &out_tx, &mut active_playback);
             }
+            Some(followup) = bg_rx.recv() => {
+                let playing_now = active_playback
+                    .as_ref()
+                    .is_some_and(|p| p.telemetry.in_playback_or_echo_tail(220) && !p.cancel.is_cancelled());
+                if !speech_started && !playing_now {
+                    if verbose {
+                        eprintln!("[pace] delivering background reply: {:?}", followup.spoken_text);
+                    }
+                    speak_static_async(
+                        followup.spoken_text,
+                        followup.notice,
+                        tts.clone(),
+                        &shutdown,
+                        &out_tx,
+                        &mut active_playback,
+                    );
+                } else {
+                    pending_bg_followups.push_back(followup);
+                }
+            }
             _ = burst_tick.tick() => {
                 if !speech_started {
+                    let playing_now = active_playback
+                        .as_ref()
+                        .is_some_and(|p| p.telemetry.in_playback_or_echo_tail(220) && !p.cancel.is_cancelled());
+                    if !playing_now && let Some(followup) = pending_bg_followups.pop_front() {
+                        if verbose {
+                            eprintln!("[pace] delivering queued background reply: {:?}", followup.spoken_text);
+                        }
+                        speak_static_async(
+                            followup.spoken_text,
+                            followup.notice,
+                            tts.clone(),
+                            &shutdown,
+                            &out_tx,
+                            &mut active_playback,
+                        );
+                        continue;
+                    }
                     let pending_new = {
                         let reg = registry.lock().await;
                         reg.peek_approval().cloned().filter(|a| !seen_approvals.contains(&a.request_id))
@@ -426,7 +477,7 @@ pub async fn run_voice_pipeline(
                     let is_speech = if in_speech { prob >= 0.30 } else { prob >= 0.45 };
                     if !speech_started {
                         pre_roll.push_back(frame);
-                        if pre_roll.len() > 7 {
+                        if pre_roll.len() > 10 {
                             pre_roll.pop_front();
                         }
                         if is_speech {
@@ -531,6 +582,10 @@ pub async fn run_voice_pipeline(
                                 let brain_c = brain.clone();
                                 let reg_c = registry.clone();
                                 let backend_c = backend.clone();
+                                let call_cancel_c = call_cancel.clone();
+                                let bg_tx_c = bg_tx.clone();
+                                let seq = turn_seq;
+                                turn_seq = turn_seq.wrapping_add(1);
                                 tokio::spawn(async move {
                                     run_turn_worker(
                                         utt,
@@ -539,6 +594,7 @@ pub async fn run_voice_pipeline(
                                         peak,
                                         hotwords_enabled,
                                         verbose,
+                                        seq,
                                         stt_c,
                                         tts_c,
                                         brain_c,
@@ -547,6 +603,8 @@ pub async fn run_voice_pipeline(
                                         pipe_writer,
                                         note_tx,
                                         worker_cancel,
+                                        call_cancel_c,
+                                        bg_tx_c,
                                     )
                                     .await;
                                 });
@@ -567,6 +625,7 @@ async fn run_turn_worker(
     peak: i16,
     hotwords_enabled: bool,
     verbose: bool,
+    turn_seq: u64,
     stt: Arc<Mutex<LiveStt>>,
     tts: Arc<LiveTts>,
     brain: VoiceBrain,
@@ -575,6 +634,8 @@ async fn run_turn_worker(
     pipe_writer: PcmPipeWriter,
     note_tx: tokio::sync::oneshot::Sender<Option<CompanionNotice>>,
     cancel: CancellationToken,
+    call_cancel: CancellationToken,
+    bg_tx: mpsc::UnboundedSender<BackgroundFollowUp>,
 ) {
     let uses_gem = matches!(*stt.lock().await, LiveStt::GeminiLiveBypass);
     let hotwords = if hotwords_enabled {
@@ -640,10 +701,209 @@ async fn run_turn_worker(
         }
     };
 
-    let (clause_tx, mut clause_rx) = mpsc::unbounded_channel::<String>();
-    let (earcon_tx, mut earcon_rx) = mpsc::unbounded_channel::<()>();
+    let ack_opt = if !uses_gem && brain.uses_llm() {
+        let reg = registry.lock().await;
+        plan_immediate_ack(&transcript, &reg, turn_seq)
+    } else {
+        None
+    };
+
     let sr = pipe_writer.sample_rate();
     let profile = tts.normalization_profile();
+
+    if let Some(ack_text) = ack_opt {
+        let bg_cancel = call_cancel.child_token();
+        let (bg_clause_tx, mut bg_clause_rx) = mpsc::unbounded_channel::<String>();
+        let (bg_earcon_tx, _bg_earcon_rx) = mpsc::unbounded_channel::<()>();
+        let bg_brain = brain.clone();
+        let bg_transcript = transcript.clone();
+        let bg_utt = utt.clone();
+        let bg_reg = registry.clone();
+        let bg_backend = backend.clone();
+        let bg_cancel_task = bg_cancel.clone();
+        let bg_ack = ack_text.clone();
+
+        let bg_handle = tokio::spawn(async move {
+            bg_brain
+                .handle_turn_streaming(
+                    &bg_transcript,
+                    Some(&bg_utt),
+                    &bg_reg,
+                    &bg_backend,
+                    bg_clause_tx,
+                    bg_earcon_tx,
+                    None,
+                    bg_cancel_task,
+                    Some(&bg_ack),
+                )
+                .await
+        });
+
+        if verbose {
+            eprintln!("[pace] immediate ack: {ack_text:?}");
+        }
+        let norm_ack = normalize_for_tts(&ack_text, profile);
+        if !norm_ack.is_empty() && !matches!(*tts, LiveTts::GeminiLiveBypass) {
+            let _ = tts
+                .synthesize_into_pipe(&norm_ack, &pipe_writer, cancel.clone())
+                .await;
+        }
+        if cancel.is_cancelled() {
+            bg_cancel.cancel();
+            let _ = note_tx.send(None);
+            pipe_writer.cancel_and_wake();
+            return;
+        }
+
+        let first_clause_opt = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                bg_cancel.cancel();
+                let _ = note_tx.send(None);
+                pipe_writer.cancel_and_wake();
+                return;
+            }
+            res = tokio::time::timeout(Duration::from_millis(350), bg_clause_rx.recv()) => {
+                match res {
+                    Ok(Some(c)) => Some(c),
+                    _ => None,
+                }
+            }
+        };
+
+        if let Some(first_clause) = first_clause_opt {
+            if verbose {
+                eprintln!("[pace] fast-chained follow-up clause");
+            }
+            let pause_bytes = vec![0u8; (sr as usize * 180 / 1000) * 2];
+            pipe_writer.push_pcm16_le(&pause_bytes);
+
+            let norm_first = normalize_for_tts(&first_clause, profile);
+            if !norm_first.is_empty()
+                && let Err(e) = tts
+                    .synthesize_into_pipe(&norm_first, &pipe_writer, cancel.clone())
+                    .await
+                && verbose
+            {
+                eprintln!("[pace] TTS clause error: {e}");
+            }
+
+            while !cancel.is_cancelled() {
+                let next_clause = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    c = bg_clause_rx.recv() => c,
+                };
+                let Some(raw) = next_clause else { break };
+                let norm = normalize_for_tts(&raw, profile);
+                if norm.is_empty() {
+                    continue;
+                }
+                if let Err(e) = tts
+                    .synthesize_into_pipe(&norm, &pipe_writer, cancel.clone())
+                    .await
+                    && verbose
+                {
+                    eprintln!("[pace] TTS clause error: {e}");
+                }
+            }
+
+            if cancel.is_cancelled() {
+                bg_cancel.cancel();
+                let _ = note_tx.send(None);
+                pipe_writer.cancel_and_wake();
+                return;
+            }
+
+            match bg_handle.await {
+                Ok(Ok(out)) => {
+                    if verbose {
+                        eprintln!(
+                            "[pace] reply (fast-chained, {:.0} ms ttft / {:.0} ms total): {:?}",
+                            out.ttft_ms, out.brain_ms, out.reply_text
+                        );
+                    }
+                    if !out.streamed_to_pipe && !out.streamed_clauses && !out.reply_text.is_empty()
+                    {
+                        let norm = normalize_for_tts(&out.reply_text, profile);
+                        let _ = tts
+                            .synthesize_into_pipe(&norm, &pipe_writer, cancel.clone())
+                            .await;
+                    }
+                    let _ = note_tx.send(Some(CompanionNotice::Status {
+                        title: "PACE reply".to_string(),
+                        body: out.reply_text,
+                    }));
+                }
+                Ok(Err(e)) => {
+                    if verbose {
+                        eprintln!("[pace] brain error: {e}");
+                    }
+                    let _ = note_tx.send(None);
+                }
+                Err(e) => {
+                    if verbose {
+                        eprintln!("[pace] brain task join error: {e}");
+                    }
+                    let _ = note_tx.send(None);
+                }
+            }
+            pipe_writer.finish();
+            return;
+        }
+
+        // Background-handoff path: detach bg_cancel from this ack turn so barge-in doesn't kill the check.
+        drop(bg_clause_rx);
+        if verbose {
+            eprintln!("[pace] background-handoff for {transcript:?}");
+        }
+        let _ = note_tx.send(None);
+        pipe_writer.finish();
+        tokio::spawn(async move {
+            let bg_res = tokio::select! {
+                biased;
+                _ = bg_cancel.cancelled() => return,
+                r = bg_handle => r,
+            };
+            if bg_cancel.is_cancelled() {
+                return;
+            }
+            match bg_res {
+                Ok(Ok(out)) => {
+                    let spoken = out.reply_text.trim().to_string();
+                    if !spoken.is_empty() {
+                        if verbose {
+                            eprintln!(
+                                "[pace] background reply ready ({:.0} ms ttft / {:.0} ms total): {spoken:?}",
+                                out.ttft_ms, out.brain_ms
+                            );
+                        }
+                        let _ = bg_tx.send(BackgroundFollowUp {
+                            notice: Some(CompanionNotice::Status {
+                                title: "PACE reply".to_string(),
+                                body: spoken.clone(),
+                            }),
+                            spoken_text: spoken,
+                        });
+                    }
+                }
+                Ok(Err(e)) => {
+                    if verbose {
+                        eprintln!("[pace] background brain error: {e}");
+                    }
+                }
+                Err(e) => {
+                    if verbose {
+                        eprintln!("[pace] background brain join error: {e}");
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    let (clause_tx, mut clause_rx) = mpsc::unbounded_channel::<String>();
+    let (earcon_tx, mut earcon_rx) = mpsc::unbounded_channel::<()>();
     let tts_task_writer = pipe_writer.clone();
     let tts_task_cancel = cancel.clone();
     let tts_task_ref = tts.clone();
@@ -688,6 +948,7 @@ async fn run_turn_worker(
             earcon_tx,
             Some(&pipe_writer),
             cancel.clone(),
+            None,
         )
         .await;
 
@@ -720,6 +981,145 @@ async fn run_turn_worker(
         }
     }
     pipe_writer.finish();
+}
+
+pub fn plan_immediate_ack(
+    transcript: &str,
+    reg: &SessionRegistry,
+    turn_seq: u64,
+) -> Option<String> {
+    if reg.peek_approval().is_some()
+        && classify_approval_utterance(transcript) != ApprovalDecision::NotApprovalIntent
+    {
+        return None;
+    }
+
+    let low = transcript.trim().to_lowercase();
+    let words: Vec<String> = low
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+
+    let joined = words.join(" ");
+    if words.len() <= 3
+        && matches!(
+            joined.as_str(),
+            "hi" | "hello"
+                | "hey"
+                | "yo"
+                | "thanks"
+                | "thank you"
+                | "cool"
+                | "ok"
+                | "okay"
+                | "got it"
+                | "bye"
+                | "stop"
+                | "cancel"
+                | "never mind"
+                | "nevermind"
+                | "wait"
+                | "hold on"
+                | "what"
+                | "huh"
+        )
+    {
+        return None;
+    }
+
+    let idx = turn_seq % 3;
+    let phrase = if low.contains("worktree")
+        || low.contains("work tree")
+        || low.contains("start a new")
+        || low.contains("launch")
+        || low.contains("create a thread")
+        || low.contains("new thread")
+    {
+        match idx {
+            0 => "Sure, I'll start that thread now.".to_string(),
+            1 => "On it, spinning up a new thread.".to_string(),
+            _ => "Got it, setting up that new thread.".to_string(),
+        }
+    } else if low.starts_with("tell ")
+        || low.starts_with("ask ")
+        || low.starts_with("send ")
+        || low.starts_with("tend ")
+        || low.starts_with("queue ")
+        || low.starts_with("message ")
+        || low.starts_with("have ")
+        || low.contains("tell the ")
+        || low.contains("ask the ")
+        || low.contains("send to ")
+    {
+        match reg.match_threads(&low) {
+            MatchResult::Exact(t) => match idx {
+                0 => format!("Sure, I'll pass that to {}.", t.title),
+                1 => format!("On it, sending that to {}.", t.title),
+                _ => format!("Got it, letting {} know now.", t.title),
+            },
+            _ => match idx {
+                0 => "Sure, I'll pass that instruction along.".to_string(),
+                1 => "On it, sending that update now.".to_string(),
+                _ => "Got it, forwarding that now.".to_string(),
+            },
+        }
+    } else if is_list_threads_query(&low)
+        || (words.len() <= 5 && (low.contains("my thread") || low.contains("threads")))
+    {
+        match idx {
+            0 => "Sure, pulling up your threads now.".to_string(),
+            1 => "On it, checking what threads are running.".to_string(),
+            _ => "Got it, grabbing your thread list.".to_string(),
+        }
+    } else if low.contains("fail")
+        || low.contains("error")
+        || low.contains("timeout")
+        || low.contains("broken")
+        || low.contains("crash")
+        || low.contains("bug")
+    {
+        match idx {
+            0 => "Sure, checking for any errors now.".to_string(),
+            1 => "On it, looking into what failed.".to_string(),
+            _ => "Got it, scanning for errors.".to_string(),
+        }
+    } else {
+        match reg.match_threads(&low) {
+            MatchResult::Exact(t) => match idx {
+                0 => format!("Sure, checking {} now.", t.title),
+                1 => format!("On it, looking at {}.", t.title),
+                _ => format!("Got it, checking on {}.", t.title),
+            },
+            MatchResult::Ambiguous(cands) if cands.len() == 2 => match idx {
+                0 => format!("Sure, checking {} and {}.", cands[0].title, cands[1].title),
+                1 => format!(
+                    "On it, looking at {} and {}.",
+                    cands[0].title, cands[1].title
+                ),
+                _ => format!(
+                    "Got it, checking both {} and {}.",
+                    cands[0].title, cands[1].title
+                ),
+            },
+            MatchResult::Ambiguous(_) => match idx {
+                0 => "Sure, checking those matching threads now.".to_string(),
+                1 => "On it, looking at the matching threads.".to_string(),
+                _ => "Got it, checking those threads.".to_string(),
+            },
+            MatchResult::None if words.len() >= 3 => match idx {
+                0 => "Sure, checking on that now.".to_string(),
+                1 => "On it, give me a second.".to_string(),
+                _ => "Got it, looking into that.".to_string(),
+            },
+            MatchResult::None => return None,
+        }
+    };
+
+    Some(sanitize_spoken(&phrase))
 }
 
 pub fn is_intelligible_speech_transcript(text: &str) -> bool {
@@ -767,5 +1167,101 @@ mod tests {
             }
         }
         assert!(stopped);
+    }
+
+    fn sample_registry(with_pending_approval: bool) -> SessionRegistry {
+        use crate::backend::{Project, ThreadInfo};
+        use crate::registry::PendingApproval;
+        let mut reg = SessionRegistry::new(2000);
+        reg.projects.insert(
+            "p1".to_string(),
+            Project {
+                id: "p1".to_string(),
+                title: "api-server".to_string(),
+                workspace_root: None,
+            },
+        );
+        reg.projects.insert(
+            "p2".to_string(),
+            Project {
+                id: "p2".to_string(),
+                title: "web-app".to_string(),
+                workspace_root: None,
+            },
+        );
+        reg.threads.insert(
+            "t1".to_string(),
+            ThreadInfo {
+                id: "t1".to_string(),
+                project_id: "p1".to_string(),
+                title: "Auth Middleware".to_string(),
+                branch: Some("fix/auth-mw".to_string()),
+                status: "running".to_string(),
+                last_error: None,
+                pending_runtime_request: None,
+                latest_visible_message: None,
+            },
+        );
+        reg.threads.insert(
+            "t2".to_string(),
+            ThreadInfo {
+                id: "t2".to_string(),
+                project_id: "p1".to_string(),
+                title: "Auth Refresh".to_string(),
+                branch: Some("fix/auth-refresh".to_string()),
+                status: "running".to_string(),
+                last_error: None,
+                pending_runtime_request: None,
+                latest_visible_message: None,
+            },
+        );
+        reg.threads.insert(
+            "t3".to_string(),
+            ThreadInfo {
+                id: "t3".to_string(),
+                project_id: "p2".to_string(),
+                title: "Frontend UI".to_string(),
+                branch: Some("feat/frontend-ui".to_string()),
+                status: "running".to_string(),
+                last_error: None,
+                pending_runtime_request: None,
+                latest_visible_message: None,
+            },
+        );
+        if with_pending_approval {
+            reg.approval_queue.push_back(PendingApproval {
+                request_id: "req-1".to_string(),
+                thread_id: "t1".to_string(),
+                thread_title: "Auth Middleware".to_string(),
+                project_title: "api-server".to_string(),
+                command: "npm test".to_string(),
+            });
+        }
+        reg
+    }
+
+    #[test]
+    fn plan_immediate_ack_handles_ambiguous_threads_sends_greetings_and_approvals() {
+        let reg = sample_registry(false);
+        let auth_ack = plan_immediate_ack("Check the auth thread", &reg, 0).unwrap();
+        assert!(auth_ack.contains("Auth Middleware"));
+        assert!(auth_ack.contains("Auth Refresh"));
+
+        let send_ack = plan_immediate_ack(
+            "Tell the frontend thread to rerun the button tests",
+            &reg,
+            1,
+        )
+        .unwrap();
+        assert!(send_ack.contains("Frontend UI"));
+
+        assert!(plan_immediate_ack("hi", &reg, 0).is_none());
+        assert!(plan_immediate_ack("thank you!", &reg, 1).is_none());
+        assert!(plan_immediate_ack("never mind", &reg, 2).is_none());
+
+        let appr_reg = sample_registry(true);
+        assert!(plan_immediate_ack("approve once", &appr_reg, 0).is_none());
+        assert!(plan_immediate_ack("don't approve once", &appr_reg, 1).is_none());
+        assert!(plan_immediate_ack("Check the auth thread", &appr_reg, 2).is_some());
     }
 }

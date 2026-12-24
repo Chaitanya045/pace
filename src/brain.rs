@@ -37,6 +37,7 @@ Speak like a helpful senior teammate on a phone call:
 - Input comes from walking speech-to-text and may contain phonetic mishearings (for example 'off grid' for 'Auth'). Resolve using recent conversation context and ask to clarify when ambiguous.
 - Safety: never use acceptAlways. Only call respond_approval when the user explicitly says approve once or decline.
 - Answer status questions directly from the live state snapshot without calling list_threads unless asked to refresh.
+- If [Already told user: ...] is present, never repeat that acknowledgment or say sure, on it, or checking; jump straight to the actual status, result, or brief confirmation.
 - Always respond in English only.";
 
 const MAX_MEMORY_TURNS: usize = 6;
@@ -249,6 +250,10 @@ impl VoiceBrain {
         }
     }
 
+    pub fn uses_llm(&self) -> bool {
+        self.cfg.mode == "cloud" || matches!(self.cfg.provider.as_str(), "ollama" | "llama-server")
+    }
+
     pub async fn reset_conversation(&self) {
         self.memory.lock().await.clear();
         if let Some(mut sess) = self.gemini_session.lock().await.take() {
@@ -305,16 +310,27 @@ impl VoiceBrain {
         )
     }
 
-    async fn build_messages(&self, context_summary: &str, transcript: &str) -> Vec<Value> {
+    async fn build_messages(
+        &self,
+        context_summary: &str,
+        transcript: &str,
+        already_acknowledged: Option<&str>,
+    ) -> Vec<Value> {
         let mem = self.memory.lock().await;
         let mut msgs = Vec::with_capacity(2 + mem.len() * 4);
         msgs.push(json!({ "role": "system", "content": STATIC_SYSTEM_PROMPT }));
         for t in mem.iter() {
             t.push_into(&mut msgs);
         }
+        let user_content = match already_acknowledged {
+            Some(ack) if !ack.trim().is_empty() => format!(
+                "[Live state: {context_summary}]\n[Already told user: \"{ack}\"]\nUser said: {transcript}"
+            ),
+            _ => format!("[Live state: {context_summary}]\nUser said: {transcript}"),
+        };
         msgs.push(json!({
             "role": "user",
-            "content": format!("[Live state: {context_summary}]\nUser said: {transcript}"),
+            "content": user_content,
         }));
         msgs
     }
@@ -500,6 +516,7 @@ impl VoiceBrain {
         earcon_tx: mpsc::UnboundedSender<()>,
         pipe_writer: Option<&PcmPipeWriter>,
         cancel: CancellationToken,
+        already_acknowledged: Option<&str>,
     ) -> Result<BrainTurnOutput> {
         if self.cfg.mode == "cloud" && self.cfg.provider == "gemini-live" {
             return self
@@ -529,7 +546,9 @@ impl VoiceBrain {
 
         let t0 = Instant::now();
         let context_summary = self.build_context_summary(registry).await;
-        let messages = self.build_messages(&context_summary, transcript).await;
+        let messages = self
+            .build_messages(&context_summary, transcript, already_acknowledged)
+            .await;
         let (url, is_sim) = self.resolve_openai_url(is_cloud);
         let provider = self.cfg.provider.as_str();
         let (payload, model) = self.build_openai_payload(messages.clone(), is_cloud, true, true);
@@ -614,7 +633,7 @@ impl VoiceBrain {
                 .tool_calls
                 .iter()
                 .any(|tc| matches!(tc.name.as_str(), "get_thread_status" | "list_threads"));
-            let earcon_task = if has_read_tool {
+            let earcon_task = if has_read_tool && already_acknowledged.is_none() {
                 let ec = earcon_cancel.clone();
                 let etx = earcon_tx.clone();
                 Some(tokio::spawn(async move {
@@ -813,7 +832,9 @@ impl VoiceBrain {
         cancel: CancellationToken,
     ) -> SpeculativePrefill {
         let context_summary = self.build_context_summary(registry).await;
-        let messages = self.build_messages(&context_summary, &transcript).await;
+        let messages = self
+            .build_messages(&context_summary, &transcript, None)
+            .await;
         let is_cloud = self.cfg.mode == "cloud";
         let (url, is_sim) = self.resolve_openai_url(is_cloud);
         let provider = self.cfg.provider.clone();
@@ -1233,7 +1254,9 @@ impl VoiceBrain {
     ) -> Result<BrainTurnOutput> {
         let t0 = Instant::now();
         let context_summary = self.build_context_summary(registry).await;
-        let messages = self.build_messages(&context_summary, transcript).await;
+        let messages = self
+            .build_messages(&context_summary, transcript, None)
+            .await;
         let provider = self.cfg.provider.as_str();
         let (url, is_sim) = self.resolve_openai_url(is_cloud);
         let (payload, model) = self.build_openai_payload(messages, is_cloud, false, true);
@@ -2362,5 +2385,35 @@ mod tests {
         assert_eq!(outcome.finish_reason.as_deref(), Some("length"));
         assert_eq!(outcome.tool_calls.len(), 1);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_messages_includes_ack_only_in_final_user_message() {
+        let cfg = BrainConfig {
+            mode: "cloud".to_string(),
+            provider: "opencode-go".to_string(),
+            model: None,
+            endpoint: None,
+            zdr: None,
+        };
+        let brain = VoiceBrain::new(cfg, None, None);
+        let without_ack = brain
+            .build_messages("Projects: API", "Check the auth thread", None)
+            .await;
+        let with_ack = brain
+            .build_messages(
+                "Projects: API",
+                "Check the auth thread",
+                Some("Got it, checking the auth thread."),
+            )
+            .await;
+        assert_eq!(without_ack[0]["content"], STATIC_SYSTEM_PROMPT);
+        assert_eq!(without_ack[0], with_ack[0]);
+        let plain_user = without_ack.last().unwrap()["content"].as_str().unwrap();
+        let ack_user = with_ack.last().unwrap()["content"].as_str().unwrap();
+        assert!(!plain_user.contains("[Already told user:"));
+        assert!(plain_user.contains("User said: Check the auth thread"));
+        assert!(ack_user.contains("[Already told user: \"Got it, checking the auth thread.\"]"));
+        assert!(ack_user.contains("User said: Check the auth thread"));
     }
 }

@@ -901,7 +901,6 @@ impl LocalSttEngine for MoonshineV2StreamingStt {
                 self.keyterm_boost,
             ))
         };
-        let mut draft_tokens: Vec<i32> = Vec::new();
         const CHUNK_SAMPLES: usize = 2560; // 160 ms @ 16 kHz
         for (idx, chunk) in audio_f32.chunks(CHUNK_SAMPLES).enumerate() {
             if chunk.len() < 960 {
@@ -913,14 +912,11 @@ impl LocalSttEngine for MoonshineV2StreamingStt {
                 self.process_audio_chunk(&mut state, chunk)?;
             }
             if (idx + 1) % 3 == 0 {
-                let emitted = self.encode(&mut state, false)?;
-                if emitted > 0 && state.memory_len >= 8 {
-                    draft_tokens = self.decode_full(&mut state, &draft_tokens, biaser.as_mut())?;
-                }
+                let _ = self.encode(&mut state, false)?;
             }
         }
         self.encode(&mut state, true)?;
-        let final_tokens = self.decode_full(&mut state, &draft_tokens, biaser.as_mut())?;
+        let final_tokens = self.decode_full(&mut state, &[], biaser.as_mut())?;
         let text = self.tokenizer.tokens_to_text(&final_tokens);
         Ok((text, t0.elapsed().as_secs_f64() * 1000.0))
     }
