@@ -9,7 +9,7 @@ use crate::registry::{
 };
 use crate::speech::{
     SpeakerVerdict,
-    backchannel::BackchannelDetector,
+    backchannel::{BackchannelDetector, BackchannelVerdict},
     chunker::SmartClauseChunker,
     cloud::{CloudSttClient, CloudTtsClient, SttTranscript},
     ddsd::{DdsdDecision, DdsdGate, DdsdInput},
@@ -35,6 +35,7 @@ use anyhow::{Result, anyhow};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -137,7 +138,6 @@ pub enum PipelineControl {
         profile: String,
         reply_tx: tokio::sync::oneshot::Sender<Result<String>>,
     },
-    ReloadVoiceprint,
 }
 
 #[cfg_attr(not(feature = "discord-dave"), allow(dead_code))]
@@ -227,6 +227,7 @@ struct DialogState {
     warned_unenrolled: bool,
     active_playback_is_approval: bool,
     active_playback_started_at: Option<Instant>,
+    last_bc_verdict: Option<BackchannelVerdict>,
 }
 
 impl DialogState {
@@ -253,6 +254,7 @@ impl DialogState {
             warned_unenrolled: false,
             active_playback_is_approval: false,
             active_playback_started_at: None,
+            last_bc_verdict: None,
         }
     }
 
@@ -540,14 +542,17 @@ pub fn format_approval_announcement(appr: &HydratedApproval, policy: ApprovalPol
 }
 
 fn is_any_playing(active_playback: &Option<ActivePlayback>) -> bool {
-    active_playback
-        .as_ref()
-        .is_some_and(|p| p.telemetry.in_playback_or_echo_tail(220) && !p.cancel.is_cancelled())
+    active_playback.as_ref().is_some_and(|p| {
+        !p.cancel.is_cancelled()
+            && (!p.pipe_writer.is_finished() || p.telemetry.in_playback_or_echo_tail(220))
+    })
 }
 
 fn is_bot_speech_playing(active_playback: &Option<ActivePlayback>) -> bool {
     active_playback.as_ref().is_some_and(|p| {
-        !p.is_earcon && p.telemetry.in_playback_or_echo_tail(220) && !p.cancel.is_cancelled()
+        !p.is_earcon
+            && !p.cancel.is_cancelled()
+            && (!p.pipe_writer.is_finished() || p.telemetry.in_playback_or_echo_tail(220))
     })
 }
 
@@ -630,7 +635,8 @@ fn speak_static_async(
         spawn_outbound_turn(shutdown, sr, text.clone(), false, out_tx, active_playback);
     dialog.window.on_tts_started();
     dialog.active_playback_is_approval = is_approval;
-    dialog.active_playback_started_at = Some(Instant::now());
+    dialog.active_playback_started_at = None;
+    dialog.last_bc_verdict = None;
     dialog.last_bot_utterance = Some(text.clone());
     dialog.last_bot_reply_at = Some(Instant::now());
     if let Some(bc) = backchannel.as_mut() {
@@ -647,39 +653,6 @@ fn speak_static_async(
         }
         writer.finish();
     });
-}
-
-fn load_matching_voiceprint(
-    path: &std::path::Path,
-    expected_sha256: Option<&str>,
-) -> Option<VoiceprintProfile> {
-    if !path.is_file() {
-        return None;
-    }
-    match VoiceprintStore::load(path) {
-        Ok(store) => {
-            let vp = store
-                .profiles
-                .get("default")
-                .or_else(|| store.profiles.values().next())
-                .cloned()?;
-            if let Some(expected) = expected_sha256
-                && !vp.model_sha256.eq_ignore_ascii_case(expected)
-            {
-                eprintln!(
-                    "[pace] ignoring voiceprint '{}' at {} due to CAM++ model SHA-256 mismatch; re-enroll with `pace enroll` or `/enroll`",
-                    vp.name,
-                    path.display()
-                );
-                return None;
-            }
-            Some(vp)
-        }
-        Err(e) => {
-            eprintln!("[pace] failed to load voiceprint {}: {e}", path.display());
-            None
-        }
-    }
 }
 
 fn sync_window_playback_finished(
@@ -790,6 +763,9 @@ pub async fn run_voice_pipeline(
                 };
                 match ctrl {
                     PipelineControl::SetMode(m) => {
+                        if let Some(prev_eval) = active_eval_worker.take() {
+                            prev_eval.cancel();
+                        }
                         dialog.mode = m;
                         dialog.warned_unenrolled = false;
                         dialog.recompute_effective_mode(kws.is_some(), verbose);
@@ -812,6 +788,9 @@ pub async fn run_voice_pipeline(
                         );
                     }
                     PipelineControl::EnterStandby => {
+                        if let Some(prev_eval) = active_eval_worker.take() {
+                            prev_eval.cancel();
+                        }
                         dialog.window.enter_standby();
                         if let Some(k) = kws.as_mut() {
                             k.reset();
@@ -850,19 +829,6 @@ pub async fn run_voice_pipeline(
                                 &mut backchannel,
                             );
                         }
-                    }
-                    PipelineControl::ReloadVoiceprint => {
-                        let expected_sha = if let Some(sv_arc) = &speaker_verifier {
-                            Some(sv_arc.lock().await.model_sha256().to_string())
-                        } else {
-                            None
-                        };
-                        dialog.voiceprint = load_matching_voiceprint(
-                            &voiceprint_path,
-                            expected_sha.as_deref(),
-                        );
-                        dialog.warned_unenrolled = false;
-                        dialog.recompute_effective_mode(kws.is_some(), verbose);
                     }
                 }
             }
@@ -963,6 +929,27 @@ pub async fn run_voice_pipeline(
                         if eval_cancel.is_cancelled() {
                             continue;
                         }
+                        let pending_approval = match pending_approval {
+                            Some(appr)
+                                if !pending_approvals
+                                    .iter()
+                                    .any(|cur| cur.request_id == appr.request_id) =>
+                            {
+                                if classify_approval_utterance(&transcript)
+                                    != ApprovalDecision::NotApprovalIntent
+                                {
+                                    if verbose {
+                                        eprintln!(
+                                            "[pace] dropping stale approval utterance (request_id={} already resolved)",
+                                            appr.request_id
+                                        );
+                                    }
+                                    continue;
+                                }
+                                None
+                            }
+                            other => other,
+                        };
                         if let Some(prev_reply) = active_reply_worker.take() {
                             prev_reply.cancel();
                         }
@@ -981,7 +968,8 @@ pub async fn run_voice_pipeline(
                         active_playback = Some(active);
                         dialog.window.on_tts_started();
                         dialog.active_playback_is_approval = false;
-                        dialog.active_playback_started_at = Some(Instant::now());
+                        dialog.active_playback_started_at = None;
+                        dialog.last_bc_verdict = None;
                         if let Some(bc) = backchannel.as_mut() {
                             bc.reset();
                         }
@@ -989,7 +977,8 @@ pub async fn run_voice_pipeline(
                         let tts_c = tts.clone();
                         let backend_c = backend.clone();
                         let notices_c = recent_notices.take_unacked();
-                        let has_voiceprint = dialog.voiceprint.is_some();
+                        let has_voiceprint =
+                            speaker_verifier.is_some() && dialog.voiceprint.is_some();
                         let seq = turn_seq;
                         turn_seq = turn_seq.wrapping_add(1);
                         let reply_tx = bot_reply_tx.clone();
@@ -1040,6 +1029,7 @@ pub async fn run_voice_pipeline(
                 seen_approvals.clear();
                 pending_proactive.clear();
                 duck_guard.reset();
+                dialog.last_bc_verdict = None;
                 vad.reset();
                 if let Some(k) = kws.as_mut() {
                     k.reset();
@@ -1181,27 +1171,34 @@ pub async fn run_voice_pipeline(
 
                     let playing_now = is_bot_speech_playing(&active_playback);
                     if playing_now {
+                        if dialog.active_playback_started_at.is_none()
+                            && active_playback
+                                .as_ref()
+                                .is_some_and(|p| !p.is_earcon && p.telemetry.playing.load(Ordering::Relaxed))
+                        {
+                            dialog.active_playback_started_at = Some(now);
+                        }
                         pre_roll_steps.push_back(step.clone());
                         if pre_roll_steps.len() > 14 {
                             pre_roll_steps.pop_front();
                         }
 
-                        let mut bc_verdict = None;
                         if let Some(bc_det) = backchannel.as_mut() {
                             let bot_onset_sec = dialog
                                 .active_playback_started_at
                                 .map(|t| t.elapsed().as_secs_f32())
                                 .unwrap_or(0.0);
-                            if let Ok(v) = bc_det.push_samples(
+                            if let Ok(Some(v)) = bc_det.push_samples(
                                 &step.hpf_pcm16,
                                 true,
                                 bot_onset_sec,
                                 bot_onset_sec,
                                 0.0,
                             ) {
-                                bc_verdict = v;
+                                dialog.last_bc_verdict = Some(v);
                             }
                         }
+                        let bc_verdict = dialog.last_bc_verdict;
 
                         let suppress_for_backchannel = bc_verdict.is_some_and(|bc| {
                             bc.p_backchannel >= listening.backchannel.backchannel_threshold
@@ -1226,6 +1223,13 @@ pub async fn run_voice_pipeline(
                                 BargeInAction::Duck { .. } | BargeInAction::HardStop
                             )
                         {
+                            duck_guard.reset();
+                            if let Some(p) = active_playback.as_ref()
+                                && p.telemetry.ducked.load(Ordering::Relaxed)
+                            {
+                                p.telemetry.set_volume(1.0);
+                                let _ = p.volume_tx.send(1.0);
+                            }
                             if verbose {
                                 eprintln!("[pace] suppressed barge-in on backchannel nod");
                             }
@@ -1257,6 +1261,9 @@ pub async fn run_voice_pipeline(
                                 continue;
                             }
                             BargeInAction::HardStop => {
+                                if let Some(prev_eval) = active_eval_worker.take() {
+                                    prev_eval.cancel();
+                                }
                                 if let Some(p) = active_playback.take() {
                                     p.hard_stop();
                                 }
@@ -1265,6 +1272,7 @@ pub async fn run_voice_pipeline(
                                 }
                                 backend.suppress_active_output().await;
                                 duck_guard.reset();
+                                dialog.last_bc_verdict = None;
                                 if let Some(bc_det) = backchannel.as_mut() {
                                     bc_det.reset();
                                 }
@@ -1296,8 +1304,9 @@ pub async fn run_voice_pipeline(
                                 continue;
                             }
                         }
-                    } else if duck_guard.is_ducked() {
+                    } else {
                         duck_guard.reset();
+                        dialog.last_bc_verdict = None;
                     }
 
                     // Idle WakeWindow KWS scanning when in Standby/SoftMuted and not enrolling.
@@ -1370,7 +1379,6 @@ pub async fn run_voice_pipeline(
                         }
                     }
 
-                    let onset_voiced = !step.is_dtx_zero && step.prob >= 0.45 && step.voiced_like;
                     let is_speech = !step.is_dtx_zero
                         && if in_speech {
                             step.prob >= 0.30
@@ -1384,7 +1392,7 @@ pub async fn run_voice_pipeline(
                         if pre_roll_steps.len() > 10 {
                             pre_roll_steps.pop_front();
                         }
-                        if onset.push(onset_voiced) {
+                        if onset.push_step(&step) {
                             onset.reset();
                             if verbose {
                                 eprintln!(
@@ -1589,6 +1597,7 @@ pub async fn run_voice_pipeline(
                                     .last_bot_reply_at
                                     .map(|t| t.elapsed().as_secs_f32());
                                 let min_score_floor = listening.speaker_verif.min_score_floor;
+                                let strict_floor = listening.speaker_verif.strict_floor;
                                 let eval_tx_c = eval_tx.clone();
 
                                 tokio::spawn(async move {
@@ -1605,6 +1614,7 @@ pub async fn run_voice_pipeline(
                                         last_bot_utt,
                                         sec_since_bot,
                                         min_score_floor,
+                                        strict_floor,
                                         verbose,
                                         sv_c,
                                         vp_c,
@@ -1638,6 +1648,7 @@ async fn run_pre_dispatch_eval(
     last_bot_utterance: Option<String>,
     sec_since_bot_reply: Option<f32>,
     min_score_floor: f32,
+    strict_floor: f32,
     verbose: bool,
     speaker_verifier: Option<Arc<Mutex<SpeakerVerifier>>>,
     voiceprint: Option<VoiceprintProfile>,
@@ -1673,6 +1684,7 @@ async fn run_pre_dispatch_eval(
                     active_window_open,
                     pending_approval.is_some(),
                     min_score_floor,
+                    strict_floor,
                     &vp,
                 );
                 if verbose {

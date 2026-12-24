@@ -407,13 +407,14 @@ impl SpeakerVerifier {
 ///
 /// **Security invariant:** When `strict_security == true` (pending approval / destructive action),
 /// ZERO duration relaxation and ZERO active-window relaxation are applied:
-/// requires `cos >= profile.t_strict.max(0.48)`, with no `Uncertain` gray band.
+/// requires `cos >= profile.t_strict.max(strict_floor).max(0.48)`, with no `Uncertain` gray band.
 pub fn evaluate_sv_score(
     cos: f32,
     voiced_ms: usize,
     active_window: bool,
     strict_security: bool,
     min_floor: f32,
+    strict_floor: f32,
     profile: &VoiceprintProfile,
 ) -> SpeakerVerdict {
     if !cos.is_finite() {
@@ -421,7 +422,7 @@ pub fn evaluate_sv_score(
     }
 
     if strict_security {
-        let strict_thresh = profile.t_strict.max(0.48);
+        let strict_thresh = profile.t_strict.max(strict_floor).max(0.48);
         return if cos >= strict_thresh {
             SpeakerVerdict::VerifiedOwner
         } else {
@@ -539,19 +540,29 @@ mod tests {
         // - Normal mode relaxes down to min_floor (0.30) -> VerifiedOwner.
         // - Strict security mode MUST ignore duration, active_window, and min_floor, requiring >= 0.49!
         assert_eq!(
-            evaluate_sv_score(0.40, 600, true, false, 0.25, &profile),
+            evaluate_sv_score(0.40, 600, true, false, 0.25, 0.48, &profile),
             SpeakerVerdict::VerifiedOwner
         );
         assert_eq!(
-            evaluate_sv_score(0.40, 600, true, true, 0.25, &profile),
+            evaluate_sv_score(0.40, 600, true, true, 0.25, 0.48, &profile),
             SpeakerVerdict::RejectedBystander
         );
         assert_eq!(
-            evaluate_sv_score(0.489, 500, true, true, 0.20, &profile),
+            evaluate_sv_score(0.489, 500, true, true, 0.20, 0.48, &profile),
             SpeakerVerdict::RejectedBystander
         );
         assert_eq!(
-            evaluate_sv_score(0.49, 500, true, true, 0.20, &profile),
+            evaluate_sv_score(0.49, 500, true, true, 0.20, 0.48, &profile),
+            SpeakerVerdict::VerifiedOwner
+        );
+
+        // Configured strict_floor above profile.t_strict raises the approval threshold.
+        assert_eq!(
+            evaluate_sv_score(0.55, 2500, true, true, 0.20, 0.60, &profile),
+            SpeakerVerdict::RejectedBystander
+        );
+        assert_eq!(
+            evaluate_sv_score(0.60, 2500, true, true, 0.20, 0.60, &profile),
             SpeakerVerdict::VerifiedOwner
         );
 
@@ -561,21 +572,21 @@ mod tests {
             ..profile.clone()
         };
         assert_eq!(
-            evaluate_sv_score(0.47, 2500, true, true, 0.20, &low_strict),
+            evaluate_sv_score(0.47, 2500, true, true, 0.20, 0.48, &low_strict),
             SpeakerVerdict::RejectedBystander
         );
         assert_eq!(
-            evaluate_sv_score(0.48, 2500, false, true, 0.20, &low_strict),
+            evaluate_sv_score(0.48, 2500, false, true, 0.20, 0.48, &low_strict),
             SpeakerVerdict::VerifiedOwner
         );
 
         // Outside active window, min_floor is clamped >= 0.32 even if caller passes 0.25.
         assert_eq!(
-            evaluate_sv_score(0.31, 600, false, false, 0.25, &profile),
+            evaluate_sv_score(0.31, 600, false, false, 0.25, 0.48, &profile),
             SpeakerVerdict::Uncertain
         );
         assert_eq!(
-            evaluate_sv_score(0.32, 600, false, false, 0.25, &profile),
+            evaluate_sv_score(0.32, 600, false, false, 0.25, 0.48, &profile),
             SpeakerVerdict::VerifiedOwner
         );
     }
@@ -670,7 +681,7 @@ mod tests {
             "expected CAM++ owner ({cos_owner:.4}) >> bystander ({cos_bystander:.4})"
         );
         assert_eq!(
-            evaluate_sv_score(cos_bystander, 1000, true, true, 0.30, &profile),
+            evaluate_sv_score(cos_bystander, 1000, true, true, 0.30, 0.48, &profile),
             SpeakerVerdict::RejectedBystander
         );
     }

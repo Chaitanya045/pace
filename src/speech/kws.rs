@@ -5,13 +5,12 @@ use crate::speech::load_session;
 use anyhow::{Context, Result, anyhow, bail};
 use ort::session::{Session, SessionInputValue};
 use ort::value::{DynValue, Tensor, TensorElementType, ValueType};
-use regex::Regex;
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BLANK_ID: i32 = 0;
@@ -29,33 +28,6 @@ pub const ECHO_TAIL_GUARD: Duration = Duration::from_millis(220);
 pub struct WakeHit {
     pub keyword: String,
     pub timestamp_ms: u64,
-}
-
-/// Phonetic-tolerant one-shot wake prefix stripper:
-/// `^(hey|ok|okay|hi)\s+(pace|base|paste|face|space|pays|place|peace|case|pase)\b[,\s]*`
-/// plus direct leading vocative `^pace\s*[,:!\-]\s*`.
-#[allow(dead_code)] // Consumed in Wave 3 wake-window & DDSD routing
-pub fn strip_wake_prefix(text: &str) -> (bool, String) {
-    static WAKE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-    static DIRECT_VOCATIVE_RE: OnceLock<Regex> = OnceLock::new();
-
-    let wake_re = WAKE_PREFIX_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)^\s*(?:hey|ok|okay|hi)[,\s]+(?:pace|base|paste|face|space|pays|place|peace|case|pase)\b[,\s:!\.\-]*",
-        )
-        .expect("valid wake prefix regex")
-    });
-    let direct_re = DIRECT_VOCATIVE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^\s*pace\s*[,:!\-]\s*").expect("valid direct vocative regex")
-    });
-
-    if let Some(m) = wake_re.find(text) {
-        return (true, text[m.end()..].trim().to_string());
-    }
-    if let Some(m) = direct_re.find(text) {
-        return (true, text[m.end()..].trim().to_string());
-    }
-    (false, text.trim().to_string())
 }
 
 /// Listening state for the Active Conversation Window state machine.
@@ -85,8 +57,8 @@ pub struct WakeWindowStateMachine {
     tts_playing: bool,
 }
 
-#[allow(dead_code)]
 impl WakeWindowStateMachine {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self {
             state: WakeWindowState::Standby,
@@ -142,6 +114,7 @@ impl WakeWindowStateMachine {
         matches!(self.state, WakeWindowState::Active { .. })
     }
 
+    #[allow(dead_code)]
     pub fn is_soft_muted(&mut self, now: Instant) -> bool {
         self.tick(now);
         matches!(self.state, WakeWindowState::SoftMuted { .. })
@@ -165,6 +138,7 @@ impl WakeWindowStateMachine {
         self.state = WakeWindowState::Standby;
     }
 
+    #[allow(dead_code)]
     pub fn enter_soft_mute(&mut self, now: Instant, duration: Duration) {
         self.tts_playing = false;
         self.state = WakeWindowState::SoftMuted {
@@ -1303,6 +1277,12 @@ mod tests {
             ("Hey case check logs", true, "check logs"),
             ("hi pase!", true, ""),
             ("PACE, check the auth thread", true, "check the auth thread"),
+            ("Pace yourself", false, "Pace yourself"),
+            (
+                "Pace of the build is slow",
+                false,
+                "Pace of the build is slow",
+            ),
             ("check the auth thread", false, "check the auth thread"),
             (
                 "paced myself on the walk",
@@ -1312,7 +1292,7 @@ mod tests {
         ];
 
         for (input, exp_matched, exp_rest) in cases {
-            let (matched, rest) = strip_wake_prefix(input);
+            let (matched, rest) = crate::speech::ddsd::strip_wake_word_prefix(input);
             assert_eq!(matched, exp_matched, "input: {input}");
             assert_eq!(rest, exp_rest, "input: {input}");
         }

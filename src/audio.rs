@@ -231,7 +231,6 @@ impl ButterworthHpf80 {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn process_i16(&mut self, sample: i16) -> f32 {
         self.process_sample(sample as f32 / 32_768.0)
     }

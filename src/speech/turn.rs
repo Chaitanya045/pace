@@ -294,6 +294,7 @@ impl DuckAndVerifyGuard {
         self.stopped = false;
     }
 
+    #[allow(dead_code)]
     pub fn is_ducked(&self) -> bool {
         self.ducked
     }

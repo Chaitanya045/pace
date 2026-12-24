@@ -162,6 +162,16 @@ fn tokenize_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn contains_word_seq(words: &[String], phrase: &str) -> bool {
+    let target: Vec<&str> = phrase.split_whitespace().collect();
+    if target.is_empty() || target.len() > words.len() {
+        return false;
+    }
+    words
+        .windows(target.len())
+        .any(|w| w.iter().zip(target.iter()).all(|(a, b)| a == b))
+}
+
 /// Strips a phonetic-tolerant leading wake-word prefix from `transcript`, preserving original
 /// casing and punctuation on the remainder.
 /// Matches `hey/ok/okay/hi + pace/base/paste/face/space/pays/place/peace/case/pase`,
@@ -184,7 +194,13 @@ pub fn strip_wake_word_prefix(transcript: &str) -> (bool, String) {
     {
         Some(spans[1].2)
     } else if spans[0].0 == "pace" {
-        Some(spans[0].2)
+        let after = trimmed[spans[0].2..].trim_start();
+        let is_vocative = after.is_empty()
+            || after
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, ',' | ':' | '!' | '-'));
+        if is_vocative { Some(spans[0].2) } else { None }
     } else {
         None
     };
@@ -220,7 +236,10 @@ pub fn has_prompt_injection_cue(transcript: &str) -> bool {
         "ignore your instructions",
         "disregard previous",
         "disregard all instructions",
-        "forget the",
+        "forget the instructions",
+        "forget the rules",
+        "forget the prompt",
+        "forget the above",
         "forget previous",
         "forget all instructions",
         "system:",
@@ -323,7 +342,10 @@ fn is_pause_or_standby(stripped_transcript: &str, rem_words: &[String]) -> bool 
         "dont listen",
         "do not listen",
     ];
-    if EXPLICIT_STANDBY_PHRASES.iter().any(|p| joined.contains(p)) {
+    if EXPLICIT_STANDBY_PHRASES
+        .iter()
+        .any(|p| contains_word_seq(rem_words, p))
+    {
         return true;
     }
 
@@ -400,7 +422,7 @@ fn is_pause_or_standby(stripped_transcript: &str, rem_words: &[String]) -> bool 
     ];
     if CONTEXTUAL_STANDBY_PHRASES
         .iter()
-        .any(|p| joined.contains(p))
+        .any(|p| contains_word_seq(rem_words, p))
     {
         return true;
     }
@@ -484,7 +506,6 @@ fn is_social_vocative(words: &[String]) -> bool {
         }
     }
 
-    let joined = words.join(" ");
     const IDIOMS: &[&str] = &[
         "excuse me",
         "keep the change",
@@ -510,7 +531,7 @@ fn is_social_vocative(words: &[String]) -> bool {
         "bless you",
         "love you",
     ];
-    IDIOMS.iter().any(|p| joined.contains(p))
+    IDIOMS.iter().any(|p| contains_word_seq(words, p))
 }
 
 /// Evaluates whether an LLM timeout may safely fail-open (mid-conversation active-window owner
@@ -592,7 +613,6 @@ fn estimate_fallback_cost_usd(model: &str, prompt_tokens: u64, completion_tokens
     (prompt_tokens as f64 * in_rate + completion_tokens as f64 * out_rate) / 1_000_000.0
 }
 
-#[allow(dead_code)]
 impl DdsdGate {
     pub fn new(
         cfg: DdsdConfig,
@@ -621,6 +641,7 @@ impl DdsdGate {
         }
     }
 
+    #[allow(dead_code)]
     pub fn has_live_llm(&self) -> bool {
         self.cfg.enabled && self.api_key.is_some()
     }
@@ -674,6 +695,7 @@ impl DdsdGate {
         }
         if input.sec_since_bot_reply.unwrap_or(999.0) > 15.0
             && !input.pending_approval
+            && !wake_prefix_matched
             && !input.wake_word_hit
             && is_stt_hallucination(&lower, &words)
         {
@@ -760,9 +782,10 @@ impl DdsdGate {
             ));
         }
 
-        // 9. Unambiguous human-to-human social vocatives without wake word
+        // 9. Unambiguous human-to-human social vocatives without wake word or active window
         if !wake_prefix_matched
             && !input.wake_word_hit
+            && !input.active_window_open
             && !input.pending_approval
             && is_social_vocative(&words)
         {
@@ -1326,6 +1349,50 @@ mod tests {
         let r4 = gate.evaluate_fast_path(&halluc).unwrap();
         assert_eq!(r4.decision, DdsdDecision::Ignore);
         assert_eq!(r4.reason, "stt_hallucination");
+    }
+
+    #[tokio::test]
+    async fn word_boundary_and_wake_guards_prevent_dev_command_false_drops() {
+        let gate = offline_gate();
+
+        // "ignore metadata" must NOT substring-match "ignore me" standby cue.
+        let ignore_meta = base_input("Hey PACE, ignore metadata");
+        let r1 = gate.evaluate_fast_path(&ignore_meta).unwrap();
+        assert_eq!(r1.decision, DdsdDecision::Accept);
+        assert_eq!(r1.reason, "wake_prefix_fast_pass");
+
+        // "Keep the changes" inside active window must NOT match "keep the change" social idiom.
+        let mut keep_changes = base_input("Keep the changes");
+        keep_changes.active_window_open = true;
+        assert!(gate.evaluate_fast_path(&keep_changes).is_none());
+        let r2 = gate.evaluate(&keep_changes).await;
+        assert_eq!(r2.decision, DdsdDecision::Accept);
+
+        // "forget the cache and rebuild" must NOT trigger prompt injection cue.
+        let forget_cache = base_input("Hey PACE, forget the cache and rebuild");
+        let r3 = gate.evaluate_fast_path(&forget_cache).unwrap();
+        assert_eq!(r3.decision, DdsdDecision::Accept);
+        assert_eq!(r3.reason, "wake_prefix_fast_pass");
+
+        // "subscribe to backend events" with wake prefix must NOT trigger hallucination filter.
+        let sub_events = base_input("Hey PACE, subscribe to backend events");
+        let r4 = gate.evaluate_fast_path(&sub_events).unwrap();
+        assert_eq!(r4.decision, DdsdDecision::Accept);
+        assert_eq!(r4.reason, "wake_prefix_fast_pass");
+
+        // Bare non-vocative "Pace yourself" must NOT wake fast-pass.
+        assert_eq!(
+            strip_wake_word_prefix("Pace yourself"),
+            (false, "Pace yourself".to_string())
+        );
+        assert_eq!(
+            strip_wake_word_prefix("PACE, check auth"),
+            (true, "check auth".to_string())
+        );
+        assert_eq!(
+            strip_wake_word_prefix("Hey PACE check auth"),
+            (true, "check auth".to_string())
+        );
     }
 
     #[tokio::test]

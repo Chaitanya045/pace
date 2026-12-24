@@ -335,6 +335,10 @@ impl PcmPipeWriter {
         samples_pushed
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.cancel.is_cancelled() || self.inner.0.lock().unwrap().eof
+    }
+
     pub fn finish(&self) {
         let (lock, cv) = &*self.inner;
         let mut st = lock.lock().unwrap();

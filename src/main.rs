@@ -468,6 +468,7 @@ fn run_enroll(
             false,
             false,
             cfg.listening.speaker_verif.min_score_floor,
+            cfg.listening.speaker_verif.strict_floor,
             vp,
         );
         let verdict_active_window = evaluate_sv_score(
@@ -476,6 +477,7 @@ fn run_enroll(
             true,
             false,
             cfg.listening.speaker_verif.min_score_floor,
+            cfg.listening.speaker_verif.strict_floor,
             vp,
         );
         let verdict_strict = evaluate_sv_score(
@@ -484,6 +486,7 @@ fn run_enroll(
             false,
             true,
             cfg.listening.speaker_verif.min_score_floor,
+            cfg.listening.speaker_verif.strict_floor,
             vp,
         );
         println!(
@@ -545,7 +548,7 @@ async fn init_voice_pipeline(
     };
 
     let voiceprint_path = cfg.effective_voiceprint_path();
-    let voiceprint = if voiceprint_path.is_file() {
+    let voiceprint = if speaker_verifier.is_some() && voiceprint_path.is_file() {
         match VoiceprintStore::load(&voiceprint_path) {
             Ok(store) => {
                 let candidate = store

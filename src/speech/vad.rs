@@ -509,10 +509,7 @@ impl SileroVad {
             }
 
             // Boundary-safe DTX / synthetic silence detection across 480->512 frame boundaries.
-            let is_dtx_zero = is_synthetic_silence
-                || synth_count >= 160
-                || max_zero_run >= 160
-                || zero_count >= 384;
+            let is_dtx_zero = synth_count >= 160 || max_zero_run >= 160 || zero_count >= 384;
 
             // Run Silero VAD v6 (`576 = 64 context + 512 window`).
             let mut input_576 = Vec::with_capacity(SILERO_CTX + SILERO_CHUNK);

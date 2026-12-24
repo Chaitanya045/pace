@@ -917,9 +917,9 @@ impl AppConfig {
                 self.listening.speaker_verif.min_score_floor
             );
         }
-        if !(0.1..=0.95).contains(&self.listening.speaker_verif.strict_floor) {
+        if !(0.48..=0.95).contains(&self.listening.speaker_verif.strict_floor) {
             bail!(
-                "Invalid listening.speaker_verif.strict_floor={}: expected 0.1..=0.95",
+                "Invalid listening.speaker_verif.strict_floor={}: expected 0.48..=0.95",
                 self.listening.speaker_verif.strict_floor
             );
         }

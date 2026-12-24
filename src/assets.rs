@@ -103,7 +103,7 @@ pub fn write_bytes_0600(path: &Path, body: &[u8]) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         f.write_all(body)?;
         f.flush()?;
