@@ -1,13 +1,29 @@
+pub mod backchannel;
 pub mod chunker;
 pub mod cloud;
+pub mod ddsd;
+pub mod kws;
 pub mod moonshine_v2;
 pub mod normalizer;
 pub mod pcm_pipe;
+pub mod speaker;
 pub mod stt;
 pub mod t3_audio_cpp;
 pub mod tts;
 pub mod turn;
 pub mod vad;
+
+/// Speaker verification verdict shared between local voiceprint verification (`speaker`)
+/// and pre-dispatch intentionality gating (`ddsd`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerVerdict {
+    VerifiedOwner,
+    Uncertain,
+    RejectedBystander,
+    Unenrolled,
+}
 
 use anyhow::{Result, anyhow};
 use ort::environment::Environment;
