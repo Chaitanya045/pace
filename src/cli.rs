@@ -34,6 +34,27 @@ pub enum Commands {
         config: Option<PathBuf>,
         #[arg(long)]
         assets_dir: Option<PathBuf>,
+        #[arg(long)]
+        listening_mode: Option<String>,
+    },
+    /// Enroll or test the owner speaker voiceprint for intentional-voice filtering.
+    Enroll {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        from_wavs: Vec<PathBuf>,
+        #[arg(long)]
+        test: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        reset: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        #[arg(long)]
+        lib_dir: Option<PathBuf>,
     },
     /// Install the portable `pace-voice` Agent Skill into global coding-agent skill directories.
     InstallSkill {
@@ -89,6 +110,8 @@ pub enum Commands {
         #[arg(long)]
         ack_policy: Option<String>,
         #[arg(long)]
+        listening_mode: Option<String>,
+        #[arg(long)]
         assets_dir: Option<PathBuf>,
         #[arg(long)]
         models_dir: Option<PathBuf>,
@@ -136,6 +159,8 @@ pub enum Commands {
         approval_policy: Option<String>,
         #[arg(long)]
         ack_policy: Option<String>,
+        #[arg(long)]
+        listening_mode: Option<String>,
         #[arg(long)]
         device: Option<String>,
         #[arg(long)]

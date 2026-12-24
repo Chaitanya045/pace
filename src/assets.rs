@@ -2,6 +2,7 @@
 //! SHA-256-verified downloader for ONNX Runtime, Kyutai Pocket TTS v4.0.1, VAD/Turn, and local STT.
 
 use anyhow::{Context, Result, bail};
+use bzip2_rs::DecoderReader;
 use directories::BaseDirs;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
@@ -12,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tar::Archive;
 
@@ -71,15 +72,24 @@ pub fn default_secrets_path() -> PathBuf {
     default_config_dir().join("secrets.json")
 }
 
-/// Writes a JSON secret map atomically with Unix `0600` permissions before writing any bytes.
-pub fn write_secrets_0600(path: &Path, secrets: &HashMap<String, String>) -> Result<()> {
+#[allow(dead_code)] // Consumed in Wave 2/3 speaker verification & enrollment
+pub fn default_voiceprint_path() -> PathBuf {
+    default_config_dir().join("voiceprint.json")
+}
+
+/// Writes raw bytes atomically with Unix `0600` permissions before writing any payload.
+pub fn write_bytes_0600(path: &Path, body: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.part");
-    let body = serde_json::to_vec_pretty(secrets)?;
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("file"));
+    tmp_name.push(".part");
+    let tmp = path.with_file_name(tmp_name);
     {
         let mut opts = OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -90,18 +100,74 @@ pub fn write_secrets_0600(path: &Path, secrets: &HashMap<String, String>) -> Res
         }
         let mut f = opts
             .open(&tmp)
-            .with_context(|| format!("Failed to create secret file {}", tmp.display()))?;
+            .with_context(|| format!("Failed to create 0600 file {}", tmp.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         }
-        f.write_all(&body)?;
+        f.write_all(body)?;
         f.flush()?;
     }
     fs::rename(&tmp, path)
         .with_context(|| format!("Failed to move {} to {}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+/// Writes a JSON secret map atomically with Unix `0600` permissions before writing any bytes.
+pub fn write_secrets_0600(path: &Path, secrets: &HashMap<String, String>) -> Result<()> {
+    let body = serde_json::to_vec_pretty(secrets)?;
+    write_bytes_0600(path, &body)
+}
+
+/// Resolves the Silero VAD ONNX path, preferring v6.3 opset-15 (`silero_vad_16k_op15.onnx`)
+/// with fallback to legacy `silero_vad.onnx`.
+#[allow(dead_code)] // Consumed in Wave 2/3 runtime & doctor wiring
+pub fn resolve_silero_vad_path(models_dir: &Path) -> PathBuf {
+    let op15 = models_dir.join("silero_vad_16k_op15.onnx");
+    if op15.is_file() {
+        return op15;
+    }
+    let legacy = models_dir.join("silero_vad.onnx");
+    if legacy.is_file() {
+        return legacy;
+    }
+    op15
+}
+
+/// Returns the pinned intentional-voice ONNX models (CAM++ speaker verification + backchannel detector).
+pub fn intentional_voice_assets() -> Vec<AssetSpec> {
+    vec![
+        AssetSpec {
+            id: "campplus-sv-en",
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+            sha256: Some("98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"),
+            dest_rel: "models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+            archive_member_suffix: None,
+            executable: false,
+        },
+        AssetSpec {
+            id: "backchannel-fp32",
+            url: "https://huggingface.co/pipecat-ai/backchannel-detector/resolve/4896f4774cdf1a9c5b581b0cd4a0c4000e8bb854/backchannel-fp32.onnx",
+            sha256: Some("3e5d47740e5f75211cc78c5df701be9afe7b76c4115144212a18598766909240"),
+            dest_rel: "models/backchannel-fp32.onnx",
+            archive_member_suffix: None,
+            executable: false,
+        },
+    ]
+}
+
+/// Returns the pinned archive spec for the streaming Zipformer zh-en 3M keyword spotter (`chunk-8`).
+#[allow(dead_code)] // Consumed in Wave 2/3 setup & KWS download wiring
+pub fn kws_zh_en_archive_spec() -> AssetSpec {
+    AssetSpec {
+        id: "kws-zh-en-3m",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2",
+        sha256: Some("68447f4fbc67e70eee3a93961f36e81e98f47aef73ce7e7ca00885c6cd3616a6"),
+        dest_rel: "models/kws-zh-en-3m/encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
+        archive_member_suffix: None,
+        executable: false,
+    }
 }
 
 /// Returns the platform-matched pinned asset manifest for the requested speech configuration.
@@ -113,10 +179,10 @@ pub fn assets_for_mode(stt_mode: &str, stt_provider: &str, tts_mode: &str) -> Ve
         specs.push(ort);
     }
     specs.push(AssetSpec {
-        id: "silero-vad-v6.3",
-        url: "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx",
-        sha256: Some("f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
-        dest_rel: "models/silero_vad.onnx",
+        id: "silero-vad-v6.3-op15",
+        url: "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad_16k_op15.onnx",
+        sha256: Some("59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b"),
+        dest_rel: "models/silero_vad_16k_op15.onnx",
         archive_member_suffix: None,
         executable: false,
     });
@@ -128,6 +194,7 @@ pub fn assets_for_mode(stt_mode: &str, stt_provider: &str, tts_mode: &str) -> Ve
         archive_member_suffix: None,
         executable: false,
     });
+    specs.extend(intentional_voice_assets());
 
     if tts_mode == "local"
         && let Some(pocket) = pocket_tts_asset_for_host()
@@ -521,6 +588,80 @@ pub fn verify_and_extract_targz_member(
     Ok(())
 }
 
+/// Extracts named regular-file members from a `.tar.bz2` archive into caller-supplied destinations.
+/// Rejects path traversal / absolute paths, skips non-regular files (symlinks, dirs), writes via
+/// atomic `.extract.part` -> rename, and errors if any requested member is missing.
+#[allow(dead_code)] // Consumed in Wave 2/3 KWS download & tests
+pub fn verify_and_extract_tarbz2_members(
+    archive_path: &Path,
+    members: &[(&str, PathBuf)],
+) -> Result<()> {
+    let f = File::open(archive_path)
+        .with_context(|| format!("Failed to open archive {}", archive_path.display()))?;
+    let dec = DecoderReader::new(f);
+    let mut archive = Archive::new(dec);
+    let mut found = vec![false; members.len()];
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_path = entry.path()?.into_owned();
+        if entry_path.is_absolute()
+            || entry_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            bail!(
+                "Refusing archive entry with unsafe path '{}' inside {}",
+                entry_path.display(),
+                archive_path.display()
+            );
+        }
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path_str = entry_path.to_string_lossy().replace('\\', "/");
+        for (idx, (suffix, dest_path)) in members.iter().enumerate() {
+            if found[idx] {
+                continue;
+            }
+            let clean_suffix = suffix.trim_start_matches('/');
+            if path_str == clean_suffix || path_str.ends_with(&format!("/{clean_suffix}")) {
+                if let Some(parent) = dest_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut tmp_name = dest_path
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| std::ffi::OsString::from("member"));
+                tmp_name.push(".extract.part");
+                let tmp = dest_path.with_file_name(tmp_name);
+                let mut out = File::create(&tmp)?;
+                std::io::copy(&mut entry, &mut out)?;
+                out.flush()?;
+                drop(out);
+                fs::rename(&tmp, dest_path)?;
+                found[idx] = true;
+                break;
+            }
+        }
+    }
+
+    for (idx, (suffix, _)) in members.iter().enumerate() {
+        if !found[idx] {
+            bail!(
+                "Member matching '{suffix}' not found inside {}",
+                archive_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(String, u64)> {
     let (actual, bytes) = sha256_file_hex(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex) {
@@ -531,6 +672,97 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(String, u6
         );
     }
     Ok((actual, bytes))
+}
+
+async fn download_part_with_resume(
+    client: &Client,
+    url: &str,
+    label: &'static str,
+    part: &Path,
+) -> Result<()> {
+    if let Some(parent) = part.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut attempt = 0u32;
+    loop {
+        let existing_len = part.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut req = client.get(url);
+        if existing_len > 0 {
+            req = req.header("Range", format!("bytes={existing_len}-"));
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) if attempt < 3 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
+                let _ = e;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let status = resp.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 && attempt < 3 {
+            let _ = fs::remove_file(part);
+            attempt += 1;
+            continue;
+        }
+        if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && attempt < 3 {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
+            continue;
+        }
+        let resp = resp.error_for_status()?;
+
+        let (mut file, start_offset) = if status == StatusCode::PARTIAL_CONTENT && existing_len > 0
+        {
+            (OpenOptions::new().append(true).open(part)?, existing_len)
+        } else {
+            (File::create(part)?, 0u64)
+        };
+        let total_opt = resp.content_length().map(|l| l + start_offset);
+        let pb = match total_opt {
+            Some(total) => ProgressBar::new(total),
+            None => ProgressBar::new_spinner(),
+        };
+        pb.set_style(
+            ProgressStyle::with_template(
+                "  {msg} [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({eta})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        pb.set_message(label);
+        pb.set_position(start_offset);
+
+        let mut stream = resp.bytes_stream();
+        let mut retry_stream = false;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    file.write_all(&bytes)?;
+                    pb.inc(bytes.len() as u64);
+                }
+                Err(_) if attempt < 3 => {
+                    retry_stream = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        file.flush()?;
+        drop(file);
+        pb.finish_and_clear();
+        if retry_stream {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
+            continue;
+        }
+        break;
+    }
+    Ok(())
 }
 
 pub async fn download_verified_asset(
@@ -568,88 +800,8 @@ pub async fn download_verified_asset(
     } else {
         dest.with_extension("part")
     };
-    if let Some(parent) = part.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
 
-    let mut attempt = 0u32;
-    loop {
-        let existing_len = part.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut req = client.get(spec.url);
-        if existing_len > 0 {
-            req = req.header("Range", format!("bytes={existing_len}-"));
-        }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) if attempt < 3 => {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
-                let _ = e;
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        let status = resp.status();
-        if status == StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 && attempt < 3 {
-            let _ = fs::remove_file(&part);
-            attempt += 1;
-            continue;
-        }
-        if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && attempt < 3 {
-            attempt += 1;
-            tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
-            continue;
-        }
-        let resp = resp.error_for_status()?;
-
-        let (mut file, start_offset) = if status == StatusCode::PARTIAL_CONTENT && existing_len > 0
-        {
-            (OpenOptions::new().append(true).open(&part)?, existing_len)
-        } else {
-            (File::create(&part)?, 0u64)
-        };
-        let total_opt = resp.content_length().map(|l| l + start_offset);
-        let pb = match total_opt {
-            Some(total) => ProgressBar::new(total),
-            None => ProgressBar::new_spinner(),
-        };
-        pb.set_style(
-            ProgressStyle::with_template(
-                "  {msg} [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({eta})",
-            )
-            .unwrap_or_else(|_| ProgressStyle::default_bar()),
-        );
-        pb.set_message(spec.id);
-        pb.set_position(start_offset);
-
-        let mut stream = resp.bytes_stream();
-        let mut retry_stream = false;
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    file.write_all(&bytes)?;
-                    pb.inc(bytes.len() as u64);
-                }
-                Err(_) if attempt < 3 => {
-                    retry_stream = true;
-                    break;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        file.flush()?;
-        drop(file);
-        pb.finish_and_clear();
-        if retry_stream {
-            attempt += 1;
-            tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
-            continue;
-        }
-        break;
-    }
+    download_part_with_resume(client, spec.url, spec.id, &part).await?;
 
     let (actual_hash, bytes) = if let Some(expected) = spec.sha256 {
         verify_file_sha256(&part, expected)?
@@ -681,6 +833,54 @@ pub async fn download_verified_asset(
     Ok(dest)
 }
 
+/// Downloads and verifies the streaming Zipformer zh-en 3M KWS `.tar.bz2` archive and extracts
+/// the 5 required chunk-8 files into `data_dir/models/kws-zh-en-3m/`.
+#[allow(dead_code)] // Consumed in Wave 2/3 setup & KWS initialization
+pub async fn download_verified_kws_zh_en(
+    client: &Client,
+    data_dir: &Path,
+    lock: &mut ManifestLock,
+) -> Result<PathBuf> {
+    const KWS_FILES: [&str; 5] = [
+        "encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
+        "decoder-epoch-13-avg-2-chunk-8-left-64.onnx",
+        "joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
+        "tokens.txt",
+        "en.phone",
+    ];
+    let kws_dir = data_dir.join("models/kws-zh-en-3m");
+    let members: Vec<(&str, PathBuf)> = KWS_FILES
+        .iter()
+        .map(|name| (*name, kws_dir.join(name)))
+        .collect();
+    if members.iter().all(|(_, dest)| dest.is_file()) {
+        return Ok(kws_dir);
+    }
+
+    let spec = kws_zh_en_archive_spec();
+    let expected = spec
+        .sha256
+        .context("kws_zh_en_archive_spec must pin a SHA-256 digest")?;
+    let part = data_dir.join(format!("cache/{}.tar.bz2.part", spec.id));
+    fs::create_dir_all(&kws_dir)?;
+
+    download_part_with_resume(client, spec.url, spec.id, &part).await?;
+    let (actual_hash, bytes) = verify_file_sha256(&part, expected)?;
+    verify_and_extract_tarbz2_members(&part, &members)?;
+    let _ = fs::remove_file(&part);
+
+    lock.assets.insert(
+        spec.id.to_string(),
+        LockedAsset {
+            url: spec.url.to_string(),
+            sha256: actual_hash,
+            bytes,
+            path: spec.dest_rel.to_string(),
+        },
+    );
+    Ok(kws_dir)
+}
+
 pub fn load_manifest_lock(data_dir: &Path) -> ManifestLock {
     let path = data_dir.join("manifest.lock.json");
     fs::read_to_string(path)
@@ -707,14 +907,160 @@ mod tests {
         let hybrid = assets_for_mode("cloud", "groq", "local");
         assert!(hybrid.iter().all(|a| !a.id.starts_with("parakeet")));
         assert!(hybrid.iter().all(|a| !a.id.starts_with("cohere")));
-        assert!(hybrid.iter().any(|a| a.id == "silero-vad-v6.3"));
+        assert!(hybrid.iter().any(|a| a.id == "silero-vad-v6.3-op15"));
+        assert!(hybrid.iter().any(|a| a.id == "campplus-sv-en"));
+        assert!(hybrid.iter().any(|a| a.id == "backchannel-fp32"));
 
         let local = assets_for_mode("local", "parakeet-v2", "local");
         assert!(local.iter().any(|a| a.id == "parakeet-v2-encoder"));
+        assert!(local.iter().any(|a| a.id == "campplus-sv-en"));
+        assert!(local.iter().any(|a| a.id == "backchannel-fp32"));
 
         let cohere = assets_for_mode("local", "cohere-nano", "local");
         assert!(cohere.iter().any(|a| a.id == "cohere-nano-encoder"));
         assert!(cohere.iter().any(|a| a.id == "cohere-nano-nemo128"));
+
+        let kws = kws_zh_en_archive_spec();
+        assert_eq!(kws.id, "kws-zh-en-3m");
+        assert_eq!(
+            kws.sha256,
+            Some("68447f4fbc67e70eee3a93961f36e81e98f47aef73ce7e7ca00885c6cd3616a6")
+        );
+    }
+
+    #[test]
+    fn resolve_silero_vad_prefers_op15_and_falls_back_to_legacy() {
+        let dir = std::env::temp_dir().join(format!("pace-silero-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let op15 = dir.join("silero_vad_16k_op15.onnx");
+        let legacy = dir.join("silero_vad.onnx");
+
+        // Neither exists -> canonical op15 path
+        assert_eq!(resolve_silero_vad_path(&dir), op15);
+
+        // Only legacy exists -> legacy fallback
+        fs::write(&legacy, b"legacy").unwrap();
+        assert_eq!(resolve_silero_vad_path(&dir), legacy);
+
+        // Both exist -> prefers op15
+        fs::write(&op15, b"op15").unwrap();
+        assert_eq!(resolve_silero_vad_path(&dir), op15);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tarbz2_extractor_writes_regular_files_skips_symlinks_and_rejects_traversal() {
+        use std::process::{Command, Stdio};
+
+        let compress_bz2 = |raw_tar: &[u8]| -> Option<Vec<u8>> {
+            let mut child = Command::new("bzip2")
+                .arg("-c")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .ok()?;
+            child.stdin.as_mut()?.write_all(raw_tar).ok()?;
+            let out = child.wait_with_output().ok()?;
+            if out.status.success() {
+                Some(out.stdout)
+            } else {
+                None
+            }
+        };
+
+        let dir = std::env::temp_dir().join(format!("pace-tbz2-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build valid tar archive in memory
+        let mut tar_buf = Vec::new();
+        {
+            let mut b = Builder::new(&mut tar_buf);
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_cksum();
+            b.append_link(&mut link_hdr, "pkg/tokens.txt", "/etc/passwd")
+                .unwrap();
+
+            let data1 = b"tok-data";
+            let mut hdr1 = tar::Header::new_gnu();
+            hdr1.set_size(data1.len() as u64);
+            hdr1.set_mode(0o644);
+            hdr1.set_cksum();
+            b.append_data(&mut hdr1, "pkg/sub/tokens.txt", &data1[..])
+                .unwrap();
+
+            let data2 = b"phone-data";
+            let mut hdr2 = tar::Header::new_gnu();
+            hdr2.set_size(data2.len() as u64);
+            hdr2.set_mode(0o644);
+            hdr2.set_cksum();
+            b.append_data(&mut hdr2, "pkg/sub/en.phone", &data2[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+
+        if let Some(bz2_bytes) = compress_bz2(&tar_buf) {
+            let tbz2 = dir.join("kws.tar.bz2");
+            fs::write(&tbz2, &bz2_bytes).unwrap();
+            let out_tok = dir.join("out/tokens.txt");
+            let out_phone = dir.join("out/en.phone");
+            verify_and_extract_tarbz2_members(
+                &tbz2,
+                &[
+                    ("tokens.txt", out_tok.clone()),
+                    ("en.phone", out_phone.clone()),
+                ],
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_tok).unwrap(), b"tok-data");
+            assert_eq!(fs::read(&out_phone).unwrap(), b"phone-data");
+
+            // Missing member must error
+            let missing = verify_and_extract_tarbz2_members(
+                &tbz2,
+                &[("missing.onnx", dir.join("out/missing.onnx"))],
+            );
+            assert!(missing.is_err());
+
+            // Path traversal entry must be rejected
+            let mut evil_tar = Vec::new();
+            {
+                let mut b = Builder::new(&mut evil_tar);
+                let data = b"evil";
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_path("../escape.txt").unwrap_or_else(|_| {
+                    let raw = hdr.as_gnu_mut().unwrap();
+                    let name = b"../escape.txt";
+                    raw.name[..name.len()].copy_from_slice(name);
+                });
+                hdr.set_cksum();
+                b.append(&hdr, &data[..]).unwrap();
+                b.finish().unwrap();
+            }
+            if let Some(evil_bz2) = compress_bz2(&evil_tar) {
+                let evil_path = dir.join("evil.tar.bz2");
+                fs::write(&evil_path, &evil_bz2).unwrap();
+                let res = verify_and_extract_tarbz2_members(
+                    &evil_path,
+                    &[("escape.txt", dir.join("out/escape.txt"))],
+                );
+                assert!(res.is_err());
+            }
+        } else {
+            // Fallback when `bzip2` CLI is unavailable: invalid bz2 must error cleanly.
+            let bad = dir.join("bad.tar.bz2");
+            fs::write(&bad, b"not-a-bzip2-stream").unwrap();
+            assert!(
+                verify_and_extract_tarbz2_members(&bad, &[("tokens.txt", dir.join("tokens.txt"))])
+                    .is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -764,10 +1110,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_secrets_creates_0600_file_atomically() {
+    fn write_bytes_and_secrets_create_0600_files_atomically() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("pace-wsec-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
+
+        let vp = dir.join("voiceprint.json");
+        write_bytes_0600(&vp, br#"{"version":1}"#).unwrap();
+        let vp_mode = fs::metadata(&vp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(vp_mode, 0o600);
+        assert_eq!(fs::read(&vp).unwrap(), br#"{"version":1}"#);
+
         let path = dir.join("secrets.json");
         let mut map = HashMap::new();
         map.insert("OPENCODE_API_KEY".to_string(), "sk-test".to_string());

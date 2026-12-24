@@ -184,9 +184,128 @@ pub fn resample_8k_to_16k_streaming(samples: &[i16], prev_sample: &mut Option<i1
     out
 }
 
-/// Removes DC offset and applies gentle peak gain (target 22_000, max 8.0x when peak >= 120).
+/// 2nd-order `f64` Direct Form II transposed Butterworth high-pass filter at 80 Hz (16 kHz).
+#[allow(dead_code)] // Consumed in Wave 2/3 Stage-1 acoustic front-end
+#[derive(Debug, Clone)]
+pub struct ButterworthHpf80 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+#[allow(dead_code)] // Consumed in Wave 2/3 Stage-1 acoustic front-end
+impl ButterworthHpf80 {
+    pub fn new() -> Self {
+        let w0 = 2.0 * std::f64::consts::PI * 80.0 / 16_000.0;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let alpha = sin_w0 / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) * 0.5) / a0,
+            b1: -(1.0 + cos_w0) / a0,
+            b2: ((1.0 + cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        let x64 = x as f64;
+        let y = self.b0 * x64 + self.z1;
+        self.z1 = self.b1 * x64 - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x64 - self.a2 * y;
+        y as f32
+    }
+
+    #[inline]
+    pub fn process_i16(&mut self, sample: i16) -> f32 {
+        self.process_sample(sample as f32 / 32_768.0)
+    }
+}
+
+impl Default for ButterworthHpf80 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 2nd-order `f64` Direct Form II transposed Butterworth low-pass filter at 3400 Hz (16 kHz).
+#[allow(dead_code)] // Consumed in Wave 2/3 Stage-1 spectral/pitch analysis
+#[derive(Debug, Clone)]
+pub struct ButterworthLpf3400 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+#[allow(dead_code)] // Consumed in Wave 2/3 Stage-1 spectral/pitch analysis
+impl ButterworthLpf3400 {
+    pub fn new() -> Self {
+        let w0 = 2.0 * std::f64::consts::PI * 3_400.0 / 16_000.0;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let alpha = sin_w0 / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w0) * 0.5) / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: ((1.0 - cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        let x64 = x as f64;
+        let y = self.b0 * x64 + self.z1;
+        self.z1 = self.b1 * x64 - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x64 - self.a2 * y;
+        y as f32
+    }
+
+    #[inline]
+    pub fn process_i16(&mut self, sample: i16) -> f32 {
+        self.process_sample(sample as f32 / 32_768.0)
+    }
+}
+
+impl Default for ButterworthLpf3400 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Removes DC offset and applies gentle peak gain (target 22_000, max 4.0x / +12 dB when peak >= 120
+/// and `voiced_snr_db >= 8.0`). Forces unity gain (`1.0`) for low-SNR clips so distant noise is not boosted.
 /// Returns `(normalized_samples, rms_norm_0_to_1, raw_peak)`.
-pub fn normalize_pcm16_for_stt(samples: &[i16]) -> (Vec<i16>, f32, i16) {
+pub fn normalize_pcm16_for_stt_capped(samples: &[i16], voiced_snr_db: f32) -> (Vec<i16>, f32, i16) {
     if samples.is_empty() {
         return (Vec::new(), 0.0, 0);
     }
@@ -204,8 +323,8 @@ pub fn normalize_pcm16_for_stt(samples: &[i16]) -> (Vec<i16>, f32, i16) {
         centered.push(c);
     }
     let rms_norm = ((sum_sq / samples.len() as f64).sqrt() / 32768.0) as f32;
-    let gain = if peak >= 120 {
-        (22_000.0 / peak as f64).clamp(1.0, 8.0)
+    let gain = if peak >= 120 && voiced_snr_db >= 8.0 {
+        (22_000.0 / peak as f64).clamp(1.0, 4.0)
     } else {
         1.0
     };
@@ -214,6 +333,12 @@ pub fn normalize_pcm16_for_stt(samples: &[i16]) -> (Vec<i16>, f32, i16) {
         .map(|c| (c * gain).round().clamp(-32767.0, 32767.0) as i16)
         .collect();
     (out, rms_norm, peak.min(32767) as i16)
+}
+
+/// Removes DC offset and applies gentle peak gain (target 22_000, max 4.0x / +12 dB when peak >= 120).
+/// Returns `(normalized_samples, rms_norm_0_to_1, raw_peak)`.
+pub fn normalize_pcm16_for_stt(samples: &[i16]) -> (Vec<i16>, f32, i16) {
+    normalize_pcm16_for_stt_capped(samples, f32::INFINITY)
 }
 
 pub fn resample_24k_to_8k(samples: &[i16]) -> Vec<i16> {
@@ -393,11 +518,57 @@ mod tests {
         let (norm, rms, peak) = normalize_pcm16_for_stt(&[1000, -1000, 1000, -1000]);
         assert_eq!(peak, 1000);
         assert!(rms > 0.02);
-        assert_eq!(norm.iter().map(|s| s.abs()).max().unwrap_or(0), 8000);
+        assert_eq!(norm.iter().map(|s| s.abs()).max().unwrap_or(0), 4000);
 
         let (sil, _sil_rms, sil_peak) = normalize_pcm16_for_stt(&[20, -20, 20, -20]);
         assert_eq!(sil_peak, 20);
         assert_eq!(sil, vec![20, -20, 20, -20]);
+    }
+
+    #[test]
+    fn butterworth_filters_attenuate_stopband_and_preserve_1khz() {
+        let sine_rms = |freq_hz: f32, process: &mut dyn FnMut(f32) -> f32| -> f32 {
+            let n = 4096usize;
+            let skip = 1024usize;
+            let mut sum_sq = 0.0f64;
+            for i in 0..n {
+                let x = (2.0 * PI * freq_hz * i as f32 / SAMPLE_RATE as f32).sin();
+                let y = process(x);
+                if i >= skip {
+                    sum_sq += (y as f64) * (y as f64);
+                }
+            }
+            (sum_sq / (n - skip) as f64).sqrt() as f32
+        };
+
+        let mut hpf = ButterworthHpf80::new();
+        let rms_40 = sine_rms(40.0, &mut |x| hpf.process_sample(x));
+        hpf.reset();
+        let rms_1k = sine_rms(1000.0, &mut |x| hpf.process_sample(x));
+        // Input sine RMS is ~0.7071; 40 Hz is 1 octave below 80 Hz -> ~-12 dB attenuation (<0.20 RMS),
+        // while 1 kHz passes near unity (>0.68 RMS).
+        assert!(rms_40 < 0.20, "expected 40 Hz attenuated, got {rms_40}");
+        assert!(rms_1k > 0.68, "expected 1 kHz preserved, got {rms_1k}");
+        assert!(hpf.process_i16(0).is_finite());
+
+        let mut lpf = ButterworthLpf3400::new();
+        let lpf_1k = sine_rms(1000.0, &mut |x| lpf.process_sample(x));
+        lpf.reset();
+        let lpf_6k = sine_rms(6000.0, &mut |x| lpf.process_sample(x));
+        assert!(lpf_1k > 0.68, "expected 1 kHz preserved, got {lpf_1k}");
+        assert!(lpf_6k < 0.20, "expected 6 kHz attenuated, got {lpf_6k}");
+        assert!(lpf.process_i16(0).is_finite());
+    }
+
+    #[test]
+    fn normalize_pcm16_capped_skips_boost_when_low_snr() {
+        let input = [1000i16, -1000, 1000, -1000];
+        let (low_snr, _, peak) = normalize_pcm16_for_stt_capped(&input, 6.5);
+        assert_eq!(peak, 1000);
+        assert_eq!(low_snr, vec![1000, -1000, 1000, -1000]);
+
+        let (high_snr, _, _) = normalize_pcm16_for_stt_capped(&input, 10.0);
+        assert_eq!(high_snr.iter().map(|s| s.abs()).max().unwrap_or(0), 4000);
     }
 
     #[test]

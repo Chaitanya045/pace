@@ -18,10 +18,153 @@ pub const PROD_OPENCODE_GO_URL: &str = "https://opencode.ai/inference/go/openai/
 pub const PROD_MISTRAL_URL: &str = "https://api.mistral.ai/v1";
 pub const PROD_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ListeningMode {
+    #[default]
+    VoiceprintSmart,
+    WakeWindow,
+    OpenFiltered,
+}
+
+impl std::fmt::Display for ListeningMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VoiceprintSmart => f.write_str("voiceprint-smart"),
+            Self::WakeWindow => f.write_str("wake-window"),
+            Self::OpenFiltered => f.write_str("open-filtered"),
+        }
+    }
+}
+
+impl FromStr for ListeningMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "voiceprint-smart" => Ok(Self::VoiceprintSmart),
+            "wake-window" => Ok(Self::WakeWindow),
+            "open-filtered" => Ok(Self::OpenFiltered),
+            other => bail!(
+                "Invalid listening.mode='{other}': expected voiceprint-smart|wake-window|open-filtered"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListeningConfig {
+    #[serde(default)]
+    pub mode: ListeningMode,
+    #[serde(default = "default_active_window_ms")]
+    pub active_window_ms: u64,
+    #[serde(default = "default_approval_window_ms")]
+    pub approval_window_ms: u64,
+    #[serde(default = "default_wake_keywords")]
+    pub wake_keywords: Vec<String>,
+    #[serde(default)]
+    pub unmute_opens_window: bool,
+    #[serde(default)]
+    pub speaker_verif: SpeakerVerifConfig,
+    #[serde(default)]
+    pub backchannel: BackchannelConfig,
+    #[serde(default)]
+    pub ddsd: DdsdConfig,
+}
+
+impl Default for ListeningConfig {
+    fn default() -> Self {
+        Self {
+            mode: ListeningMode::default(),
+            active_window_ms: default_active_window_ms(),
+            approval_window_ms: default_approval_window_ms(),
+            wake_keywords: default_wake_keywords(),
+            unmute_opens_window: false,
+            speaker_verif: SpeakerVerifConfig::default(),
+            backchannel: BackchannelConfig::default(),
+            ddsd: DdsdConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerVerifConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub voiceprint_path: Option<PathBuf>,
+    #[serde(default = "default_min_score_floor")]
+    pub min_score_floor: f32,
+    #[serde(default = "default_strict_floor")]
+    pub strict_floor: f32,
+}
+
+impl Default for SpeakerVerifConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            voiceprint_path: None,
+            min_score_floor: default_min_score_floor(),
+            strict_floor: default_strict_floor(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackchannelConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_floor_take_threshold")]
+    pub floor_take_threshold: f32,
+    #[serde(default = "default_backchannel_threshold")]
+    pub backchannel_threshold: f32,
+}
+
+impl Default for BackchannelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            floor_take_threshold: default_floor_take_threshold(),
+            backchannel_threshold: default_backchannel_threshold(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DdsdConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_ddsd_provider")]
+    pub provider: String,
+    #[serde(default = "default_ddsd_model")]
+    pub model: String,
+    #[serde(default = "default_ddsd_fallback_model")]
+    pub fallback_model: String,
+    #[serde(default = "default_ddsd_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+impl Default for DdsdConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: default_ddsd_provider(),
+            model: default_ddsd_model(),
+            fallback_model: default_ddsd_fallback_model(),
+            timeout_ms: default_ddsd_timeout_ms(),
+            endpoint: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
     pub speech: SpeechConfig,
+    #[serde(default)]
+    pub listening: ListeningConfig,
     #[serde(default)]
     pub coordinator: CoordinatorConfig,
     #[serde(default)]
@@ -285,6 +428,7 @@ pub struct CliOverrides<'a> {
     pub model: Option<&'a str>,
     pub approval_policy: Option<&'a str>,
     pub ack_policy: Option<&'a str>,
+    pub listening_mode: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,6 +547,39 @@ fn default_discord_token_env() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_active_window_ms() -> u64 {
+    20_000
+}
+fn default_approval_window_ms() -> u64 {
+    30_000
+}
+fn default_wake_keywords() -> Vec<String> {
+    vec!["hey pace".to_string(), "okay pace".to_string()]
+}
+fn default_min_score_floor() -> f32 {
+    0.32
+}
+fn default_strict_floor() -> f32 {
+    0.48
+}
+fn default_floor_take_threshold() -> f32 {
+    0.70
+}
+fn default_backchannel_threshold() -> f32 {
+    0.70
+}
+fn default_ddsd_provider() -> String {
+    "openrouter".to_string()
+}
+fn default_ddsd_model() -> String {
+    "openai/gpt-oss-20b".to_string()
+}
+fn default_ddsd_fallback_model() -> String {
+    "nvidia/nemotron-3.5-lightning".to_string()
+}
+fn default_ddsd_timeout_ms() -> u64 {
+    900
 }
 fn default_vad() -> VadConfig {
     VadConfig {
@@ -605,6 +782,9 @@ impl AppConfig {
         if let Some(ak) = overrides.ack_policy {
             cfg.ack_policy = AckPolicy::from_str(ak)?;
         }
+        if let Some(lm) = overrides.listening_mode {
+            cfg.listening.mode = ListeningMode::from_str(lm)?;
+        }
 
         if cfg.speech.backend == "t3" {
             cfg.speech.stt.mode = "local".to_string();
@@ -725,6 +905,36 @@ impl AppConfig {
             .advertise_ip
             .parse()
             .with_context(|| format!("Invalid sip.advertise_ip '{}'", self.sip.advertise_ip))?;
+        if self.listening.ddsd.timeout_ms < 100 {
+            bail!(
+                "Invalid listening.ddsd.timeout_ms={}: expected >= 100",
+                self.listening.ddsd.timeout_ms
+            );
+        }
+        if !(0.1..=0.9).contains(&self.listening.speaker_verif.min_score_floor) {
+            bail!(
+                "Invalid listening.speaker_verif.min_score_floor={}: expected 0.1..=0.9",
+                self.listening.speaker_verif.min_score_floor
+            );
+        }
+        if !(0.1..=0.95).contains(&self.listening.speaker_verif.strict_floor) {
+            bail!(
+                "Invalid listening.speaker_verif.strict_floor={}: expected 0.1..=0.95",
+                self.listening.speaker_verif.strict_floor
+            );
+        }
+        if self.listening.active_window_ms < 1_000 {
+            bail!(
+                "Invalid listening.active_window_ms={}: expected >= 1000",
+                self.listening.active_window_ms
+            );
+        }
+        if self.listening.approval_window_ms < 1_000 {
+            bail!(
+                "Invalid listening.approval_window_ms={}: expected >= 1000",
+                self.listening.approval_window_ms
+            );
+        }
         Ok(())
     }
 
@@ -754,6 +964,16 @@ impl AppConfig {
             .state_file
             .clone()
             .unwrap_or_else(|| crate::assets::default_config_dir().join("coordinator-state.json"))
+    }
+
+    #[allow(dead_code)] // Consumed in Wave 2/3 speaker verification & enrollment
+    pub fn effective_voiceprint_path(&self) -> PathBuf {
+        self.listening
+            .speaker_verif
+            .voiceprint_path
+            .as_deref()
+            .map(expand_tilde)
+            .unwrap_or_else(crate::assets::default_voiceprint_path)
     }
 
     pub fn effective_speech_mode(&self) -> String {
@@ -913,6 +1133,106 @@ mod tests {
         assert!(AppConfig::load(Some(&path), CliOverrides::default()).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(AppConfig::load(Some(&path), CliOverrides::default()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v04_config_without_listening_defaults_cleanly_and_validation_rejects_invalid_values() {
+        let dir = std::env::temp_dir().join(format!("pace-v04-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v04.json");
+        std::fs::write(
+            &path,
+            r#"{
+              "speech": {
+                "stt": { "mode": "local", "provider": "moonshine-v2-small" },
+                "tts": { "mode": "local", "provider": "pocket" }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load(Some(&path), CliOverrides::default()).unwrap();
+        assert_eq!(cfg.listening.mode, ListeningMode::VoiceprintSmart);
+        assert_eq!(cfg.listening.mode.to_string(), "voiceprint-smart");
+        assert_eq!(cfg.listening.active_window_ms, 20_000);
+        assert_eq!(cfg.listening.approval_window_ms, 30_000);
+        assert_eq!(cfg.listening.wake_keywords, vec!["hey pace", "okay pace"]);
+        assert!(!cfg.listening.unmute_opens_window);
+        assert!(cfg.listening.speaker_verif.enabled);
+        assert!((cfg.listening.speaker_verif.min_score_floor - 0.32).abs() < 1e-6);
+        assert!((cfg.listening.speaker_verif.strict_floor - 0.48).abs() < 1e-6);
+        assert!(cfg.listening.backchannel.enabled);
+        assert!((cfg.listening.backchannel.floor_take_threshold - 0.70).abs() < 1e-6);
+        assert!((cfg.listening.backchannel.backchannel_threshold - 0.70).abs() < 1e-6);
+        assert!(cfg.listening.ddsd.enabled);
+        assert_eq!(cfg.listening.ddsd.provider, "openrouter");
+        assert_eq!(cfg.listening.ddsd.model, "openai/gpt-oss-20b");
+        assert_eq!(
+            cfg.listening.ddsd.fallback_model,
+            "nvidia/nemotron-3.5-lightning"
+        );
+        assert_eq!(cfg.listening.ddsd.timeout_ms, 900);
+        assert!(cfg.listening.ddsd.endpoint.is_none());
+        assert_eq!(
+            cfg.effective_voiceprint_path(),
+            crate::assets::default_voiceprint_path()
+        );
+
+        // CLI override works for valid modes and rejects invalid mode
+        let wake_cfg = AppConfig::load(
+            Some(&path),
+            CliOverrides {
+                listening_mode: Some("wake-window"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(wake_cfg.listening.mode, ListeningMode::WakeWindow);
+        assert_eq!(wake_cfg.listening.mode.to_string(), "wake-window");
+        assert_eq!(
+            ListeningMode::from_str("open-filtered").unwrap(),
+            ListeningMode::OpenFiltered
+        );
+        assert!(
+            AppConfig::load(
+                Some(&path),
+                CliOverrides {
+                    listening_mode: Some("bogus-mode"),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        // Validation guards
+        let mut bad = cfg.clone();
+        bad.listening.ddsd.timeout_ms = 50;
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.listening.speaker_verif.min_score_floor = 0.05;
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.listening.speaker_verif.strict_floor = 0.99;
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.listening.active_window_ms = 500;
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.listening.approval_window_ms = 500;
+        assert!(bad.validate().is_err());
+
+        let mut custom_vp = cfg;
+        custom_vp.listening.speaker_verif.voiceprint_path =
+            Some(PathBuf::from("~/custom-voiceprint.json"));
+        let resolved = custom_vp.effective_voiceprint_path();
+        assert!(resolved.ends_with("custom-voiceprint.json"));
+        assert_ne!(resolved, PathBuf::from("~/custom-voiceprint.json"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

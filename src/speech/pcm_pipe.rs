@@ -629,6 +629,50 @@ fn synth_earcon(sample_rate: u32) -> Vec<u8> {
     out
 }
 
+/// Rising C5 (523.25 Hz) -> G5 (783.99 Hz) 85 ms wake-window earcon at -18 dBFS.
+#[allow(dead_code)] // Consumed in Wave 2/3 wake-window audio cues
+pub fn wake_earcon_pcm16_le(sample_rate: u32) -> Vec<u8> {
+    synth_two_tone_earcon(sample_rate, 85, 523.25, 783.99, 0.125)
+}
+
+/// Falling G5 (783.99 Hz) -> C5 (523.25 Hz) 90 ms standby earcon at -22 dBFS.
+#[allow(dead_code)] // Consumed in Wave 2/3 wake-window audio cues
+pub fn standby_earcon_pcm16_le(sample_rate: u32) -> Vec<u8> {
+    synth_two_tone_earcon(sample_rate, 90, 783.99, 523.25, 0.0794)
+}
+
+#[allow(dead_code)] // Helper for wake/standby earcons consumed in Wave 2/3
+fn synth_two_tone_earcon(
+    sample_rate: u32,
+    duration_ms: usize,
+    start_hz: f32,
+    end_hz: f32,
+    amp: f32,
+) -> Vec<u8> {
+    let sr = sample_rate.max(8_000) as f32;
+    let total = (sr as usize * duration_ms) / 1000;
+    let mut out = Vec::with_capacity(total * 2);
+    let dur_s = total as f32 / sr;
+    let mut phase = 0.0f32;
+    for i in 0..total {
+        let t = i as f32 / sr;
+        let frac = if total > 1 {
+            i as f32 / (total - 1) as f32
+        } else {
+            1.0
+        };
+        let freq = if frac < 0.45 { start_hz } else { end_hz };
+        phase += 2.0 * std::f32::consts::PI * freq / sr;
+        let attack = (t / 0.008).min(1.0);
+        let release = ((dur_s - t) / 0.018).clamp(0.0, 1.0);
+        let decay = (-t * 14.0).exp();
+        let env = attack * release * decay;
+        let sample = (phase.sin() * env * amp * 32_767.0).clamp(-32_767.0, 32_767.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,6 +702,34 @@ mod tests {
         }
         assert_eq!(unpacker.sample_rate, 24_000);
         assert_eq!(got, pcm_expected);
+    }
+
+    #[test]
+    fn wake_and_standby_earcons_match_durations_and_levels() {
+        let wake = wake_earcon_pcm16_le(24_000);
+        let standby = standby_earcon_pcm16_le(24_000);
+        assert_eq!(wake.len(), (24_000 * 85 / 1000) * 2);
+        assert_eq!(standby.len(), (24_000 * 90 / 1000) * 2);
+
+        let peak = |bytes: &[u8]| -> i16 {
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c).saturating_abs())
+                .max()
+                .unwrap_or(0)
+        };
+        let wake_peak = peak(&wake);
+        let standby_peak = peak(&standby);
+        assert!(
+            wake_peak > 1500 && wake_peak <= 4200,
+            "wake_peak={wake_peak}"
+        );
+        assert!(
+            standby_peak > 900 && standby_peak < wake_peak,
+            "standby_peak={standby_peak}, wake_peak={wake_peak}"
+        );
     }
 
     #[tokio::test]

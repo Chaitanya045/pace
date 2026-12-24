@@ -625,6 +625,7 @@ async fn main() -> Result<()> {
             skip_download,
             config,
             assets_dir,
+            listening_mode: _,
         } => {
             setup::run_setup(setup::SetupArgs {
                 non_interactive,
@@ -639,6 +640,7 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Commands::Enroll { .. } => bail!("pace enroll will be wired in Wave 3"),
         Commands::InstallSkill { harness, dir } => {
             let extra = dir.into_iter().collect::<Vec<_>>();
             let installed = skill::install_pace_voice_skill(harness.as_deref(), &extra)?;
@@ -681,6 +683,7 @@ async fn main() -> Result<()> {
             project,
             approval_policy,
             ack_policy,
+            listening_mode: _,
             assets_dir,
             models_dir,
             bin_dir,
@@ -743,6 +746,7 @@ async fn main() -> Result<()> {
             speech_backend,
             approval_policy,
             ack_policy,
+            listening_mode: _,
             device,
             cloud_base_url,
             coalesce_ms,
