@@ -5,11 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  rust:
+  linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libopus-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -19,12 +26,35 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy (default features with discord-dave)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Clippy (no default features)
-        run: cargo clippy --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - name: Test (default features)
-        run: cargo test
+        run: cargo test --locked
       - name: Test (no default features)
-        run: cargo test --no-default-features
+        run: cargo test --locked --no-default-features
+      - name: Package crate (no-verify)
+        run: cargo package --locked --no-verify
       - name: Build release
-        run: cargo build --release
+        run: cargo build --locked --release
+      - name: SIP loopback self-test
+        run: ./target/release/pace sip-selftest
+      - name: Check for hardcoded personal paths
+        shell: bash
+        run: |
+          PAT="/home/chai""tanya"
+          if git grep -n "$PAT" -- ':!target'; then
+            echo "Found hardcoded personal path in tracked files."
+            exit 1
+          fi
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native build dependencies
+        run: brew install opus pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (default features)
+        run: cargo test --locked

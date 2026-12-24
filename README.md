@@ -160,6 +160,17 @@ cargo test --locked --no-default-features
 
 The offline T3 Code v2 and speech simulator lives in `tests/harness/` (`sim_server.py`, `scenarios.json`, `t3-sim`). Repository agents can run the full verification checklist via [.cursor/skills/verify-pace/SKILL.md](./.cursor/skills/verify-pace/SKILL.md).
 
+## Releases and verification
+
+Pushing a semver tag matching `Cargo.toml` (for example `git tag v0.4.0 && git push origin v0.4.0`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite, builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries, smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
+
+Verify downloaded release archives before extracting:
+
+```sh
+sha256sum -c SHA256SUMS.txt
+gh attestation verify pace-<target>.tar.xz -R Chaitanya045/pace
+```
+
 ## License
 
 MIT. See [LICENSE](./LICENSE).

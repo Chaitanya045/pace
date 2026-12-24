@@ -8,6 +8,7 @@ repository = "https://github.com/Chaitanya045/pace"
 readme = "README.md"
 keywords = ["voice", "coding-agent", "sip", "onnx", "tts"]
 categories = ["command-line-utilities", "multimedia::audio"]
+exclude = [".cursor/**", ".github/**", "tests/**", "dist-workspace.toml"]
 
 [[bin]]
 name = "pace"
