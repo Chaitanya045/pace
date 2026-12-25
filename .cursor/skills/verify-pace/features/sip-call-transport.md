@@ -24,7 +24,7 @@ Preconditions:
 - **Run hardened loopback self-test.** Run `PACE_CAPTURE_NAME=sip-selftest .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sip-selftest`. Exit code is `0` and JSON output has `sip_selftest_ok`, `disallowed_caller_403`, `unauth_ack_rejected_403`, `unauth_bye_rejected_481`, `options_200_ok`, `unauth_challenge_401`, `registered`, `invite_200_ok`, `ack_received`, `no_g722_advertised`, and `bye_200_ok` all `true`, with `rtp_packets_sent: 10`, `rtp_packets_received: 10`, `codec_negotiated: "PCMU/8000"`, and `roundtrip_ms > 0`.
 - **Confirm missing password refusal.** Run `env -u PACE_SIP_PASSWORD PACE_CAPTURE_NAME=sip-no-pw .cursor/skills/verify-pace/scripts/control-pace.sh cli -- start --transport sip`. Exit code is `1` and stderr cites `Set PACE_SIP_PASSWORD before starting the SIP/RTP daemon`.
 - **Confirm default transport refusal.** Run `PACE_CAPTURE_NAME=start-default-sim .cursor/skills/verify-pace/scripts/control-pace.sh cli -- start`. Exit code is `1` and stderr cites `pace sim --sim-port <port>`.
-- **Confirm SIP defaults in doctor.** Run `PACE_CAPTURE_NAME=sip-doctor .cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --json`. Exit code is `0` with `transports.sip_bind_addr: "127.0.0.1:5060"` and `transports.sip_allowed_cidrs: ["100.64.0.0/10", "127.0.0.1/32"]`.
+- **Confirm SIP defaults in doctor.** Run `PACE_CAPTURE_NAME=sip-doctor .cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --t3-url http://127.0.0.1:1 --json`. Exit code is `0` with `transports.sip_bind_addr: "127.0.0.1:5060"` and `transports.sip_allowed_cidrs: ["100.64.0.0/10", "127.0.0.1/32"]`.
 
 ## Gotchas
 
