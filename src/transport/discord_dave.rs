@@ -1059,9 +1059,14 @@ async fn post_companion_notice(
             project_title,
             command,
         } => {
+            let desc = if crate::registry::is_placeholder_project_title(&project_title) {
+                format!("```\n{command}\n```")
+            } else {
+                format!("Project: **{project_title}**\n```\n{command}\n```")
+            };
             let embed = CreateEmbed::new()
                 .title(format!("Approval needed: {thread_title}"))
-                .description(format!("Project: **{project_title}**\n```\n{command}\n```"));
+                .description(desc);
             let row = CreateActionRow::Buttons(vec![
                 CreateButton::new(format!("approve_once:{request_id}"))
                     .label("Approve Once")

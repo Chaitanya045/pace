@@ -48,6 +48,29 @@ pub enum ApprovalDecision {
     NotApprovalIntent,
 }
 
+pub fn is_placeholder_project_title(project_title: &str) -> bool {
+    let trimmed = project_title.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("no project")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("unassigned")
+}
+
+/// Formats `"<thread> in <project>"`, omitting `"in <project>"` when the project is a
+/// placeholder (e.g. T3 Code's `"No project"`) or strips away under ID sanitization.
+pub fn format_thread_label(thread_title: &str, project_title: &str) -> String {
+    let t = thread_title.trim();
+    if is_placeholder_project_title(project_title) {
+        return t.to_string();
+    }
+    let cleaned_proj = sanitize_spoken(project_title);
+    if is_placeholder_project_title(&cleaned_proj) {
+        t.to_string()
+    } else {
+        format!("{t} in {cleaned_proj}")
+    }
+}
+
 pub fn validate_id(label: &str, raw: &str) -> Result<String> {
     if !SAFE_ID_RE.is_match(raw) || raw.contains("..") {
         bail!("Invalid {label} '{raw}': rejected by ID validation");
@@ -150,7 +173,9 @@ impl SessionRegistry {
         let mut projects: Vec<&Project> = self.projects.values().collect();
         projects.sort_by(|a, b| a.title.cmp(&b.title));
         for p in projects {
-            push_term(&p.title);
+            if !is_placeholder_project_title(&p.title) {
+                push_term(&p.title);
+            }
         }
 
         let mut threads: Vec<&ThreadInfo> = self.threads.values().collect();
@@ -205,7 +230,9 @@ impl SessionRegistry {
         let spoken: Vec<String> = items
             .into_iter()
             .take(8)
-            .map(|(proj, title, status)| format!("{title} in {proj} is {status}"))
+            .map(|(proj, title, status)| {
+                format!("{} is {status}", format_thread_label(&title, &proj))
+            })
             .collect();
         let suffix = if total > 8 {
             format!(" And {} more.", total - 8)
@@ -255,20 +282,26 @@ impl SessionRegistry {
                     let summary = if thread.status == "failed" {
                         thread
                             .last_error
-                            .clone()
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .or_else(|| {
                                 thread
                                     .latest_visible_message
                                     .as_ref()
-                                    .map(|m| m.text.clone())
+                                    .map(|m| m.text.trim())
+                                    .filter(|s| !s.is_empty())
                             })
-                            .unwrap_or_else(|| "failed".to_string())
+                            .unwrap_or("")
+                            .to_string()
                     } else {
                         thread
                             .latest_visible_message
                             .as_ref()
-                            .map(|m| m.text.clone())
-                            .unwrap_or_else(|| "finished".to_string())
+                            .map(|m| m.text.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("")
+                            .to_string()
                     };
                     if self.burst_started_at.is_none() {
                         self.burst_started_at = Some(Instant::now());
@@ -341,25 +374,38 @@ impl SessionRegistry {
 
         let text = if count == 1 {
             let it = &items[0];
+            let label = format_thread_label(&it.thread_title, &it.project_title);
+            let detail = sanitize_spoken(&it.summary);
+            let norm_detail = detail.trim_end_matches(['.', '!', ':']);
+            let redundant = detail.is_empty()
+                || if it.status == "failed" {
+                    norm_detail.eq_ignore_ascii_case("failed")
+                        || norm_detail.eq_ignore_ascii_case("error")
+                } else {
+                    norm_detail.eq_ignore_ascii_case("finished")
+                        || norm_detail.eq_ignore_ascii_case("completed")
+                        || norm_detail.eq_ignore_ascii_case("done")
+                };
             if it.status == "failed" {
-                sanitize_spoken(&format!(
-                    "{} in {} failed: {}",
-                    it.thread_title, it.project_title, it.summary
-                ))
+                if redundant {
+                    sanitize_spoken(&format!("{label} failed."))
+                } else {
+                    sanitize_spoken(&format!("{label} failed: {detail}"))
+                }
+            } else if redundant {
+                sanitize_spoken(&format!("{label} finished."))
             } else {
-                sanitize_spoken(&format!(
-                    "{} in {} finished: {}",
-                    it.thread_title, it.project_title, it.summary
-                ))
+                sanitize_spoken(&format!("{label} finished: {detail}"))
             }
         } else {
             let parts: Vec<String> = items
                 .iter()
                 .map(|it| {
+                    let label = format_thread_label(&it.thread_title, &it.project_title);
                     if it.status == "failed" {
-                        format!("{} in {} (failed)", it.thread_title, it.project_title)
+                        format!("{label} (failed)")
                     } else {
-                        format!("{} in {}", it.thread_title, it.project_title)
+                        label
                     }
                 })
                 .collect();
@@ -696,5 +742,222 @@ mod tests {
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0], summary);
         assert!(notices.take_unacked().is_empty());
+    }
+
+    #[test]
+    fn completion_and_status_notices_omit_no_project_and_redundant_status() {
+        let mut reg = SessionRegistry::new(0);
+        let mk_thread = |id: &str,
+                         proj: &str,
+                         title: &str,
+                         status: &str,
+                         err: Option<&str>,
+                         msg: Option<&str>| ThreadInfo {
+            id: id.into(),
+            project_id: proj.into(),
+            title: title.into(),
+            branch: None,
+            status: status.into(),
+            last_error: err.map(str::to_string),
+            pending_runtime_request: None,
+            latest_visible_message: msg.map(|t| crate::backend::VisibleMessage {
+                id: format!("msg-{id}-{status}"),
+                role: "assistant".into(),
+                text: t.into(),
+                updated_at: None,
+            }),
+            model_selection: None,
+            archived_at: None,
+            deleted_at: None,
+            updated_at: None,
+        };
+
+        reg.apply_event(ShellEvent::Snapshot {
+            projects: vec![
+                Project {
+                    id: "proj-none".into(),
+                    title: "No project".into(),
+                    workspace_root: None,
+                },
+                Project {
+                    id: "proj-web".into(),
+                    title: "web-app".into(),
+                    workspace_root: None,
+                },
+                Project {
+                    id: "proj-api".into(),
+                    title: "api-server".into(),
+                    workspace_root: None,
+                },
+            ],
+            threads: vec![
+                mk_thread(
+                    "thr-chore",
+                    "proj-none",
+                    "Pace chore",
+                    "running",
+                    None,
+                    None,
+                ),
+                mk_thread(
+                    "thr-auth",
+                    "proj-web",
+                    "Auth Refresh",
+                    "running",
+                    None,
+                    None,
+                ),
+                mk_thread(
+                    "thr-deploy",
+                    "proj-api",
+                    "Deploy Script",
+                    "running",
+                    None,
+                    None,
+                ),
+            ],
+        });
+
+        // 1. Single completed thread in "No project" with no visible message.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-chore",
+                "proj-none",
+                "Pace chore",
+                "completed",
+                None,
+                None,
+            )),
+        });
+        assert_eq!(
+            reg.flush_burst_announcement().unwrap().0,
+            "Pace chore finished."
+        );
+
+        // 2. Single completed thread in "No project" with redundant "Finished." message.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-chore",
+                "proj-none",
+                "Pace chore",
+                "completed",
+                None,
+                Some("Finished."),
+            )),
+        });
+        assert_eq!(
+            reg.flush_burst_announcement().unwrap().0,
+            "Pace chore finished."
+        );
+
+        // 3. Single failed thread in "No project" with no last_error.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-chore",
+                "proj-none",
+                "Pace chore",
+                "failed",
+                None,
+                None,
+            )),
+        });
+        assert_eq!(
+            reg.flush_burst_announcement().unwrap().0,
+            "Pace chore failed."
+        );
+
+        // 4. Single completed thread in "web-app" with meaningful detail.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-auth",
+                "proj-web",
+                "Auth Refresh",
+                "completed",
+                None,
+                Some("PR merged"),
+            )),
+        });
+        assert_eq!(
+            reg.flush_burst_announcement().unwrap().0,
+            "Auth Refresh in web-app finished: PR merged"
+        );
+
+        // 5. Single failed thread in "api-server" with meaningful error detail.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-deploy",
+                "proj-api",
+                "Deploy Script",
+                "failed",
+                Some("staging build failed"),
+                None,
+            )),
+        });
+        assert_eq!(
+            reg.flush_burst_announcement().unwrap().0,
+            "Deploy Script in api-server failed: staging build failed"
+        );
+
+        // 6. Multi-thread burst mixing real project and "No project".
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-auth",
+                "proj-web",
+                "Auth Refresh",
+                "running",
+                None,
+                None,
+            )),
+        });
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-chore",
+                "proj-none",
+                "Pace chore",
+                "running",
+                None,
+                None,
+            )),
+        });
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-auth",
+                "proj-web",
+                "Auth Refresh",
+                "completed",
+                None,
+                None,
+            )),
+        });
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-chore",
+                "proj-none",
+                "Pace chore",
+                "failed",
+                None,
+                None,
+            )),
+        });
+        let (multi, count) = reg.flush_burst_announcement().unwrap();
+        assert_eq!(count, 2);
+        assert!(multi.contains("Auth Refresh in web-app"));
+        assert!(multi.contains("Pace chore (failed)"));
+        assert!(!multi.contains("No project"));
+
+        // 7. list_threads_summary omits "in No project" and keeps real project.
+        let list_summary = reg.list_threads_summary();
+        assert!(list_summary.contains("Pace chore is failed"));
+        assert!(!list_summary.contains("in No project"));
+        assert!(list_summary.contains("Auth Refresh in web-app is completed"));
+
+        // 8. vocabulary_terms skips "No project".
+        assert!(!reg.vocabulary_terms(32).iter().any(|t| t == "No project"));
+
+        // 9. UUID project fallback strips cleanly.
+        assert_eq!(
+            format_thread_label("Pace chore", "29b7a03f-5433-41cf-9a5e-d45c7facdd0f"),
+            "Pace chore"
+        );
     }
 }

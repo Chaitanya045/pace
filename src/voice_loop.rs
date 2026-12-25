@@ -5,7 +5,8 @@ use crate::backend::{
 };
 use crate::config::{ListeningConfig, ListeningMode};
 use crate::registry::{
-    ApprovalDecision, RecentNotices, classify_approval_utterance, sanitize_spoken,
+    ApprovalDecision, RecentNotices, classify_approval_utterance, format_thread_label,
+    sanitize_spoken,
 };
 use crate::speech::{
     SpeakerVerdict,
@@ -476,6 +477,7 @@ pub fn evaluate_approval_gate_for_speaker(
     let speaker_ok = !has_voiceprint || sv_verdict == SpeakerVerdict::VerifiedOwner;
     let effective_strict =
         policy == ApprovalPolicy::VoiceStrict && pending.voice_eligible && speaker_ok;
+    let target = format_thread_label(&pending.thread_title, &pending.project_title);
     if !effective_strict {
         let reason_note = if policy == ApprovalPolicy::VoiceStrict && !speaker_ok {
             "Speaker voiceprint was not verified for voice approval."
@@ -486,8 +488,7 @@ pub fn evaluate_approval_gate_for_speaker(
         };
         return ApprovalGateOutcome::NotifyOnlyIntercept {
             spoken: sanitize_spoken(&format!(
-                "{reason_note} Please review and approve {} in {} on Discord or T3.",
-                pending.thread_title, pending.project_title
+                "{reason_note} Please review and approve {target} on Discord or T3."
             )),
         };
     }
@@ -495,22 +496,15 @@ pub fn evaluate_approval_gate_for_speaker(
     match cls {
         ApprovalDecision::ApproveOnce => ApprovalGateOutcome::Execute {
             decision: "accept",
-            spoken: sanitize_spoken(&format!(
-                "Approved once for {} in {}.",
-                pending.thread_title, pending.project_title
-            )),
+            spoken: sanitize_spoken(&format!("Approved once for {target}.")),
         },
         ApprovalDecision::Decline => ApprovalGateOutcome::Execute {
             decision: "decline",
-            spoken: sanitize_spoken(&format!(
-                "Declined command for {} in {}.",
-                pending.thread_title, pending.project_title
-            )),
+            spoken: sanitize_spoken(&format!("Declined command for {target}.")),
         },
         ApprovalDecision::RejectedFiller => ApprovalGateOutcome::RejectedFiller {
             spoken: sanitize_spoken(&format!(
-                "Please say approve once or decline explicitly for {} in {}.",
-                pending.thread_title, pending.project_title
+                "Please say approve once or decline explicitly for {target}."
             )),
         },
         ApprovalDecision::NotApprovalIntent => ApprovalGateOutcome::PassThrough,
@@ -518,6 +512,7 @@ pub fn evaluate_approval_gate_for_speaker(
 }
 
 pub fn format_approval_announcement(appr: &HydratedApproval, policy: ApprovalPolicy) -> String {
+    let target = format_thread_label(&appr.thread_title, &appr.project_title);
     let spoken_cmd = if appr.voice_eligible {
         appr.prompt.clone()
     } else if appr.prompt.chars().count() > 120 {
@@ -530,13 +525,11 @@ pub fn format_approval_announcement(appr: &HydratedApproval, policy: ApprovalPol
     };
     if policy == ApprovalPolicy::VoiceStrict && appr.voice_eligible {
         sanitize_spoken(&format!(
-            "Approval needed for {} in {}: {}. Say approve once or decline.",
-            appr.thread_title, appr.project_title, spoken_cmd
+            "Approval needed for {target}: {spoken_cmd}. Say approve once or decline."
         ))
     } else {
         sanitize_spoken(&format!(
-            "Approval needed for {} in {}: {}. Review and approve on Discord or T3.",
-            appr.thread_title, appr.project_title, spoken_cmd
+            "Approval needed for {target}: {spoken_cmd}. Review and approve on Discord or T3."
         ))
     }
 }
@@ -2347,5 +2340,39 @@ mod tests {
             ),
             ApprovalGateOutcome::NotifyOnlyIntercept { .. }
         ));
+    }
+
+    #[test]
+    fn approval_notices_omit_no_project_placeholder() {
+        let no_proj = HydratedApproval {
+            thread_id: "thr-chore".into(),
+            thread_title: "Pace chore".into(),
+            project_title: "No project".into(),
+            request_id: "req-1".into(),
+            prompt: "echo ok".into(),
+            reason: None,
+            voice_eligible: true,
+        };
+        let ann = format_approval_announcement(&no_proj, ApprovalPolicy::NotifyOnly);
+        assert!(ann.contains("Approval needed for Pace chore:"));
+        assert!(!ann.contains("in No project"));
+
+        match evaluate_approval_gate("approve once", &no_proj, ApprovalPolicy::NotifyOnly) {
+            ApprovalGateOutcome::NotifyOnlyIntercept { spoken } => {
+                assert!(spoken.contains("approve Pace chore on Discord or T3."));
+                assert!(!spoken.contains("in No project"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        let real_proj = HydratedApproval {
+            project_title: "web-app".into(),
+            thread_title: "Deploy Script".into(),
+            ..no_proj
+        };
+        assert!(
+            format_approval_announcement(&real_proj, ApprovalPolicy::NotifyOnly)
+                .contains("Approval needed for Deploy Script in web-app:")
+        );
     }
 }
