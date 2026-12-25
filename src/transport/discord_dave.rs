@@ -904,8 +904,10 @@ pub async fn serve_discord_daemon(
                         if let Some(cid) = dest_cid {
                             let note_rx = turn.companion_note_rx;
                             tokio::spawn(async move {
-                                if let Ok(Some(note)) = note_rx.await {
-                                    let _ = post_companion_notice(&http, cid, note).await;
+                                if let Ok(Some(note)) = note_rx.await
+                                    && let Err(e) = post_companion_notice(&http, cid, note).await
+                                {
+                                    eprintln!("[pace:discord] companion notice post failed: {e}");
                                 }
                             });
                         }
@@ -1040,6 +1042,28 @@ impl VoiceEventHandler for TrackPlayoutLogger {
     }
 }
 
+/// Discord embed limits (API error 50035 rejects longer fields with HTTP 400).
+#[cfg_attr(not(feature = "discord-dave"), allow(dead_code))]
+const DISCORD_EMBED_TITLE_MAX_CHARS: usize = 256;
+#[cfg_attr(not(feature = "discord-dave"), allow(dead_code))]
+const DISCORD_EMBED_DESC_MAX_CHARS: usize = 4096;
+
+#[cfg_attr(not(feature = "discord-dave"), allow(dead_code))]
+pub fn truncate_discord_embed_field(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
 #[cfg(feature = "discord-dave")]
 async fn post_companion_notice(
     http: &serenity::http::Http,
@@ -1048,7 +1072,9 @@ async fn post_companion_notice(
 ) -> Result<()> {
     match notice {
         CompanionNotice::Status { title, body } => {
-            let embed = CreateEmbed::new().title(title).description(body);
+            let safe_title = truncate_discord_embed_field(&title, DISCORD_EMBED_TITLE_MAX_CHARS);
+            let safe_body = truncate_discord_embed_field(&body, DISCORD_EMBED_DESC_MAX_CHARS);
+            let embed = CreateEmbed::new().title(safe_title).description(safe_body);
             channel_id
                 .send_message(http, CreateMessage::new().embed(embed))
                 .await?;
@@ -1059,14 +1085,30 @@ async fn post_companion_notice(
             project_title,
             command,
         } => {
-            let desc = if crate::registry::is_placeholder_project_title(&project_title) {
+            let safe_title = truncate_discord_embed_field(
+                &format!("Approval needed: {thread_title}"),
+                DISCORD_EMBED_TITLE_MAX_CHARS,
+            );
+            let raw_desc = if crate::registry::is_placeholder_project_title(&project_title) {
                 format!("```\n{command}\n```")
             } else {
                 format!("Project: **{project_title}**\n```\n{command}\n```")
             };
-            let embed = CreateEmbed::new()
-                .title(format!("Approval needed: {thread_title}"))
-                .description(desc);
+            let desc = if raw_desc.chars().count() <= DISCORD_EMBED_DESC_MAX_CHARS {
+                raw_desc
+            } else {
+                let prefix = if crate::registry::is_placeholder_project_title(&project_title) {
+                    "```\n".to_string()
+                } else {
+                    format!("Project: **{project_title}**\n```\n")
+                };
+                let suffix = "\n```";
+                let budget = DISCORD_EMBED_DESC_MAX_CHARS
+                    .saturating_sub(prefix.chars().count() + suffix.chars().count());
+                let clipped = truncate_discord_embed_field(&command, budget);
+                format!("{prefix}{clipped}{suffix}")
+            };
+            let embed = CreateEmbed::new().title(safe_title).description(desc);
             let row = CreateActionRow::Buttons(vec![
                 CreateButton::new(format!("approve_once:{request_id}"))
                     .label("Approve Once")
@@ -1209,5 +1251,20 @@ mod tests {
             .decode(&pkt)
             .expect("PCM f32le packet must decode cleanly");
         assert!(decoded.frames() > 0);
+    }
+
+    #[test]
+    fn truncate_discord_embed_field_preserves_utf8_and_caps_discord_limits() {
+        assert_eq!(truncate_discord_embed_field("hello", 10), "hello");
+
+        let long_reply = "🚀".repeat(5000);
+        let capped = truncate_discord_embed_field(&long_reply, DISCORD_EMBED_DESC_MAX_CHARS);
+        assert_eq!(capped.chars().count(), DISCORD_EMBED_DESC_MAX_CHARS);
+        assert!(capped.ends_with('…'));
+
+        let long_title = "A".repeat(400);
+        let capped_title = truncate_discord_embed_field(&long_title, DISCORD_EMBED_TITLE_MAX_CHARS);
+        assert_eq!(capped_title.chars().count(), DISCORD_EMBED_TITLE_MAX_CHARS);
+        assert!(capped_title.ends_with('…'));
     }
 }

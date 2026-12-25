@@ -842,21 +842,28 @@ impl DdsdGate {
         stripped: String,
     ) -> DdsdResult {
         let t0 = Instant::now();
-        let deadline = t0 + Duration::from_millis(self.cfg.timeout_ms.max(50));
+        let total_ms = self.cfg.timeout_ms.max(50);
+        let deadline = t0 + Duration::from_millis(total_ms);
+        let has_fallback = !self.cfg.fallback_model.trim().is_empty()
+            && self.cfg.fallback_model != self.cfg.model;
+        // Reserve ~1/3 of the budget for `fallback_model` when `total_ms >= 350` so a slow
+        // primary provider does not starve fallback into `llm_timeout_fail_closed`.
+        let primary_deadline = if has_fallback && total_ms >= 350 {
+            t0 + Duration::from_millis((total_ms * 2) / 3)
+        } else {
+            deadline
+        };
         let user_prompt = build_user_prompt(input);
 
         let primary_res = self
-            .call_openrouter_model(&self.cfg.model, &user_prompt, api_key, deadline)
+            .call_openrouter_model(&self.cfg.model, &user_prompt, api_key, primary_deadline)
             .await;
 
         let final_res = match primary_res {
             Ok(ok) => Ok(ok),
-            Err(LlmCallError::HttpStatus(code)) => {
+            Err(err @ (LlmCallError::Timeout | LlmCallError::HttpStatus(_) | LlmCallError::Transport)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if !self.cfg.fallback_model.trim().is_empty()
-                    && self.cfg.fallback_model != self.cfg.model
-                    && remaining > Duration::from_millis(150)
-                {
+                if has_fallback && remaining > Duration::from_millis(150) {
                     self.call_openrouter_model(
                         &self.cfg.fallback_model,
                         &user_prompt,
@@ -865,24 +872,7 @@ impl DdsdGate {
                     )
                     .await
                 } else {
-                    Err(LlmCallError::HttpStatus(code))
-                }
-            }
-            Err(LlmCallError::Transport) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if !self.cfg.fallback_model.trim().is_empty()
-                    && self.cfg.fallback_model != self.cfg.model
-                    && remaining > Duration::from_millis(150)
-                {
-                    self.call_openrouter_model(
-                        &self.cfg.fallback_model,
-                        &user_prompt,
-                        api_key,
-                        deadline,
-                    )
-                    .await
-                } else {
-                    Err(LlmCallError::Transport)
+                    Err(err)
                 }
             }
             Err(other) => Err(other),
@@ -1544,5 +1534,54 @@ mod tests {
         active_followup.speaker_verdict = SpeakerVerdict::Uncertain;
         active_followup.active_window_open = true;
         assert!(gate.evaluate_fast_path(&active_followup).is_none());
+    }
+
+    #[tokio::test]
+    async fn live_openrouter_retries_fallback_model_when_primary_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1 (primary model): stall past primary's 2/3 budget (~400 ms).
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf1 = [0u8; 4096];
+            let _ = s1.read(&mut buf1).await;
+            let req1_body = String::from_utf8_lossy(&buf1);
+            assert!(req1_body.contains("openai/gpt-oss-20b"));
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                drop(s1);
+            });
+
+            // Request 2 (fallback model): reply fast with Accept within remaining budget.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut buf2 = [0u8; 4096];
+            let _ = s2.read(&mut buf2).await;
+            let req2_body = String::from_utf8_lossy(&buf2);
+            assert!(req2_body.contains("nvidia/nemotron-3.5-lightning"));
+            let body = r#"{"choices":[{"message":{"content":"{\"d\":\"A\"}"}}],"usage":{"prompt_tokens":180,"completion_tokens":6,"cost":0.000010}}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DdsdConfig {
+            enabled: true,
+            timeout_ms: 900,
+            ..Default::default()
+        };
+        let gate = DdsdGate::new(
+            cfg,
+            Some("sk-or-test-key".to_string()),
+            Some(format!("http://{addr}")),
+        );
+        // Idle verified owner turn (active_window_open = false) previously failed closed on primary timeout.
+        let idle = base_input("Tell me the status of the greeting thread.");
+        let res = gate.evaluate(&idle).await;
+        assert_eq!(res.decision, DdsdDecision::Accept);
+        assert!(res.used_llm);
+        assert!(res.reason.contains("nvidia/nemotron-3.5-lightning"));
+        server.await.unwrap();
     }
 }

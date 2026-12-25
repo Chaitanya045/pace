@@ -299,6 +299,16 @@ impl DuckAndVerifyGuard {
         self.ducked
     }
 
+    /// Transitions into the ducked state so subsequent silence cleanly restores 100% volume.
+    pub fn trigger_duck(&mut self) -> BargeInAction {
+        if self.stopped || self.ducked {
+            return BargeInAction::None;
+        }
+        self.ducked = true;
+        self.silence_since_duck_ms = 0;
+        BargeInAction::Duck { volume_pct: 12 }
+    }
+
     #[allow(dead_code)]
     pub fn on_playout_signal(&mut self, vad_prob: f32, rms: f32, frame_ms: usize) -> BargeInAction {
         self.on_playout_signal_adaptive(vad_prob, rms, 0.0, frame_ms)

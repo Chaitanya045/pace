@@ -20,6 +20,7 @@ fn now_epoch_ms() -> u64 {
 #[derive(Debug, Default)]
 pub struct PlaybackTelemetry {
     pub playing: AtomicBool,
+    pub speech_playing: AtomicBool,
     pub ducked: AtomicBool,
     pub volume_bits: AtomicU32,
     pub pushed_samples: AtomicU64,
@@ -29,12 +30,14 @@ pub struct PlaybackTelemetry {
     pub max_read_wait_us: AtomicU64,
     pub real_audio_bytes_read: AtomicU64,
     pub last_stopped_epoch_ms: AtomicU64,
+    pub last_speech_epoch_ms: AtomicU64,
 }
 
 impl PlaybackTelemetry {
     pub fn new(sample_rate: u32) -> Arc<Self> {
         Arc::new(Self {
             playing: AtomicBool::new(false),
+            speech_playing: AtomicBool::new(false),
             ducked: AtomicBool::new(false),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             pushed_samples: AtomicU64::new(0),
@@ -44,6 +47,7 @@ impl PlaybackTelemetry {
             max_read_wait_us: AtomicU64::new(0),
             real_audio_bytes_read: AtomicU64::new(0),
             last_stopped_epoch_ms: AtomicU64::new(0),
+            last_speech_epoch_ms: AtomicU64::new(0),
         })
     }
 
@@ -57,10 +61,26 @@ impl PlaybackTelemetry {
         f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
     }
 
-    pub fn mark_stopped(&self) {
-        if self.playing.swap(false, Ordering::Relaxed) {
-            self.last_stopped_epoch_ms
+    pub fn mark_speech_playing(&self) {
+        self.speech_playing.store(true, Ordering::Relaxed);
+        self.last_speech_epoch_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    pub fn mark_speech_paused(&self) {
+        if self.speech_playing.swap(false, Ordering::Relaxed) {
+            self.last_speech_epoch_ms
                 .store(now_epoch_ms(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn mark_stopped(&self) {
+        let now = now_epoch_ms();
+        if self.playing.swap(false, Ordering::Relaxed) {
+            self.last_stopped_epoch_ms.store(now, Ordering::Relaxed);
+        }
+        if self.speech_playing.swap(false, Ordering::Relaxed) {
+            self.last_speech_epoch_ms.store(now, Ordering::Relaxed);
         }
     }
 
@@ -70,6 +90,16 @@ impl PlaybackTelemetry {
         }
         let stopped = self.last_stopped_epoch_ms.load(Ordering::Relaxed);
         stopped > 0 && now_epoch_ms().saturating_sub(stopped) <= tail_ms
+    }
+
+    /// True strictly while real synthesized TTS speech (not earcons or silent tool-call waits)
+    /// is actively playing or within its trailing `tail_ms` acoustic echo guard.
+    pub fn in_speech_playback_or_echo_tail(&self, tail_ms: u64) -> bool {
+        if self.speech_playing.load(Ordering::Relaxed) {
+            return true;
+        }
+        let last = self.last_speech_epoch_ms.load(Ordering::Relaxed);
+        last > 0 && now_epoch_ms().saturating_sub(last) <= tail_ms
     }
 
     #[allow(dead_code)]
@@ -97,6 +127,7 @@ struct PipeState {
     odd_byte: Option<u8>,
     eof: bool,
     primed: bool,
+    speech_started: bool,
     in_underrun: bool,
     last_sample: f32,
 }
@@ -146,6 +177,7 @@ impl PipeMediaSource {
                 odd_byte: None,
                 eof: false,
                 primed: false,
+                speech_started: false,
                 in_underrun: false,
                 last_sample: 0.0,
             }),
@@ -236,6 +268,7 @@ impl PcmPipeWriter {
             }
             let pushed = Self::push_pcm16_locked(&mut st, &pcm16_le[offset..end], self.prime_bytes);
             if pushed > 0 {
+                st.speech_started = true;
                 self.telemetry
                     .pushed_samples
                     .fetch_add(pushed as u64, Ordering::Relaxed);
@@ -269,6 +302,7 @@ impl PcmPipeWriter {
                 st.buf.extend(s.to_le_bytes());
             }
             if !batch.is_empty() {
+                st.speech_started = true;
                 self.telemetry
                     .pushed_samples
                     .fetch_add(batch.len() as u64, Ordering::Relaxed);
@@ -454,6 +488,9 @@ impl Read for PipeMediaSource {
                 ]);
             }
             self.telemetry.playing.store(true, Ordering::Relaxed);
+            if st.speech_started {
+                self.telemetry.mark_speech_playing();
+            }
             self.telemetry
                 .real_audio_bytes_read
                 .fetch_add(to_copy as u64, Ordering::Relaxed);
@@ -468,6 +505,7 @@ impl Read for PipeMediaSource {
             return Ok(0);
         }
 
+        self.telemetry.mark_speech_paused();
         let sil = self.frame_bytes_20ms.min(max_aligned);
         buf[..sil].fill(0);
         if !st.in_underrun && st.last_sample.abs() > 1e-4 {
@@ -863,5 +901,48 @@ mod tests {
                 "cancel EOF took {eof_ms:.2} ms at {sr} Hz (limit {max_eof_ms:.0} ms)"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn speech_playout_telemetry_excludes_earcons_and_pauses_on_tool_wait_underrun() {
+        let cancel = CancellationToken::new();
+        let (writer, mut reader, tel) = PipeMediaSource::pair(24_000, cancel);
+        let mut buf = vec![0u8; 4096];
+
+        // 1. Earcon audio pushed via push_pcm16_le must NOT arm speech_playing / barge-in echo tail.
+        assert!(writer.push_pcm16_le(warm_earcon_pcm16_le(24_000)));
+        let n = reader.read(&mut buf).unwrap();
+        assert!(n > 0);
+        assert!(tel.playing.load(Ordering::Relaxed));
+        assert!(!tel.speech_playing.load(Ordering::Relaxed));
+        assert!(!tel.in_speech_playback_or_echo_tail(220));
+
+        // 2. Real TTS speech pushed via push_pcm16_le_backpressured arms speech_playing.
+        let speech_pcm: Vec<u8> = (0..1920i16)
+            .flat_map(|i| ((i % 500) * 10).to_le_bytes())
+            .collect();
+        assert!(writer.push_pcm16_le_backpressured(&speech_pcm).await);
+        // Drain remaining earcon + read speech bytes.
+        let mut read_total = 0usize;
+        while read_total < speech_pcm.len() * 2 {
+            let k = reader.read(&mut buf).unwrap();
+            assert!(k > 0);
+            read_total += k;
+            if tel.speech_playing.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        assert!(tel.speech_playing.load(Ordering::Relaxed));
+        assert!(tel.in_speech_playback_or_echo_tail(220));
+
+        // 3. Draining into underrun (e.g., silent wait between tool calls) clears speech_playing.
+        for _ in 0..8 {
+            let _ = reader.read(&mut buf).unwrap();
+            if !tel.speech_playing.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        assert!(!tel.speech_playing.load(Ordering::Relaxed));
+        assert!(tel.in_speech_playback_or_echo_tail(220));
     }
 }
