@@ -309,6 +309,26 @@ enum EvalOutcome {
     SpeakDidntCatch {
         eval_cancel: CancellationToken,
     },
+    Ignored {
+        eval_cancel: CancellationToken,
+        had_active_window: bool,
+    },
+}
+
+fn elapsed_since_bot_reply_at(
+    last_bot_reply_at: Option<Instant>,
+    reference_at: Instant,
+) -> Option<f32> {
+    last_bot_reply_at.map(|t| reference_at.saturating_duration_since(t).as_secs_f32())
+}
+
+fn should_play_standby_chime_on_expiry(
+    was_active: bool,
+    transitioned: bool,
+    effective_mode: ListeningMode,
+    enrolling: bool,
+) -> bool {
+    was_active && transitioned && effective_mode == ListeningMode::WakeWindow && !enrolling
 }
 
 struct EnrollmentFinished {
@@ -653,11 +673,39 @@ fn sync_window_playback_finished(
     active_playback: &Option<ActivePlayback>,
 ) {
     if dialog.window.is_tts_playing() && !is_bot_speech_playing(active_playback) {
+        let now = Instant::now();
         dialog
             .window
-            .on_tts_finished(Instant::now(), dialog.active_playback_is_approval);
+            .on_tts_finished(now, dialog.active_playback_is_approval);
+        dialog.last_bot_reply_at = Some(now);
         dialog.active_playback_is_approval = false;
         dialog.active_playback_started_at = None;
+    }
+}
+
+fn tick_window_and_chime(
+    dialog: &mut DialogState,
+    now: Instant,
+    tts: &LiveTts,
+    shutdown: &CancellationToken,
+    out_tx: &mpsc::UnboundedSender<OutboundTurn>,
+    active_playback: &mut Option<ActivePlayback>,
+) {
+    let was_active = matches!(dialog.window.state(), WakeWindowState::Active { .. });
+    let transitioned = dialog.window.tick(now);
+    if should_play_standby_chime_on_expiry(
+        was_active,
+        transitioned,
+        dialog.effective_mode,
+        dialog.enrollment.is_some(),
+    ) {
+        play_earcon_if_idle(
+            standby_earcon_pcm16_le(tts.sample_rate()),
+            tts.sample_rate(),
+            shutdown,
+            out_tx,
+            active_playback,
+        );
     }
 }
 
@@ -729,6 +777,7 @@ pub async fn run_voice_pipeline(
     let mut commit_target_ms = walking_hold_ms;
     let mut was_barge_in = false;
     let mut wake_hit_this_turn = false;
+    let mut speech_onset_at: Option<Instant> = None;
 
     let mut active_playback: Option<ActivePlayback> = None;
     let mut active_eval_worker: Option<CancellationToken> = None;
@@ -912,6 +961,27 @@ pub async fn run_voice_pipeline(
                             &mut backchannel,
                         );
                     }
+                    EvalOutcome::Ignored {
+                        eval_cancel,
+                        had_active_window,
+                    } => {
+                        if eval_cancel.is_cancelled() {
+                            continue;
+                        }
+                        if had_active_window
+                            && dialog.effective_mode == ListeningMode::WakeWindow
+                            && dialog.enrollment.is_none()
+                            && matches!(dialog.window.state(), WakeWindowState::Standby)
+                        {
+                            play_earcon_if_idle(
+                                standby_earcon_pcm16_le(tts.sample_rate()),
+                                tts.sample_rate(),
+                                &shutdown,
+                                &out_tx,
+                                &mut active_playback,
+                            );
+                        }
+                    }
                     EvalOutcome::Approved {
                         eval_cancel,
                         transcript,
@@ -1020,6 +1090,7 @@ pub async fn run_voice_pipeline(
                 commit_target_ms = walking_hold_ms;
                 was_barge_in = false;
                 wake_hit_this_turn = false;
+                speech_onset_at = None;
                 seen_approvals.clear();
                 pending_proactive.clear();
                 duck_guard.reset();
@@ -1133,7 +1204,14 @@ pub async fn run_voice_pipeline(
             }
             _ = proactive_tick.tick() => {
                 sync_window_playback_finished(&mut dialog, &active_playback);
-                dialog.window.tick(Instant::now());
+                tick_window_and_chime(
+                    &mut dialog,
+                    Instant::now(),
+                    &tts,
+                    &shutdown,
+                    &out_tx,
+                    &mut active_playback,
+                );
                 if !speech_started && !is_any_playing(&active_playback)
                     && let Some(item) = pending_proactive.pop_front()
                 {
@@ -1161,7 +1239,14 @@ pub async fn run_voice_pipeline(
                 for step in steps {
                     let now = Instant::now();
                     sync_window_playback_finished(&mut dialog, &active_playback);
-                    dialog.window.tick(now);
+                    tick_window_and_chime(
+                        &mut dialog,
+                        now,
+                        &tts,
+                        &shutdown,
+                        &out_tx,
+                        &mut active_playback,
+                    );
 
                     let playing_now = is_bot_speech_playing(&active_playback);
                     if playing_now {
@@ -1275,6 +1360,7 @@ pub async fn run_voice_pipeline(
                                 dialog.window.on_tts_finished(Instant::now(), false);
                                 onset.reset();
                                 speech_started = true;
+                                speech_onset_at = Some(Instant::now());
                                 let _ = dialog.window.on_user_speech_started(Instant::now());
                                 in_speech = true;
                                 was_barge_in = true;
@@ -1396,6 +1482,7 @@ pub async fn run_voice_pipeline(
                                 );
                             }
                             speech_started = true;
+                            speech_onset_at = Some(now);
                             let _ = dialog.window.on_user_speech_started(now);
                             in_speech = true;
                             was_barge_in = false;
@@ -1454,6 +1541,7 @@ pub async fn run_voice_pipeline(
                                 let turn_steps = std::mem::take(&mut speech_steps);
                                 captured.clear();
                                 speech_started = false;
+                                let turn_onset_at = speech_onset_at.take();
                                 let mut active_window_open =
                                     dialog.window.on_user_speech_ended(Instant::now());
                                 in_speech = false;
@@ -1590,9 +1678,10 @@ pub async fn run_voice_pipeline(
                                 };
                                 let pending_appr = pending_approvals.front().cloned();
                                 let last_bot_utt = dialog.last_bot_utterance.clone();
-                                let sec_since_bot = dialog
-                                    .last_bot_reply_at
-                                    .map(|t| t.elapsed().as_secs_f32());
+                                let sec_since_bot = elapsed_since_bot_reply_at(
+                                    dialog.last_bot_reply_at,
+                                    turn_onset_at.unwrap_or_else(Instant::now),
+                                );
                                 let min_score_floor = listening.speaker_verif.min_score_floor;
                                 let strict_floor = listening.speaker_verif.strict_floor;
                                 let eval_tx_c = eval_tx.clone();
@@ -1807,7 +1896,14 @@ async fn run_pre_dispatch_eval(
     }
 
     match ddsd_res.decision {
-        DdsdDecision::Ignore => {}
+        DdsdDecision::Ignore => {
+            if !cancel.is_cancelled() {
+                let _ = eval_tx.send(EvalOutcome::Ignored {
+                    eval_cancel: cancel,
+                    had_active_window: active_window_open,
+                });
+            }
+        }
         DdsdDecision::PauseListening => {
             let _ = eval_tx.send(EvalOutcome::PauseListening {
                 eval_cancel: cancel,
@@ -2374,5 +2470,63 @@ mod tests {
             format_approval_announcement(&real_proj, ApprovalPolicy::NotifyOnly)
                 .contains("Approval needed for Deploy Script in web-app:")
         );
+    }
+
+    #[test]
+    fn elapsed_since_bot_reply_uses_speech_onset_not_commit_time() {
+        let reply_at = Instant::now();
+        let onset_at = reply_at + Duration::from_secs(6);
+        assert_eq!(elapsed_since_bot_reply_at(None, onset_at), None);
+        let dt = elapsed_since_bot_reply_at(Some(reply_at), onset_at).unwrap();
+        assert!((dt - 6.0).abs() < 0.05, "expected ~6.0s, got {dt}");
+
+        // Pre-reply onset saturates cleanly to 0.0 instead of panicking or going negative.
+        let earlier = reply_at
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or(reply_at);
+        assert_eq!(
+            elapsed_since_bot_reply_at(Some(reply_at), earlier),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn standby_chime_fires_only_on_active_to_standby_in_wake_window() {
+        assert!(should_play_standby_chime_on_expiry(
+            true,
+            true,
+            ListeningMode::WakeWindow,
+            false
+        ));
+        assert!(!should_play_standby_chime_on_expiry(
+            false,
+            true,
+            ListeningMode::WakeWindow,
+            false
+        ));
+        assert!(!should_play_standby_chime_on_expiry(
+            true,
+            false,
+            ListeningMode::WakeWindow,
+            false
+        ));
+        assert!(!should_play_standby_chime_on_expiry(
+            true,
+            true,
+            ListeningMode::VoiceprintSmart,
+            false
+        ));
+        assert!(!should_play_standby_chime_on_expiry(
+            true,
+            true,
+            ListeningMode::OpenFiltered,
+            false
+        ));
+        assert!(!should_play_standby_chime_on_expiry(
+            true,
+            true,
+            ListeningMode::WakeWindow,
+            true
+        ));
     }
 }
