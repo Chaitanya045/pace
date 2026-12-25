@@ -31,4 +31,4 @@ Preconditions:
 - **Verified-unreachable real phone and Tailscale path:** `pace sip-selftest` runs over ephemeral `127.0.0.1` UDP sockets. Real Tailscale `100.64.0.0/10` routing, host firewall rules for UDP `5060` and `sip.rtp_port` (`5062`), iOS CallKit background audio, Android foreground service audio, RFC 5626 keepalives, 30 s+ `nortp_timeout` comfort-silence behavior, and Bluetooth HFP/SCO routing require a physical phone and Tailscale mesh.
 - `pace start --transport discord` is no longer refused with `discord_dave_ready=false` in default builds. See [Discord Voice DAVE](./discord-voice-dave.md).
 - `pace start --transport sip` rejects passwords missing from env (`PACE_SIP_PASSWORD`), `secrets_file`, and a `0600` config file.
-- Inbound PCMU audio is wrapped as `IngressAudio::live` into the v0.0.1 pipeline, and `control_tx` (`PipelineControl`) is currently a no-op on SIP (configure `listening.mode` in `pace.json` or via `--listening-mode`).
+- Inbound PCMU audio is wrapped as `IngressAudio::live` into the v0.0.2 pipeline, and `control_tx` (`PipelineControl`) is currently a no-op on SIP (configure `listening.mode` in `pace.json` or via `--listening-mode`).
