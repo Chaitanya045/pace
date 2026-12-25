@@ -55,6 +55,7 @@ pub struct WakeWindowStateMachine {
     approval_window: Duration,
     echo_tail: Duration,
     tts_playing: bool,
+    user_speaking: bool,
 }
 
 impl WakeWindowStateMachine {
@@ -66,6 +67,7 @@ impl WakeWindowStateMachine {
             approval_window: APPROVAL_ACTIVE_WINDOW,
             echo_tail: ECHO_TAIL_GUARD,
             tts_playing: false,
+            user_speaking: false,
         }
     }
 
@@ -80,6 +82,7 @@ impl WakeWindowStateMachine {
             approval_window,
             echo_tail,
             tts_playing: false,
+            user_speaking: false,
         }
     }
 
@@ -97,7 +100,9 @@ impl WakeWindowStateMachine {
             return false;
         }
         match self.state {
-            WakeWindowState::Active { expires_at, .. } if now >= expires_at => {
+            WakeWindowState::Active { expires_at, .. }
+                if !self.user_speaking && now >= expires_at =>
+            {
                 self.state = WakeWindowState::Standby;
                 true
             }
@@ -109,6 +114,7 @@ impl WakeWindowStateMachine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_active(&mut self, now: Instant) -> bool {
         self.tick(now);
         matches!(self.state, WakeWindowState::Active { .. })
@@ -135,15 +141,35 @@ impl WakeWindowStateMachine {
 
     pub fn enter_standby(&mut self) {
         self.tts_playing = false;
+        self.user_speaking = false;
         self.state = WakeWindowState::Standby;
     }
 
     #[allow(dead_code)]
     pub fn enter_soft_mute(&mut self, now: Instant, duration: Duration) {
         self.tts_playing = false;
+        self.user_speaking = false;
         self.state = WakeWindowState::SoftMuted {
             until: now + duration,
         };
+    }
+
+    /// Marks user speech onset. Advances any already-elapsed expiration first, then pauses
+    /// `Active` window expiration so a long utterance started inside the window is never
+    /// dropped mid-sentence. Returns whether the window was active at onset.
+    pub fn on_user_speech_started(&mut self, now: Instant) -> bool {
+        self.tick(now);
+        self.user_speaking = true;
+        matches!(self.state, WakeWindowState::Active { .. })
+    }
+
+    /// Marks user speech end, returning whether the window remained active for the completed
+    /// utterance, and then advances any now-elapsed expiration cleanly.
+    pub fn on_user_speech_ended(&mut self, now: Instant) -> bool {
+        let was_active = matches!(self.state, WakeWindowState::Active { .. });
+        self.user_speaking = false;
+        self.tick(now);
+        was_active
     }
 
     /// Pauses active countdown while assistant TTS is playing.
@@ -1333,6 +1359,33 @@ mod tests {
         assert!(sm.is_soft_muted(t0 + Duration::from_secs(30)));
         assert!(!sm.should_play_wake_earcon(false));
         assert!(!sm.is_soft_muted(t0 + Duration::from_secs(60)));
+        assert_eq!(sm.state(), WakeWindowState::Standby);
+    }
+
+    #[test]
+    fn active_window_does_not_expire_mid_user_speech() {
+        let t0 = Instant::now();
+        let mut sm = WakeWindowStateMachine::new();
+
+        // 1. Speech started inside an active window survives past the 20.22 s TTL and closes on end.
+        sm.on_tts_finished(t0, false);
+        assert!(sm.on_user_speech_started(t0 + Duration::from_secs(9)));
+        assert!(!sm.tick(t0 + Duration::from_secs(21)));
+        assert!(sm.is_active(t0 + Duration::from_secs(35)));
+        assert!(sm.on_user_speech_ended(t0 + Duration::from_secs(36)));
+        assert_eq!(sm.state(), WakeWindowState::Standby);
+
+        // 2. Speech starting after expiration stays inactive.
+        assert!(!sm.on_user_speech_started(t0 + Duration::from_secs(25)));
+        assert!(!sm.on_user_speech_ended(t0 + Duration::from_secs(26)));
+        assert_eq!(sm.state(), WakeWindowState::Standby);
+
+        // 3. One-shot wake word mid-utterance keeps the window open until the utterance ends.
+        assert!(!sm.on_user_speech_started(t0));
+        sm.open_active(t0 + Duration::from_secs(1), false);
+        assert!(!sm.tick(t0 + Duration::from_secs(25)));
+        assert!(matches!(sm.state(), WakeWindowState::Active { .. }));
+        assert!(sm.on_user_speech_ended(t0 + Duration::from_secs(26)));
         assert_eq!(sm.state(), WakeWindowState::Standby);
     }
 

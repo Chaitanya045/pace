@@ -1018,6 +1018,7 @@ pub async fn run_voice_pipeline(
                 captured.clear();
                 onset.reset();
                 speech_started = false;
+                let _ = dialog.window.on_user_speech_ended(Instant::now());
                 in_speech = false;
                 silence_ms = 0;
                 last_speech_end = 0;
@@ -1281,6 +1282,7 @@ pub async fn run_voice_pipeline(
                                 dialog.window.on_tts_finished(Instant::now(), false);
                                 onset.reset();
                                 speech_started = true;
+                                let _ = dialog.window.on_user_speech_started(Instant::now());
                                 in_speech = true;
                                 was_barge_in = true;
                                 wake_hit_this_turn = false;
@@ -1401,6 +1403,7 @@ pub async fn run_voice_pipeline(
                                 );
                             }
                             speech_started = true;
+                            let _ = dialog.window.on_user_speech_started(now);
                             in_speech = true;
                             was_barge_in = false;
                             captured.clear();
@@ -1458,6 +1461,8 @@ pub async fn run_voice_pipeline(
                                 let turn_steps = std::mem::take(&mut speech_steps);
                                 captured.clear();
                                 speech_started = false;
+                                let mut active_window_open =
+                                    dialog.window.on_user_speech_ended(Instant::now());
                                 in_speech = false;
                                 onset.reset();
                                 let turn_barge_in = std::mem::take(&mut was_barge_in);
@@ -1552,7 +1557,6 @@ pub async fn run_voice_pipeline(
 
                                 // WakeWindow standby gate: when KWS is loaded and window is closed,
                                 // flush KWS lookahead once; if still not woken, drop silently (0 STT).
-                                let mut active_window_open = dialog.window.is_active(Instant::now());
                                 if dialog.effective_mode == ListeningMode::WakeWindow
                                     && !active_window_open
                                     && !turn_wake_hit
