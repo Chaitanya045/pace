@@ -21,7 +21,8 @@ use crate::speech::{
         wake_earcon_pcm16_le, warm_earcon_pcm16_le,
     },
     speaker::{
-        SpeakerVerifier, VoiceprintProfile, VoiceprintStore, cosine_similarity, evaluate_sv_score,
+        ENROLLMENT_MIN_VOICED_MS, SpeakerVerifier, VoiceprintProfile, VoiceprintStore,
+        cosine_similarity, evaluate_sv_score, should_drop_sv_before_stt,
     },
     stt::LocalSttEngine,
     t3_audio_cpp::T3AudioCppAdapter,
@@ -860,7 +861,7 @@ pub async fn run_voice_pipeline(
                                 reply_tx: Some(reply_tx),
                             });
                             speak_static_async(
-                                "Voice enrollment started. Say a short sentence when ready. Clip 1 of 5.".to_string(),
+                                "Voice enrollment started. Say a full sentence when ready. Clip 1 of 5.".to_string(),
                                 None,
                                 false,
                                 tts.clone(),
@@ -906,6 +907,9 @@ pub async fn run_voice_pipeline(
                         );
                     }
                     Err(e) => {
+                        if verbose {
+                            eprintln!("[pace] voice enrollment failed: {e}");
+                        }
                         if let Some(tx) = done.reply_tx {
                             let _ = tx.send(Err(e));
                         }
@@ -1582,11 +1586,35 @@ pub async fn run_voice_pipeline(
 
                                 // Live 5-clip voice enrollment path.
                                 if let Some(enr) = dialog.enrollment.as_mut() {
+                                    if commit_stats.voiced_ms < ENROLLMENT_MIN_VOICED_MS {
+                                        let next_clip = enr.clips.len() + 1;
+                                        if verbose {
+                                            eprintln!(
+                                                "[pace] enrollment clip {next_clip} rejected: voiced_ms={} < {ENROLLMENT_MIN_VOICED_MS}",
+                                                commit_stats.voiced_ms
+                                            );
+                                        }
+                                        let prompt = format!(
+                                            "That was too short. Please say a full sentence for clip {next_clip} of {ENROLLMENT_CLIP_TARGET}."
+                                        );
+                                        speak_static_async(
+                                            prompt,
+                                            None,
+                                            false,
+                                            tts.clone(),
+                                            &shutdown,
+                                            &out_tx,
+                                            &mut active_playback,
+                                            &mut dialog,
+                                            &mut backchannel,
+                                        );
+                                        continue;
+                                    }
                                     enr.clips.push(turn_hpf_raw);
                                     let collected = enr.clips.len();
                                     if collected < ENROLLMENT_CLIP_TARGET {
                                         let prompt = format!(
-                                            "Got it, {collected} of {ENROLLMENT_CLIP_TARGET}. One more short sentence."
+                                            "Got it, {collected} of {ENROLLMENT_CLIP_TARGET}. Say another full sentence."
                                         );
                                         speak_static_async(
                                             prompt,
@@ -1778,7 +1806,12 @@ async fn run_pre_dispatch_eval(
                         "[pace] SV cosine={cos:.3} voiced_ms={voiced_ms} verdict={verdict:?}"
                     );
                 }
-                if verdict == SpeakerVerdict::RejectedBystander {
+                if should_drop_sv_before_stt(verdict, voiced_ms, active_window_open, was_barge_in) {
+                    if verbose && verdict == SpeakerVerdict::Uncertain {
+                        eprintln!(
+                            "[pace] SV dropped Uncertain before STT (voiced_ms={voiced_ms}, active_window={active_window_open}, barge_in={was_barge_in})"
+                        );
+                    }
                     return;
                 }
                 verdict

@@ -23,6 +23,10 @@ pub const FBANK_LOW_FREQ: f32 = 20.0;
 pub const FBANK_HIGH_FREQ: f32 = 7600.0; // Nyquist (8000) - 400 Hz
 pub const FBANK_PREEMPH: f32 = 0.97;
 pub const CAMPPLUS_EMBEDDING_DIM: usize = 512;
+pub const ENROLLMENT_MIN_VOICED_MS: usize = 1_500;
+pub const ENROLLMENT_OUTLIER_LOO_MIN: f32 = 0.45;
+pub const ENROLLMENT_MIN_COHERENCE_MEAN: f32 = 0.40;
+pub const SV_UNCERTAIN_MAX_VOICED_MS: usize = 1_500;
 
 #[inline]
 fn hz_to_mel_htk(hz: f32) -> f32 {
@@ -254,41 +258,8 @@ impl VoiceprintStore {
     }
 }
 
-/// Pure LOO calibration builder from L2-normalized enrollment embeddings.
-pub fn calibrate_profile_from_embeddings(
-    name: &str,
-    model_sha256: &str,
-    raw_embeddings: &[Vec<f32>],
-) -> Result<VoiceprintProfile> {
-    if raw_embeddings.len() < 2 {
-        bail!("Speaker enrollment requires at least 2 voiced clips for LOO self-calibration");
-    }
-    let dim = raw_embeddings[0].len();
-    if dim == 0 {
-        bail!("Cannot calibrate voiceprint from zero-dimensional embeddings");
-    }
-
-    let embeddings: Vec<Vec<f32>> = raw_embeddings
-        .iter()
-        .map(|e| {
-            if e.len() != dim {
-                bail!(
-                    "Mismatched embedding dimension during enrollment: expected {dim}, got {}",
-                    e.len()
-                );
-            }
-            Ok(l2_normalize(e))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut sum = vec![0.0f32; dim];
-    for emb in &embeddings {
-        for (acc, &v) in sum.iter_mut().zip(emb.iter()) {
-            *acc += v;
-        }
-    }
-    let centroid = l2_normalize(&sum);
-
+fn compute_loo_scores(embeddings: &[Vec<f32>]) -> Vec<f32> {
+    let dim = embeddings[0].len();
     let mut loo_scores = Vec::with_capacity(embeddings.len());
     for i in 0..embeddings.len() {
         let mut loo_sum = vec![0.0f32; dim];
@@ -303,13 +274,71 @@ pub fn calibrate_profile_from_embeddings(
         let loo_centroid = l2_normalize(&loo_sum);
         loo_scores.push(cosine_similarity(&embeddings[i], &loo_centroid));
     }
+    loo_scores
+}
+
+/// Pure LOO calibration builder from L2-normalized enrollment embeddings.
+pub fn calibrate_profile_from_embeddings(
+    name: &str,
+    model_sha256: &str,
+    raw_embeddings: &[Vec<f32>],
+) -> Result<VoiceprintProfile> {
+    if raw_embeddings.len() < 2 {
+        bail!("Speaker enrollment requires at least 2 voiced clips for LOO self-calibration");
+    }
+    let dim = raw_embeddings[0].len();
+    if dim == 0 {
+        bail!("Cannot calibrate voiceprint from zero-dimensional embeddings");
+    }
+
+    let mut embeddings: Vec<Vec<f32>> = raw_embeddings
+        .iter()
+        .map(|e| {
+            if e.len() != dim {
+                bail!(
+                    "Mismatched embedding dimension during enrollment: expected {dim}, got {}",
+                    e.len()
+                );
+            }
+            Ok(l2_normalize(e))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    while embeddings.len() >= 4 {
+        let scores = compute_loo_scores(&embeddings);
+        let (worst_idx, &worst_score) = scores
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        if worst_score < ENROLLMENT_OUTLIER_LOO_MIN {
+            embeddings.remove(worst_idx);
+        } else {
+            break;
+        }
+    }
+
+    let mut sum = vec![0.0f32; dim];
+    for emb in &embeddings {
+        for (acc, &v) in sum.iter_mut().zip(emb.iter()) {
+            *acc += v;
+        }
+    }
+    let centroid = l2_normalize(&sum);
+    let loo_scores = compute_loo_scores(&embeddings);
 
     let loo_min = loo_scores.iter().copied().fold(f32::INFINITY, f32::min);
     let loo_max = loo_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let loo_mean = loo_scores.iter().sum::<f32>() / (loo_scores.len() as f32);
 
-    let t_base = (loo_min - 0.22).clamp(0.38, 0.48);
-    let t_strict = (t_base + 0.05).clamp(0.48, 0.56);
+    if raw_embeddings.len() >= 3 && loo_mean < ENROLLMENT_MIN_COHERENCE_MEAN {
+        bail!(
+            "Enrollment clips were too inconsistent (loo_mean={loo_mean:.3} < {ENROLLMENT_MIN_COHERENCE_MEAN:.2}); re-enroll with 5 clear sentences"
+        );
+    }
+
+    let t_base = (loo_min - 0.14).clamp(0.45, 0.58);
+    let t_strict = (t_base + 0.05).clamp(0.50, 0.64);
 
     let enrolled_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -463,6 +492,24 @@ pub fn evaluate_sv_score(
     }
 }
 
+/// Drops bystander utterances and standby or long `Uncertain` utterances before STT.
+/// Short `Uncertain` utterances (< 1.5 s) inside an open active window or barge-in stay eligible
+/// because short owner follow-ups have higher CAM++ embedding variance.
+pub fn should_drop_sv_before_stt(
+    verdict: SpeakerVerdict,
+    voiced_ms: usize,
+    active_window_open: bool,
+    was_barge_in: bool,
+) -> bool {
+    match verdict {
+        SpeakerVerdict::RejectedBystander => true,
+        SpeakerVerdict::Uncertain => {
+            (!active_window_open && !was_barge_in) || voiced_ms >= SV_UNCERTAIN_MAX_VOICED_MS
+        }
+        SpeakerVerdict::VerifiedOwner | SpeakerVerdict::Unenrolled => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,9 +563,85 @@ mod tests {
         assert_eq!(profile.model_sha256, "deadbeef");
         assert!(profile.loo_min <= profile.loo_mean && profile.loo_mean <= profile.loo_max);
         assert!(profile.loo_min > 0.95);
-        // (loo_min - 0.22).clamp(0.38, 0.48) == 0.48; (0.48 + 0.05).clamp(0.48, 0.56) == 0.53.
-        assert!((profile.t_base - 0.48).abs() < 1e-6);
-        assert!((profile.t_strict - 0.53).abs() < 1e-6);
+        assert!((profile.t_base - 0.58).abs() < 1e-6);
+        assert!((profile.t_strict - 0.63).abs() < 1e-6);
+    }
+
+    #[test]
+    fn calibration_prunes_outlier_rejects_incoherent_clips_and_blocks_0395_impostor() {
+        // 4 consistent owner clips + 1 weak outlier clip (~0.24 LOO, matching live enrollment log).
+        let with_outlier = vec![
+            vec![1.0, 0.08, 0.00, 0.00],
+            vec![1.0, -0.06, 0.05, 0.00],
+            vec![1.0, 0.03, -0.07, 0.04],
+            vec![1.0, -0.02, 0.04, -0.05],
+            vec![0.24, 0.00, 0.00, 0.97],
+        ];
+        let profile =
+            calibrate_profile_from_embeddings("owner", "deadbeef", &with_outlier).unwrap();
+        assert_eq!(profile.clip_count, 4);
+        assert!(profile.loo_min > 0.90);
+        assert!(profile.t_base >= 0.45);
+        assert_ne!(
+            evaluate_sv_score(0.395, 2144, false, false, 0.32, 0.48, &profile),
+            SpeakerVerdict::VerifiedOwner
+        );
+
+        // 5 mutually inconsistent clips must fail calibration instead of saving a broken voiceprint.
+        let incoherent = vec![
+            vec![1.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0],
+        ];
+        assert!(calibrate_profile_from_embeddings("owner", "deadbeef", &incoherent).is_err());
+    }
+
+    #[test]
+    fn should_drop_sv_before_stt_blocks_standby_and_long_uncertain_while_keeping_short_followups() {
+        assert!(should_drop_sv_before_stt(
+            SpeakerVerdict::RejectedBystander,
+            700,
+            true,
+            true
+        ));
+        assert!(should_drop_sv_before_stt(
+            SpeakerVerdict::Uncertain,
+            2144,
+            false,
+            false
+        ));
+        assert!(should_drop_sv_before_stt(
+            SpeakerVerdict::Uncertain,
+            2144,
+            true,
+            false
+        ));
+        assert!(!should_drop_sv_before_stt(
+            SpeakerVerdict::Uncertain,
+            736,
+            true,
+            false
+        ));
+        assert!(!should_drop_sv_before_stt(
+            SpeakerVerdict::Uncertain,
+            700,
+            false,
+            true
+        ));
+        assert!(!should_drop_sv_before_stt(
+            SpeakerVerdict::VerifiedOwner,
+            2144,
+            false,
+            false
+        ));
+        assert!(!should_drop_sv_before_stt(
+            SpeakerVerdict::Unenrolled,
+            2144,
+            false,
+            false
+        ));
     }
 
     #[test]

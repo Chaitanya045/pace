@@ -28,6 +28,7 @@ DECISION RULES:
 - Tech podcasts, YouTube videos, or third-person lectures ("today we're going to", "hit subscribe", "in the description") are "I" even if they mention GitHub, Rust, deploys, or code.
 - Side conversations with family, friends, baristas, drivers, or callers are "I".
 - Outside active_window_open (when active_window_open is false), ambiguous short replies ("Yes", "Okay", "Why?"), unaddressed exclamations/weather/errands, and low-SNR out-of-context chatter are "I".
+- When speaker_verdict is "Uncertain", return "A" ONLY for a brief, direct continuation of last_bot_utterance inside active_window_open; otherwise return "I".
 
 Reply ONLY with strict minified JSON: {"d":"A"} or {"d":"I"} or {"d":"M"}. No explanation, no markdown."#;
 
@@ -758,6 +759,18 @@ impl DdsdGate {
                     }
                 }
             }
+        }
+
+        // 6b. Standby Uncertain speaker reject (blocks bystanders from using wake-word fast-pass)
+        if input.speaker_verdict == SpeakerVerdict::Uncertain
+            && !input.active_window_open
+            && !input.is_speaking_now
+        {
+            return Some(fast_result(
+                DdsdDecision::Ignore,
+                "sv_uncertain_standby",
+                stripped,
+            ));
         }
 
         // 7. Explicit wake-word prefix (when NOT standby, NOT prompt-injection, and NOT blocked approval filler/markup)
@@ -1505,5 +1518,31 @@ mod tests {
         assert_eq!(res2.reason, "llm_timeout_active_window_keep");
         assert!(res2.used_llm);
         assert!(res2.latency_ms < 800.0);
+    }
+
+    #[test]
+    fn uncertain_speaker_is_rejected_in_standby_but_allowed_in_active_window() {
+        let gate = offline_gate();
+
+        let mut standby_cmd =
+            base_input("Okay. Tell me what's the status of the threads right now.");
+        standby_cmd.speaker_verdict = SpeakerVerdict::Uncertain;
+        standby_cmd.active_window_open = false;
+        let res = gate.evaluate_fast_path(&standby_cmd).unwrap();
+        assert_eq!(res.decision, DdsdDecision::Ignore);
+        assert_eq!(res.reason, "sv_uncertain_standby");
+
+        let mut standby_wake = base_input("Hey PACE, check the build status.");
+        standby_wake.speaker_verdict = SpeakerVerdict::Uncertain;
+        standby_wake.active_window_open = false;
+        let res_wake = gate.evaluate_fast_path(&standby_wake).unwrap();
+        assert_eq!(res_wake.decision, DdsdDecision::Ignore);
+        assert_eq!(res_wake.reason, "sv_uncertain_standby");
+
+        // Short owner follow-up inside an open active window stays eligible for DDSD.
+        let mut active_followup = base_input("Yes, please. Tell it.");
+        active_followup.speaker_verdict = SpeakerVerdict::Uncertain;
+        active_followup.active_window_open = true;
+        assert!(gate.evaluate_fast_path(&active_followup).is_none());
     }
 }
