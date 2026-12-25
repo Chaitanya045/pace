@@ -209,7 +209,7 @@ pub fn assets_for_mode(stt_mode: &str, stt_provider: &str, tts_mode: &str) -> Ve
             AssetSpec {
                 id: "pocket-tts-voice-michael",
                 url: "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/embeddings_v3/michael.safetensors",
-                sha256: Some("20d3b5fc0ed11e35ac5e5bda0bfcf9f0881a2a8f1a16387165acc10494d87612"),
+                sha256: Some("7bc77e645e7a530484844454de003fc434c9f2dca08e88ba4bcae1e5f52b1653"),
                 dest_rel: "models/pocket-tts/voices/michael.safetensors",
                 archive_member_suffix: None,
                 executable: false,
@@ -217,7 +217,7 @@ pub fn assets_for_mode(stt_mode: &str, stt_provider: &str, tts_mode: &str) -> Ve
             AssetSpec {
                 id: "pocket-tts-voice-eve",
                 url: "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/embeddings_v3/eve.safetensors",
-                sha256: Some("27f7bec5353e802a6530131418d8dd9bbaf4b512bdbee901d75fd2e8d5741e77"),
+                sha256: Some("2a0501e2a90c56cb83fc5ac20796dab9d5f6189ed2f98d5cb7aa7f55047c76bf"),
                 dest_rel: "models/pocket-tts/voices/eve.safetensors",
                 archive_member_suffix: None,
                 executable: false,

@@ -21,6 +21,7 @@ use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -343,6 +344,7 @@ struct T3WsClient {
     streams: StreamMap,
     next_id: AtomicU64,
     io_task: Mutex<Option<JoinHandle<()>>>,
+    closed: CancellationToken,
 }
 
 impl T3WsClient {
@@ -429,6 +431,8 @@ impl T3WsClient {
 
         let pending_t = pending.clone();
         let streams_t = streams.clone();
+        let closed = CancellationToken::new();
+        let closed_t = closed.clone();
         let io_task = tokio::spawn(async move {
             let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
             ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -511,6 +515,7 @@ impl T3WsClient {
             pending_t.lock().await.clear();
             streams_t.lock().await.clear();
             let _ = ws_sink.close().await;
+            closed_t.cancel();
         });
 
         Ok(Self {
@@ -519,7 +524,16 @@ impl T3WsClient {
             streams,
             next_id: AtomicU64::new(1),
             io_task: Mutex::new(Some(io_task)),
+            closed,
         })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+
+    fn closed_token(&self) -> CancellationToken {
+        self.closed.clone()
     }
 
     fn alloc_id(&self) -> String {
@@ -656,6 +670,7 @@ impl T3WsClient {
     }
 
     async fn shutdown(&self, stream_ids: &[String]) {
+        self.closed.cancel();
         for sid in stream_ids {
             self.interrupt_stream(sid).await;
         }
@@ -1065,8 +1080,7 @@ struct ConnectedState {
     tasks: Vec<JoinHandle<()>>,
 }
 
-/// Single-coordinator-thread T3 Code v2 backend implementing `ConversationBackend`.
-pub struct T3CoordinatorBackend {
+struct T3CoordinatorInner {
     cfg: T3CoordinatorConfig,
     events_tx: broadcast::Sender<ConversationEvent>,
     registry: Arc<Mutex<SessionRegistry>>,
@@ -1075,28 +1089,73 @@ pub struct T3CoordinatorBackend {
     skill_primed: Arc<AtomicBool>,
     binding_state: Arc<Mutex<Option<BindingState>>>,
     connected: Mutex<Option<ConnectedState>>,
+    connect_lock: Mutex<()>,
     shell_sequence: Arc<AtomicU64>,
+}
+
+/// Single-coordinator-thread T3 Code v2 backend implementing `ConversationBackend`.
+pub struct T3CoordinatorBackend {
+    inner: Arc<T3CoordinatorInner>,
+    supervisor_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    supervisor_task: Mutex<Option<JoinHandle<()>>>,
+    reconnect_base_delay: Duration,
+}
+
+impl Drop for T3CoordinatorBackend {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.supervisor_cancel.try_lock()
+            && let Some(tok) = g.take()
+        {
+            tok.cancel();
+        }
+    }
 }
 
 impl T3CoordinatorBackend {
     pub fn new(cfg: T3CoordinatorConfig) -> Arc<Self> {
+        Self::new_inner(cfg, Duration::from_secs(1))
+    }
+
+    #[cfg(test)]
+    pub fn new_with_reconnect_delay(cfg: T3CoordinatorConfig, delay: Duration) -> Arc<Self> {
+        Self::new_inner(cfg, delay)
+    }
+
+    fn new_inner(cfg: T3CoordinatorConfig, reconnect_base_delay: Duration) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel::<ConversationEvent>(512);
         let registry = Arc::new(Mutex::new(SessionRegistry::new(cfg.coalesce_ms)));
         Arc::new(Self {
-            cfg,
-            events_tx,
-            registry,
-            filter: Arc::new(Mutex::new(ThreadStreamFilter::default())),
-            suppress_commentary_for_turn: Arc::new(AtomicBool::new(false)),
-            skill_primed: Arc::new(AtomicBool::new(false)),
-            binding_state: Arc::new(Mutex::new(None)),
-            connected: Mutex::new(None),
-            shell_sequence: Arc::new(AtomicU64::new(0)),
+            inner: Arc::new(T3CoordinatorInner {
+                cfg,
+                events_tx,
+                registry,
+                filter: Arc::new(Mutex::new(ThreadStreamFilter::default())),
+                suppress_commentary_for_turn: Arc::new(AtomicBool::new(false)),
+                skill_primed: Arc::new(AtomicBool::new(false)),
+                binding_state: Arc::new(Mutex::new(None)),
+                connected: Mutex::new(None),
+                connect_lock: Mutex::new(()),
+                shell_sequence: Arc::new(AtomicU64::new(0)),
+            }),
+            supervisor_cancel: Arc::new(Mutex::new(None)),
+            supervisor_task: Mutex::new(None),
+            reconnect_base_delay,
         })
     }
 
+    async fn stop_supervisor(&self) {
+        if let Some(tok) = self.supervisor_cancel.lock().await.take() {
+            tok.cancel();
+        }
+        if let Some(task) = self.supervisor_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     pub async fn coordinator_thread_id(&self) -> Option<String> {
-        self.connected
+        self.inner
+            .connected
             .lock()
             .await
             .as_ref()
@@ -1105,9 +1164,11 @@ impl T3CoordinatorBackend {
 
     #[allow(dead_code)]
     pub async fn vocabulary_terms(&self, max_terms: usize) -> Vec<String> {
-        self.registry.lock().await.vocabulary_terms(max_terms)
+        self.inner.registry.lock().await.vocabulary_terms(max_terms)
     }
+}
 
+impl T3CoordinatorInner {
     async fn resolve_and_bind_coordinator(&self, client: &T3WsClient) -> Result<String> {
         let seq = self.shell_sequence.load(Ordering::Relaxed);
         let saved_state = load_binding_state(&self.cfg.state_file);
@@ -1611,15 +1672,56 @@ fn spawn_approval_hydration(
     tokio::spawn(hydrate_approval(client, reg, events_tx, target, verbose));
 }
 
-#[async_trait]
-impl ConversationBackend for T3CoordinatorBackend {
-    async fn connect(&self) -> Result<()> {
+impl T3CoordinatorInner {
+    async fn teardown_connection(&self) {
+        let Some(st) = self.connected.lock().await.take() else {
+            return;
+        };
+        let shell_sid = st.shell_stream_id.lock().await.clone();
+        // Abort stream tasks BEFORE shutting down the WS client so intentional
+        // teardown never fires the unexpected-drop TurnComplete unblock path.
+        for t in st.tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        st.client.shutdown(&[shell_sid, st.thread_stream_id]).await;
+    }
+
+    async fn active_client(&self) -> Result<(Arc<T3WsClient>, String)> {
+        {
+            let guard = self.connected.lock().await;
+            if let Some(st) = guard.as_ref()
+                && !st.client.is_closed()
+            {
+                return Ok((st.client.clone(), st.coordinator_thread_id.clone()));
+            }
+        }
+        self.establish_connection(false).await?;
+        let guard = self.connected.lock().await;
+        let st = guard
+            .as_ref()
+            .context("T3CoordinatorBackend is not connected")?;
+        Ok((st.client.clone(), st.coordinator_thread_id.clone()))
+    }
+
+    async fn establish_connection(&self, force: bool) -> Result<CancellationToken> {
+        let _conn_guard = self.connect_lock.lock().await;
+        if !force {
+            let guard = self.connected.lock().await;
+            if let Some(st) = guard.as_ref()
+                && !st.client.is_closed()
+            {
+                return Ok(st.client.closed_token());
+            }
+        }
+
         // Disconnect any previous session cleanly before reconnecting.
-        self.disconnect().await?;
+        self.teardown_connection().await;
         self.filter.lock().await.reset_for_reconnect();
 
         let client =
             Arc::new(T3WsClient::connect(&self.cfg.server_url, self.cfg.token.as_deref()).await?);
+        let closed_tok = client.closed_token();
 
         let (shell_sid, mut shell_rx) = client.subscribe_shell(0).await?;
         let mut initial_approvals = Vec::new();
@@ -1820,6 +1922,15 @@ impl ConversationBackend for T3CoordinatorBackend {
                         ThreadFilterEvent::None | ThreadFilterEvent::Synchronized => {}
                     }
                 }
+                // Unexpected WS drop: unblock any in-flight voice_loop turn worker.
+                let mut flt = filter_t.lock().await;
+                if flt.active_run_id.take().is_some() {
+                    suppress_t.store(false, Ordering::Relaxed);
+                    let _ = events_t.send(ConversationEvent::TurnComplete {
+                        turn_gen: flt.turn_gen,
+                        full_text: String::new(),
+                    });
+                }
             })
         };
 
@@ -1831,36 +1942,93 @@ impl ConversationBackend for T3CoordinatorBackend {
             tasks: vec![shell_task, thread_task],
         });
 
+        Ok(closed_tok)
+    }
+}
+
+#[async_trait]
+impl ConversationBackend for T3CoordinatorBackend {
+    async fn connect(&self) -> Result<()> {
+        self.stop_supervisor().await;
+        let mut closed_tok = self.inner.establish_connection(true).await?;
+        let sup_cancel = CancellationToken::new();
+        *self.supervisor_cancel.lock().await = Some(sup_cancel.clone());
+        let inner = self.inner.clone();
+        let base_delay = self.reconnect_base_delay;
+        let sup = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sup_cancel.cancelled() => break,
+                    _ = closed_tok.cancelled() => {}
+                }
+                if sup_cancel.is_cancelled() {
+                    break;
+                }
+                if inner.cfg.verbose {
+                    eprintln!(
+                        "[pace:t3] WebSocket closed at {}; starting auto-reconnect",
+                        inner.cfg.server_url
+                    );
+                }
+                let mut delay = base_delay;
+                let max_delay = Duration::from_secs(10);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = sup_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    match inner.establish_connection(false).await {
+                        Ok(next_tok) => {
+                            if inner.cfg.verbose {
+                                eprintln!(
+                                    "[pace:t3] reconnected to T3 Code at {}",
+                                    inner.cfg.server_url
+                                );
+                            }
+                            closed_tok = next_tok;
+                            break;
+                        }
+                        Err(e) => {
+                            if inner.cfg.verbose {
+                                eprintln!(
+                                    "[pace:t3] reconnect failed ({e}); retrying in {} ms",
+                                    delay.as_millis()
+                                );
+                            }
+                            delay = (delay * 2).min(max_delay);
+                        }
+                    }
+                }
+            }
+        });
+        *self.supervisor_task.lock().await = Some(sup);
         Ok(())
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<ConversationEvent> {
-        self.events_tx.subscribe()
+        self.inner.events_tx.subscribe()
     }
 
     async fn send_turn(&self, text: &str, opts: TurnOptions) -> Result<u64> {
-        let (client, tid) = {
-            let guard = self.connected.lock().await;
-            let st = guard
-                .as_ref()
-                .context("T3CoordinatorBackend is not connected")?;
-            (st.client.clone(), st.coordinator_thread_id.clone())
-        };
+        let (client, tid) = self.inner.active_client().await?;
 
         let is_steer = opts.delivery_intent == "steer";
         let is_restart = opts.delivery_intent == "restart";
         let is_steer_or_restart = is_steer || is_restart;
         let (turn_gen, active_run_id) = {
-            let mut flt = self.filter.lock().await;
+            let mut flt = self.inner.filter.lock().await;
             let next_gen = flt.begin_turn(is_steer, is_restart);
             (next_gen, flt.active_run_id.clone())
         };
 
-        self.suppress_commentary_for_turn
+        self.inner
+            .suppress_commentary_for_turn
             .store(opts.already_acknowledged.is_some(), Ordering::Relaxed);
 
         let formatted_body = format_turn_text(text, &opts);
-        let should_prime_skill = !self.skill_primed.load(Ordering::Relaxed);
+        let should_prime_skill = !self.inner.skill_primed.load(Ordering::Relaxed);
         let formatted_text = if should_prime_skill {
             format!(
                 "{}\n{formatted_body}",
@@ -1894,32 +2062,33 @@ impl ConversationBackend for T3CoordinatorBackend {
             )
             .await?;
 
-        if should_prime_skill && !self.skill_primed.swap(true, Ordering::Relaxed) {
-            let mut guard = self.binding_state.lock().await;
+        if should_prime_skill && !self.inner.skill_primed.swap(true, Ordering::Relaxed) {
+            let mut guard = self.inner.binding_state.lock().await;
             if let Some(st) = guard.as_mut() {
                 st.skill_primed = true;
-                let _ = save_binding_state_atomic(&self.cfg.state_file, st);
+                let _ = save_binding_state_atomic(&self.inner.cfg.state_file, st);
             }
         }
 
         if is_steer_or_restart {
             let seq = val.get("sequence").and_then(Value::as_u64).unwrap_or(0);
-            self.filter.lock().await.accept_after(seq);
+            self.inner.filter.lock().await.accept_after(seq);
         }
 
         Ok(turn_gen)
     }
 
     async fn suppress_active_output(&self) {
-        self.filter.lock().await.suppress_existing();
+        self.inner.filter.lock().await.suppress_existing();
     }
 
     async fn initial_vocabulary(&self) -> Vec<String> {
-        self.registry.lock().await.vocabulary_terms(60)
+        self.inner.registry.lock().await.vocabulary_terms(60)
     }
 
     async fn pending_approvals(&self) -> Vec<HydratedApproval> {
-        self.registry
+        self.inner
+            .registry
             .lock()
             .await
             .approval_queue
@@ -1929,16 +2098,10 @@ impl ConversationBackend for T3CoordinatorBackend {
     }
 
     async fn interrupt(&self, reason: &str) -> Result<()> {
-        let (client, tid) = {
-            let guard = self.connected.lock().await;
-            let st = guard
-                .as_ref()
-                .context("T3CoordinatorBackend is not connected")?;
-            (st.client.clone(), st.coordinator_thread_id.clone())
-        };
+        let (client, tid) = self.inner.active_client().await?;
 
         let active_run_id = {
-            let mut flt = self.filter.lock().await;
+            let mut flt = self.inner.filter.lock().await;
             flt.suppress_existing();
             flt.active_run_id.clone()
         };
@@ -1988,13 +2151,7 @@ impl ConversationBackend for T3CoordinatorBackend {
         let safe_tid = validate_id("threadId", thread_id)?;
         let safe_rid = validate_id("requestId", request_id)?;
 
-        let client = {
-            let guard = self.connected.lock().await;
-            let st = guard
-                .as_ref()
-                .context("T3CoordinatorBackend is not connected")?;
-            st.client.clone()
-        };
+        let (client, _) = self.inner.active_client().await?;
 
         client
             .call_unary(
@@ -2010,27 +2167,23 @@ impl ConversationBackend for T3CoordinatorBackend {
             )
             .await?;
 
-        self.registry.lock().await.pop_approval(&safe_rid);
-        let _ = self.events_tx.send(ConversationEvent::ApprovalCleared {
-            request_id: safe_rid,
-        });
+        self.inner.registry.lock().await.pop_approval(&safe_rid);
+        let _ = self
+            .inner
+            .events_tx
+            .send(ConversationEvent::ApprovalCleared {
+                request_id: safe_rid,
+            });
         Ok(())
     }
 
     async fn status_summary(&self) -> Result<String> {
-        Ok(self.registry.lock().await.list_threads_summary())
+        Ok(self.inner.registry.lock().await.list_threads_summary())
     }
 
     async fn disconnect(&self) -> Result<()> {
-        let Some(st) = self.connected.lock().await.take() else {
-            return Ok(());
-        };
-        let shell_sid = st.shell_stream_id.lock().await.clone();
-        for t in st.tasks {
-            t.abort();
-            let _ = t.await;
-        }
-        st.client.shutdown(&[shell_sid, st.thread_stream_id]).await;
+        self.stop_supervisor().await;
+        self.inner.teardown_connection().await;
         Ok(())
     }
 }
@@ -2358,7 +2511,7 @@ mod tests {
             verbose: false,
         });
         assert_eq!(
-            backend.resolve_target_project_id(&reg).unwrap(),
+            backend.inner.resolve_target_project_id(&reg).unwrap(),
             "proj-user"
         );
 
@@ -2375,6 +2528,7 @@ mod tests {
             verbose: false,
         });
         let err = miss
+            .inner
             .resolve_target_project_id(&reg)
             .unwrap_err()
             .to_string();
@@ -2751,5 +2905,225 @@ mod tests {
             ),
             ThreadFilterEvent::None
         );
+    }
+
+    #[tokio::test]
+    async fn t3_backend_auto_reconnects_after_server_restart_without_orphans() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_conn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let launch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let ws_c = ws_conn_count.clone();
+        let launch_c = launch_count.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 4];
+                if stream.peek(&mut peek).await.unwrap_or(0) < 4 {
+                    continue;
+                }
+                if &peek == b"POST" {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                }
+                let conn_idx = ws_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let launch_t = launch_c.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let mut thread_req_id = String::new();
+                    let mut subscribed_thread = false;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(txt) = msg else { continue };
+                        let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        if req.get("_tag").and_then(Value::as_str) != Some("Request") {
+                            continue;
+                        }
+                        let rid = req["id"].as_str().unwrap_or("").to_string();
+                        match req["tag"].as_str().unwrap_or("") {
+                            "orchestration.subscribeShell" => {
+                                let chunk = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": rid,
+                                    "values": [
+                                        {
+                                            "kind": "snapshot",
+                                            "snapshot": {
+                                                "snapshotSequence": 1,
+                                                "projects": [{ "id": "proj-1", "title": "No project" }],
+                                                "threads": [{
+                                                    "id": "thr-coord-1",
+                                                    "projectId": "proj-1",
+                                                    "title": "PACE Voice",
+                                                    "status": "idle",
+                                                    "updatedAt": "2026-12-25T00:00:00Z"
+                                                }]
+                                            }
+                                        },
+                                        { "kind": "synchronized" }
+                                    ]
+                                });
+                                let _ = ws.send(Message::Text(chunk.to_string().into())).await;
+                            }
+                            "orchestration.subscribeThread" => {
+                                thread_req_id = rid.clone();
+                                let chunk = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": rid,
+                                    "values": [
+                                        {
+                                            "kind": "snapshot",
+                                            "snapshotSequence": 1,
+                                            "projection": { "messages": [] }
+                                        },
+                                        { "kind": "synchronized" }
+                                    ]
+                                });
+                                let _ = ws.send(Message::Text(chunk.to_string().into())).await;
+                                subscribed_thread = true;
+                                if conn_idx == 1 {
+                                    // Simulate abrupt T3 Code restart/crash right after sync.
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                            }
+                            "orchestration.launchThread" => {
+                                launch_t.fetch_add(1, Ordering::SeqCst);
+                            }
+                            "orchestration.dispatchCommand" if subscribed_thread => {
+                                let exit = json!({
+                                    "_tag": "Exit",
+                                    "requestId": rid,
+                                    "exit": { "_tag": "Success", "value": { "sequence": 10 } }
+                                });
+                                let _ = ws.send(Message::Text(exit.to_string().into())).await;
+                                let chunk = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": thread_req_id,
+                                    "values": [
+                                        {
+                                            "kind": "event",
+                                            "sequence": 11,
+                                            "event": {
+                                                "type": "message.updated",
+                                                "payload": { "id": "m-re", "role": "assistant", "text": "", "streaming": true }
+                                            }
+                                        },
+                                        {
+                                            "kind": "text-delta",
+                                            "sequence": 12,
+                                            "target": "message",
+                                            "id": "m-re",
+                                            "phase": "final_answer",
+                                            "offset": 0,
+                                            "chunk": "Reconnected and ready.",
+                                            "done": true
+                                        },
+                                        {
+                                            "kind": "event",
+                                            "sequence": 13,
+                                            "event": {
+                                                "type": "run.updated",
+                                                "payload": { "id": "run-re", "status": "completed" }
+                                            }
+                                        }
+                                    ]
+                                });
+                                let _ = ws.send(Message::Text(chunk.to_string().into())).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let state_file =
+            std::env::temp_dir().join(format!("pace-t3-reconnect-{}.json", Uuid::new_v4()));
+        let backend = T3CoordinatorBackend::new_with_reconnect_delay(
+            T3CoordinatorConfig {
+                server_url: format!("http://{addr}"),
+                token: None,
+                explicit_thread_id: None,
+                explicit_project_id: None,
+                workspace_dir: None,
+                coordinator_title: DEFAULT_COORDINATOR_TITLE.to_string(),
+                state_file: state_file.clone(),
+                model_selection: None,
+                coalesce_ms: 200,
+                verbose: false,
+            },
+            Duration::from_millis(50),
+        );
+
+        let mut ev_rx = backend.subscribe_events();
+        backend.connect().await.unwrap();
+        assert_eq!(
+            backend.coordinator_thread_id().await.as_deref(),
+            Some("thr-coord-1")
+        );
+
+        // Wait for automatic reconnect (connection #2) without calling connect() again.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ws_conn_count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected T3CoordinatorBackend to auto-reconnect");
+
+        let expected_gen = backend
+            .send_turn("ping", TurnOptions::default())
+            .await
+            .unwrap();
+        let mut got_text = String::new();
+        let mut got_complete = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(ev) = ev_rx.recv().await {
+                match ev {
+                    ConversationEvent::TextDelta {
+                        turn_gen, chunk, ..
+                    } if turn_gen == expected_gen => got_text.push_str(&chunk),
+                    ConversationEvent::TurnComplete { turn_gen, .. }
+                        if turn_gen == expected_gen =>
+                    {
+                        got_complete = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for reply after reconnect");
+
+        assert_eq!(got_text, "Reconnected and ready.");
+        assert!(got_complete);
+        assert_eq!(
+            backend.coordinator_thread_id().await.as_deref(),
+            Some("thr-coord-1")
+        );
+        assert_eq!(launch_count.load(Ordering::SeqCst), 0);
+
+        backend.disconnect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(ws_conn_count.load(Ordering::SeqCst), 2);
+        server.abort();
+        let _ = fs::remove_file(&state_file);
     }
 }

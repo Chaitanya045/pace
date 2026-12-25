@@ -579,7 +579,7 @@ fn default_ddsd_fallback_model() -> String {
     "nvidia/nemotron-3.5-lightning".to_string()
 }
 fn default_ddsd_timeout_ms() -> u64 {
-    900
+    1500
 }
 fn default_vad() -> VadConfig {
     VadConfig {
@@ -1171,7 +1171,7 @@ mod tests {
             cfg.listening.ddsd.fallback_model,
             "nvidia/nemotron-3.5-lightning"
         );
-        assert_eq!(cfg.listening.ddsd.timeout_ms, 900);
+        assert_eq!(cfg.listening.ddsd.timeout_ms, 1500);
         assert!(cfg.listening.ddsd.endpoint.is_none());
         assert_eq!(
             cfg.effective_voiceprint_path(),

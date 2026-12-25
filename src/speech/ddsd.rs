@@ -535,9 +535,13 @@ fn is_social_vocative(words: &[String]) -> bool {
 }
 
 /// Evaluates whether an LLM timeout may safely fail-open (mid-conversation active-window owner
-/// speech ONLY) vs fail-closed (`Ignore`) everywhere else.
+/// speech, or near-field `>= 12 dB` SNR unenrolled speech in an active window) vs fail-closed
+/// (`Ignore`) everywhere else.
 pub fn timeout_fallback_decision(input: &DdsdInput) -> (DdsdDecision, &'static str) {
-    let active_window_keep = input.speaker_verdict == SpeakerVerdict::VerifiedOwner
+    let speaker_ok = input.speaker_verdict == SpeakerVerdict::VerifiedOwner
+        || (input.speaker_verdict == SpeakerVerdict::Unenrolled
+            && input.audio_snr_db.unwrap_or(0.0) >= 12.0);
+    let active_window_keep = speaker_ok
         && input.active_window_open
         && !input.pending_approval
         && input.stt_confidence.unwrap_or(1.0) >= 0.75
@@ -1306,12 +1310,41 @@ mod tests {
             (DdsdDecision::Ignore, "llm_timeout_fail_closed")
         );
 
-        // Unenrolled / Uncertain speaker -> fail-closed
-        let mut unenrolled = active.clone();
-        unenrolled.speaker_verdict = SpeakerVerdict::Unenrolled;
+        // Uncertain / RejectedBystander speakers -> fail-closed
+        let mut uncertain = active.clone();
+        uncertain.speaker_verdict = SpeakerVerdict::Uncertain;
         assert_eq!(
-            timeout_fallback_decision(&unenrolled),
+            timeout_fallback_decision(&uncertain),
             (DdsdDecision::Ignore, "llm_timeout_fail_closed")
+        );
+        let mut bystander = active.clone();
+        bystander.speaker_verdict = SpeakerVerdict::RejectedBystander;
+        assert_eq!(
+            timeout_fallback_decision(&bystander),
+            (DdsdDecision::Ignore, "llm_timeout_fail_closed")
+        );
+
+        // Unenrolled with low/missing SNR -> fail-closed; near-field (>= 12 dB SNR) in active window -> fail-open
+        let mut unenrolled_low_snr = active.clone();
+        unenrolled_low_snr.speaker_verdict = SpeakerVerdict::Unenrolled;
+        unenrolled_low_snr.audio_snr_db = Some(8.0);
+        assert_eq!(
+            timeout_fallback_decision(&unenrolled_low_snr),
+            (DdsdDecision::Ignore, "llm_timeout_fail_closed")
+        );
+        let mut unenrolled_no_snr = active.clone();
+        unenrolled_no_snr.speaker_verdict = SpeakerVerdict::Unenrolled;
+        unenrolled_no_snr.audio_snr_db = None;
+        assert_eq!(
+            timeout_fallback_decision(&unenrolled_no_snr),
+            (DdsdDecision::Ignore, "llm_timeout_fail_closed")
+        );
+        let mut unenrolled_near = active.clone();
+        unenrolled_near.speaker_verdict = SpeakerVerdict::Unenrolled;
+        unenrolled_near.audio_snr_db = Some(15.0);
+        assert_eq!(
+            timeout_fallback_decision(&unenrolled_near),
+            (DdsdDecision::Accept, "llm_timeout_active_window_keep")
         );
 
         // Prompt injection cue -> fail-closed even in active window

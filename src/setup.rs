@@ -631,7 +631,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
                 .initial_value(false)
                 .interact()?;
         if install_svc {
-            match install_user_service(&cfg_path) {
+            match install_user_service(&cfg_path, &harness) {
                 Ok(unit_path) => {
                     cliclack::log::success(format!("Wrote service unit: {}", unit_path.display()))?;
                 }
@@ -922,7 +922,58 @@ fn quote_systemd_arg(s: &str) -> Result<String> {
     Ok(format!("\"{escaped}\""))
 }
 
-fn install_user_service(cfg_path: &Path) -> Result<PathBuf> {
+fn render_systemd_unit(exe_str: &str, cfg_str: &str, harness: &str) -> Result<String> {
+    let (after, wants) = if harness == "t3code" {
+        (
+            "network-online.target t3code.service",
+            "network-online.target t3code.service",
+        )
+    } else {
+        ("network-online.target", "network-online.target")
+    };
+    Ok(format!(
+        "[Unit]\n\
+         Description=PACE (Pocket Agent Control Engine) Voice Bridge\n\
+         After={after}\n\
+         Wants={wants}\n\
+         StartLimitIntervalSec=0\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         WorkingDirectory=%h\n\
+         Environment=MALLOC_ARENA_MAX=2\n\
+         ExecStart={} start --config {}\n\
+         Restart=always\n\
+         RestartSec=5\n\
+         TimeoutStopSec=15\n\
+         KillMode=mixed\n\
+         OOMPolicy=continue\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        quote_systemd_arg(exe_str)?,
+        quote_systemd_arg(cfg_str)?
+    ))
+}
+
+fn render_launchd_plist(exe_str: &str, cfg_str: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n\
+         <key>Label</key><string>dev.pace.daemon</string>\n\
+         <key>ProgramArguments</key><array>\n\
+         <string>{}</string><string>start</string><string>--config</string><string>{}</string>\n\
+         </array><key>RunAtLoad</key><true/>\n\
+         <key>KeepAlive</key><true/>\n\
+         <key>ThrottleInterval</key><integer>5</integer>\n\
+         </dict></plist>\n",
+        xml_escape(exe_str),
+        xml_escape(cfg_str)
+    )
+}
+
+fn install_user_service(cfg_path: &Path, harness: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("Could not resolve current pace binary path")?;
     let cfg_abs = std::fs::canonicalize(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf());
     let exe_str = exe.to_string_lossy();
@@ -934,19 +985,7 @@ fn install_user_service(cfg_path: &Path) -> Result<PathBuf> {
             .join("Library/LaunchAgents");
         std::fs::create_dir_all(&dir)?;
         let plist = dir.join("dev.pace.daemon.plist");
-        let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <plist version=\"1.0\"><dict>\n\
-             <key>Label</key><string>dev.pace.daemon</string>\n\
-             <key>ProgramArguments</key><array>\n\
-             <string>{}</string><string>start</string><string>--config</string><string>{}</string>\n\
-             </array><key>RunAtLoad</key><true/>\n\
-             <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
-             </dict></plist>\n",
-            xml_escape(&exe_str),
-            xml_escape(&cfg_str)
-        );
+        let body = render_launchd_plist(&exe_str, &cfg_str);
         std::fs::write(&plist, body)?;
         Ok(plist)
     } else {
@@ -956,11 +995,7 @@ fn install_user_service(cfg_path: &Path) -> Result<PathBuf> {
             .join(".config/systemd/user");
         std::fs::create_dir_all(&dir)?;
         let unit = dir.join("pace.service");
-        let body = format!(
-            "[Unit]\nDescription=PACE (Pocket Agent Control Engine) Voice Bridge\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironment=MALLOC_ARENA_MAX=2\nExecStart={} start --config {}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
-            quote_systemd_arg(&exe_str)?,
-            quote_systemd_arg(&cfg_str)?
-        );
+        let body = render_systemd_unit(&exe_str, &cfg_str, harness)?;
         std::fs::write(&unit, body)?;
         Ok(unit)
     }
@@ -1020,5 +1055,31 @@ mod tests {
             r#""/home/u/my \"pace\"%%dir/bin""#
         );
         assert!(quote_systemd_arg("/tmp/bad\npath").is_err());
+    }
+
+    #[test]
+    fn service_unit_and_plist_render_crash_resilient_defaults() {
+        let t3_unit =
+            render_systemd_unit("/usr/local/bin/pace", "/etc/pace.json", "t3code").unwrap();
+        assert!(t3_unit.contains("After=network-online.target t3code.service\n"));
+        assert!(t3_unit.contains("Wants=network-online.target t3code.service\n"));
+        assert!(!t3_unit.contains("BindsTo="));
+        assert!(t3_unit.contains("StartLimitIntervalSec=0\n"));
+        assert!(t3_unit.contains("Restart=always\n"));
+        assert!(t3_unit.contains("RestartSec=5\n"));
+        assert!(t3_unit.contains("TimeoutStopSec=15\n"));
+        assert!(t3_unit.contains("KillMode=mixed\n"));
+        assert!(t3_unit.contains("OOMPolicy=continue\n"));
+
+        let cli_unit =
+            render_systemd_unit("/usr/local/bin/pace", "/etc/pace.json", "opencode").unwrap();
+        assert!(cli_unit.contains("After=network-online.target\n"));
+        assert!(cli_unit.contains("Wants=network-online.target\n"));
+        assert!(!cli_unit.contains("t3code.service"));
+        assert!(!cli_unit.contains("BindsTo="));
+
+        let plist = render_launchd_plist("/usr/local/bin/pace", "/etc/pace.json");
+        assert!(plist.contains("<key>KeepAlive</key><true/>"));
+        assert!(plist.contains("<key>ThrottleInterval</key><integer>5</integer>"));
     }
 }
