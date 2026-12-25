@@ -187,7 +187,7 @@ The offline T3 Code v2 and speech simulator lives in `tests/harness/` (`sim_serv
 
 ## Releases and verification
 
-Pushing a semver tag matching `Cargo.toml` (for example `git tag v0.0.5 && git push origin v0.0.5`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite, builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries, smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
+Pushing a semver tag matching `Cargo.toml` (for example `git tag v0.0.6 && git push origin v0.0.6`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite, builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries, smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
 
 Verify downloaded release archives before extracting:
 

@@ -230,6 +230,8 @@ struct DialogState {
     active_playback_is_approval: bool,
     active_playback_started_at: Option<Instant>,
     last_bc_verdict: Option<BackchannelVerdict>,
+    floor_take_streak: u8,
+    barge_in_muted: bool,
 }
 
 impl DialogState {
@@ -257,6 +259,8 @@ impl DialogState {
             active_playback_is_approval: false,
             active_playback_started_at: None,
             last_bc_verdict: None,
+            floor_take_streak: 0,
+            barge_in_muted: false,
         }
     }
 
@@ -313,6 +317,7 @@ enum EvalOutcome {
     Ignored {
         eval_cancel: CancellationToken,
         had_active_window: bool,
+        notify_standby: bool,
     },
 }
 
@@ -555,6 +560,13 @@ pub fn format_approval_announcement(appr: &HydratedApproval, policy: ApprovalPol
     }
 }
 
+const BARGE_IN_FLOOR_TAKE_DUCK_STREAK: u8 = 2;
+const BARGE_IN_FLOOR_TAKE_STOP_STREAK: u8 = 4;
+const BARGE_IN_QUALIFIED_VAD_FLOOR: f32 = 0.55;
+const BARGE_IN_QUALIFIED_SNR_DB: f32 = 5.5;
+const BARGE_IN_QUALIFIED_SFM_MAX: f32 = 0.45;
+const BARGE_IN_BC_VAD_FLOOR: f32 = 0.55;
+
 fn is_any_playing(active_playback: &Option<ActivePlayback>) -> bool {
     active_playback.as_ref().is_some_and(|p| {
         !p.cancel.is_cancelled()
@@ -562,12 +574,109 @@ fn is_any_playing(active_playback: &Option<ActivePlayback>) -> bool {
     })
 }
 
-fn is_bot_speech_playing(active_playback: &Option<ActivePlayback>) -> bool {
+/// True while a non-earcon reply turn is still alive (thinking, streaming, or in echo tail).
+fn is_bot_reply_active(active_playback: &Option<ActivePlayback>) -> bool {
     active_playback.as_ref().is_some_and(|p| {
         !p.is_earcon
             && !p.cancel.is_cancelled()
             && (!p.pipe_writer.is_finished() || p.telemetry.in_playback_or_echo_tail(220))
     })
+}
+
+/// True strictly while real synthesized TTS speech (not an earcon or silent tool-call wait)
+/// is actively playing out or within its 220 ms acoustic echo tail.
+fn is_bot_audio_actively_speaking(active_playback: &Option<ActivePlayback>) -> bool {
+    active_playback.as_ref().is_some_and(|p| {
+        !p.is_earcon && !p.cancel.is_cancelled() && p.telemetry.in_speech_playback_or_echo_tail(220)
+    })
+}
+
+fn is_qualified_barge_in_step(
+    step: &VadStep512,
+    duck_guard: &DuckAndVerifyGuard,
+    noise_floor_rms: f32,
+) -> bool {
+    let effective_rms_floor = duck_guard.rms_floor.max(noise_floor_rms.max(0.0) * 2.5);
+    !step.is_dtx_zero
+        && step.prob >= BARGE_IN_QUALIFIED_VAD_FLOOR
+        && step.rms >= effective_rms_floor
+        && step.snr_db >= BARGE_IN_QUALIFIED_SNR_DB
+        && step.sfm < BARGE_IN_QUALIFIED_SFM_MAX
+        && step.peak_bin_conc <= SIREN_PEAK_BIN_CONC_MAX
+}
+
+/// Evaluates one 32 ms playout step against `DuckAndVerifyGuard` and `BackchannelDetector`.
+/// Ensures single-frame glitches, DTX zeros, and narrowband chimes (`conc > 0.82`) never
+/// trigger a barge-in hard stop.
+fn evaluate_barge_in_step(
+    step: &VadStep512,
+    duck_guard: &mut DuckAndVerifyGuard,
+    noise_floor_rms: f32,
+    bc_verdict: Option<BackchannelVerdict>,
+    floor_take_streak: &mut u8,
+    floor_take_threshold: f32,
+    backchannel_threshold: f32,
+) -> (BargeInAction, bool) {
+    let qualified = is_qualified_barge_in_step(step, duck_guard, noise_floor_rms);
+    let guard_prob = if step.is_dtx_zero || step.peak_bin_conc > SIREN_PEAK_BIN_CONC_MAX {
+        0.0
+    } else {
+        step.prob
+    };
+    let raw_action =
+        duck_guard.on_playout_signal_adaptive(guard_prob, step.rms, noise_floor_rms, STEP_MS);
+
+    let suppress_for_backchannel = bc_verdict.is_some_and(|bc| {
+        bc.p_backchannel >= backchannel_threshold && bc.p_floor_take < floor_take_threshold
+    });
+    let bc_says_floor_take = bc_verdict.is_some_and(|bc| {
+        bc.p_floor_take >= floor_take_threshold && bc.vad_prob >= BARGE_IN_BC_VAD_FLOOR
+    });
+
+    if qualified && bc_says_floor_take {
+        *floor_take_streak = floor_take_streak.saturating_add(1);
+    } else {
+        *floor_take_streak = 0;
+    }
+
+    if *floor_take_streak >= BARGE_IN_FLOOR_TAKE_STOP_STREAK {
+        (BargeInAction::HardStop, false)
+    } else if *floor_take_streak >= BARGE_IN_FLOOR_TAKE_DUCK_STREAK
+        && raw_action == BargeInAction::None
+    {
+        (duck_guard.trigger_duck(), false)
+    } else if suppress_for_backchannel
+        && matches!(
+            raw_action,
+            BargeInAction::Duck { .. } | BargeInAction::HardStop
+        )
+    {
+        duck_guard.reset();
+        *floor_take_streak = 0;
+        (BargeInAction::None, true)
+    } else {
+        (raw_action, false)
+    }
+}
+
+fn restore_barge_in_mute_if_active(
+    dialog: &mut DialogState,
+    active_playback: &Option<ActivePlayback>,
+    verbose: bool,
+) {
+    if !dialog.barge_in_muted {
+        return;
+    }
+    dialog.barge_in_muted = false;
+    if let Some(p) = active_playback.as_ref()
+        && !p.cancel.is_cancelled()
+    {
+        p.telemetry.set_volume(1.0);
+        let _ = p.volume_tx.send(1.0);
+        if verbose {
+            eprintln!("[pace] barge-in false alarm discarded; restored reply playback");
+        }
+    }
 }
 
 fn spawn_outbound_turn(
@@ -651,6 +760,8 @@ fn speak_static_async(
     dialog.active_playback_is_approval = is_approval;
     dialog.active_playback_started_at = None;
     dialog.last_bc_verdict = None;
+    dialog.floor_take_streak = 0;
+    dialog.barge_in_muted = false;
     dialog.last_bot_utterance = Some(text.clone());
     dialog.last_bot_reply_at = Some(Instant::now());
     if let Some(bc) = backchannel.as_mut() {
@@ -673,7 +784,7 @@ fn sync_window_playback_finished(
     dialog: &mut DialogState,
     active_playback: &Option<ActivePlayback>,
 ) {
-    if dialog.window.is_tts_playing() && !is_bot_speech_playing(active_playback) {
+    if dialog.window.is_tts_playing() && !is_bot_reply_active(active_playback) {
         let now = Instant::now();
         dialog
             .window
@@ -681,6 +792,8 @@ fn sync_window_playback_finished(
         dialog.last_bot_reply_at = Some(now);
         dialog.active_playback_is_approval = false;
         dialog.active_playback_started_at = None;
+        dialog.floor_take_streak = 0;
+        dialog.barge_in_muted = false;
     }
 }
 
@@ -809,6 +922,8 @@ pub async fn run_voice_pipeline(
                         if let Some(prev_eval) = active_eval_worker.take() {
                             prev_eval.cancel();
                         }
+                        restore_barge_in_mute_if_active(&mut dialog, &active_playback, verbose);
+                        dialog.floor_take_streak = 0;
                         dialog.mode = m;
                         dialog.warned_unenrolled = false;
                         dialog.recompute_effective_mode(kws.is_some(), verbose);
@@ -834,6 +949,8 @@ pub async fn run_voice_pipeline(
                         if let Some(prev_eval) = active_eval_worker.take() {
                             prev_eval.cancel();
                         }
+                        restore_barge_in_mute_if_active(&mut dialog, &active_playback, verbose);
+                        dialog.floor_take_streak = 0;
                         dialog.window.enter_standby();
                         if let Some(k) = kws.as_mut() {
                             k.reset();
@@ -937,6 +1054,17 @@ pub async fn run_voice_pipeline(
                         if eval_cancel.is_cancelled() {
                             continue;
                         }
+                        active_eval_worker = None;
+                        if dialog.barge_in_muted {
+                            dialog.barge_in_muted = false;
+                            if let Some(p) = active_playback.take() {
+                                p.hard_stop();
+                            }
+                            if let Some(prev_reply) = active_reply_worker.take() {
+                                prev_reply.cancel();
+                            }
+                            backend.suppress_active_output().await;
+                        }
                         dialog.window.enter_standby();
                         if let Some(k) = kws.as_mut() {
                             k.reset();
@@ -953,6 +1081,11 @@ pub async fn run_voice_pipeline(
                         if eval_cancel.is_cancelled() {
                             continue;
                         }
+                        active_eval_worker = None;
+                        dialog.barge_in_muted = false;
+                        if let Some(prev_reply) = active_reply_worker.take() {
+                            prev_reply.cancel();
+                        }
                         speak_static_async(
                             "Sorry, I didn't catch that.".to_string(),
                             None,
@@ -968,11 +1101,15 @@ pub async fn run_voice_pipeline(
                     EvalOutcome::Ignored {
                         eval_cancel,
                         had_active_window,
+                        notify_standby,
                     } => {
                         if eval_cancel.is_cancelled() {
                             continue;
                         }
-                        if had_active_window
+                        active_eval_worker = None;
+                        restore_barge_in_mute_if_active(&mut dialog, &active_playback, verbose);
+                        if notify_standby
+                            && had_active_window
                             && dialog.effective_mode == ListeningMode::WakeWindow
                             && dialog.enrollment.is_none()
                             && matches!(dialog.window.state(), WakeWindowState::Standby)
@@ -996,6 +1133,7 @@ pub async fn run_voice_pipeline(
                         if eval_cancel.is_cancelled() {
                             continue;
                         }
+                        active_eval_worker = None;
                         let pending_approval = match pending_approval {
                             Some(appr)
                                 if !pending_approvals
@@ -1011,12 +1149,21 @@ pub async fn run_voice_pipeline(
                                             appr.request_id
                                         );
                                     }
+                                    restore_barge_in_mute_if_active(
+                                        &mut dialog,
+                                        &active_playback,
+                                        verbose,
+                                    );
                                     continue;
                                 }
                                 None
                             }
                             other => other,
                         };
+                        let interrupted_reply =
+                            dialog.barge_in_muted || is_bot_reply_active(&active_playback);
+                        dialog.barge_in_muted = false;
+                        dialog.floor_take_streak = 0;
                         if let Some(prev_reply) = active_reply_worker.take() {
                             prev_reply.cancel();
                         }
@@ -1049,6 +1196,7 @@ pub async fn run_voice_pipeline(
                         let seq = turn_seq;
                         turn_seq = turn_seq.wrapping_add(1);
                         let reply_tx = bot_reply_tx.clone();
+                        let effective_barge_in = turn_barge_in || interrupted_reply;
                         tokio::spawn(async move {
                             run_approved_turn_worker(
                                 transcript,
@@ -1056,7 +1204,7 @@ pub async fn run_voice_pipeline(
                                 has_voiceprint,
                                 pending_approval,
                                 notices_c,
-                                turn_barge_in,
+                                effective_barge_in,
                                 approval_policy,
                                 ack_policy,
                                 verbose,
@@ -1099,6 +1247,8 @@ pub async fn run_voice_pipeline(
                 pending_proactive.clear();
                 duck_guard.reset();
                 dialog.last_bc_verdict = None;
+                dialog.floor_take_streak = 0;
+                dialog.barge_in_muted = false;
                 vad.reset();
                 if let Some(k) = kws.as_mut() {
                     k.reset();
@@ -1148,7 +1298,10 @@ pub async fn run_voice_pipeline(
                                 project_title: appr.project_title,
                                 command: appr.prompt,
                             };
-                            if !speech_started && !is_any_playing(&active_playback) {
+                            if !speech_started
+                                && !is_any_playing(&active_playback)
+                                && active_eval_worker.is_none()
+                            {
                                 speak_static_async(
                                     spoken,
                                     Some(notice),
@@ -1179,7 +1332,10 @@ pub async fn run_voice_pipeline(
                             title: "Thread updates".to_string(),
                             body: summary.clone(),
                         };
-                        if !speech_started && !is_any_playing(&active_playback) {
+                        if !speech_started
+                            && !is_any_playing(&active_playback)
+                            && active_eval_worker.is_none()
+                        {
                             if verbose {
                                 eprintln!("[pace] proactive burst: {summary}");
                             }
@@ -1216,7 +1372,9 @@ pub async fn run_voice_pipeline(
                     &out_tx,
                     &mut active_playback,
                 );
-                if !speech_started && !is_any_playing(&active_playback)
+                if !speech_started
+                    && !is_any_playing(&active_playback)
+                    && active_eval_worker.is_none()
                     && let Some(item) = pending_proactive.pop_front()
                 {
                     if verbose {
@@ -1252,12 +1410,14 @@ pub async fn run_voice_pipeline(
                         &mut active_playback,
                     );
 
-                    let playing_now = is_bot_speech_playing(&active_playback);
+                    let playing_now = !speech_started
+                        && !dialog.barge_in_muted
+                        && is_bot_audio_actively_speaking(&active_playback);
                     if playing_now {
                         if dialog.active_playback_started_at.is_none()
-                            && active_playback
-                                .as_ref()
-                                .is_some_and(|p| !p.is_earcon && p.telemetry.playing.load(Ordering::Relaxed))
+                            && active_playback.as_ref().is_some_and(|p| {
+                                !p.is_earcon && p.telemetry.speech_playing.load(Ordering::Relaxed)
+                            })
                         {
                             dialog.active_playback_started_at = Some(now);
                         }
@@ -1266,47 +1426,37 @@ pub async fn run_voice_pipeline(
                             pre_roll_steps.pop_front();
                         }
 
-                        if let Some(bc_det) = backchannel.as_mut() {
-                            let bot_onset_sec = dialog
-                                .active_playback_started_at
-                                .map(|t| t.elapsed().as_secs_f32())
-                                .unwrap_or(0.0);
-                            if let Ok(Some(v)) = bc_det.push_samples(
-                                &step.hpf_pcm16,
-                                true,
-                                bot_onset_sec,
-                                bot_onset_sec,
-                                0.0,
-                            ) {
-                                dialog.last_bc_verdict = Some(v);
+                        if !step.is_dtx_zero && step.peak_bin_conc <= SIREN_PEAK_BIN_CONC_MAX {
+                            if let Some(bc_det) = backchannel.as_mut() {
+                                let bot_onset_sec = dialog
+                                    .active_playback_started_at
+                                    .map(|t| t.elapsed().as_secs_f32())
+                                    .unwrap_or(0.0);
+                                if let Ok(Some(v)) = bc_det.push_samples(
+                                    &step.hpf_pcm16,
+                                    true,
+                                    bot_onset_sec,
+                                    bot_onset_sec,
+                                    0.0,
+                                ) {
+                                    dialog.last_bc_verdict = Some(v);
+                                }
                             }
+                        } else {
+                            dialog.last_bc_verdict = None;
+                            dialog.floor_take_streak = 0;
                         }
-                        let bc_verdict = dialog.last_bc_verdict;
 
-                        let suppress_for_backchannel = bc_verdict.is_some_and(|bc| {
-                            bc.p_backchannel >= listening.backchannel.backchannel_threshold
-                                && bc.p_floor_take < listening.backchannel.floor_take_threshold
-                        });
-                        let prompt_floor_take = bc_verdict.is_some_and(|bc| {
-                            bc.p_floor_take >= listening.backchannel.floor_take_threshold
-                                && bc.vad_prob >= 0.45
-                        });
-
-                        let raw_action = duck_guard.on_playout_signal_adaptive(
-                            step.prob,
-                            step.rms,
+                        let (action, suppressed_backchannel) = evaluate_barge_in_step(
+                            &step,
+                            &mut duck_guard,
                             vad.noise_floor_rms(),
-                            STEP_MS,
+                            dialog.last_bc_verdict,
+                            &mut dialog.floor_take_streak,
+                            listening.backchannel.floor_take_threshold,
+                            listening.backchannel.backchannel_threshold,
                         );
-                        let action = if prompt_floor_take {
-                            BargeInAction::HardStop
-                        } else if suppress_for_backchannel
-                            && matches!(
-                                raw_action,
-                                BargeInAction::Duck { .. } | BargeInAction::HardStop
-                            )
-                        {
-                            duck_guard.reset();
+                        if suppressed_backchannel {
                             if let Some(p) = active_playback.as_ref()
                                 && p.telemetry.ducked.load(Ordering::Relaxed)
                             {
@@ -1316,10 +1466,7 @@ pub async fn run_voice_pipeline(
                             if verbose {
                                 eprintln!("[pace] suppressed barge-in on backchannel nod");
                             }
-                            BargeInAction::None
-                        } else {
-                            raw_action
-                        };
+                        }
 
                         match action {
                             BargeInAction::Duck { volume_pct } => {
@@ -1344,28 +1491,28 @@ pub async fn run_voice_pipeline(
                                 continue;
                             }
                             BargeInAction::HardStop => {
+                                // Mute playback immediately for clean user capture, but defer
+                                // cancelling active_reply_worker / backend stream until Stage-1,
+                                // SV, and DDSD approve the interrupting turn.
                                 if let Some(prev_eval) = active_eval_worker.take() {
                                     prev_eval.cancel();
                                 }
-                                if let Some(p) = active_playback.take() {
-                                    p.hard_stop();
+                                if let Some(p) = active_playback.as_ref() {
+                                    p.telemetry.set_volume(0.0);
+                                    let _ = p.volume_tx.send(0.0);
                                 }
-                                if let Some(prev_reply) = active_reply_worker.take() {
-                                    prev_reply.cancel();
-                                }
-                                backend.suppress_active_output().await;
+                                dialog.barge_in_muted = true;
                                 duck_guard.reset();
                                 dialog.last_bc_verdict = None;
+                                dialog.floor_take_streak = 0;
                                 if let Some(bc_det) = backchannel.as_mut() {
                                     bc_det.reset();
                                 }
-                                dialog.active_playback_started_at = None;
-                                dialog.active_playback_is_approval = false;
-                                dialog.window.on_tts_finished(Instant::now(), false);
+                                dialog.window.open_active(now, dialog.active_playback_is_approval);
                                 onset.reset();
                                 speech_started = true;
-                                speech_onset_at = Some(Instant::now());
-                                let _ = dialog.window.on_user_speech_started(Instant::now());
+                                speech_onset_at = Some(now);
+                                let _ = dialog.window.on_user_speech_started(now);
                                 in_speech = true;
                                 was_barge_in = true;
                                 wake_hit_this_turn = false;
@@ -1381,7 +1528,7 @@ pub async fn run_voice_pipeline(
                                 rechecked = false;
                                 commit_target_ms = walking_hold_ms;
                                 if verbose {
-                                    eprintln!("[pace] barge-in hard stop; capturing interrupting turn");
+                                    eprintln!("[pace] barge-in muted playback; verifying interrupting turn");
                                 }
                                 continue;
                             }
@@ -1390,8 +1537,16 @@ pub async fn run_voice_pipeline(
                             }
                         }
                     } else {
+                        if !dialog.barge_in_muted
+                            && let Some(p) = active_playback.as_ref()
+                            && p.telemetry.ducked.load(Ordering::Relaxed)
+                        {
+                            p.telemetry.set_volume(1.0);
+                            let _ = p.volume_tx.send(1.0);
+                        }
                         duck_guard.reset();
                         dialog.last_bc_verdict = None;
+                        dialog.floor_take_streak = 0;
                     }
 
                     // Idle WakeWindow KWS scanning when in Standby/SoftMuted and not enrolling.
@@ -1566,6 +1721,11 @@ pub async fn run_voice_pipeline(
                                             commit_stats.max_peak_bin_conc
                                         );
                                     }
+                                    restore_barge_in_mute_if_active(
+                                        &mut dialog,
+                                        &active_playback,
+                                        verbose,
+                                    );
                                     continue;
                                 }
 
@@ -1683,6 +1843,11 @@ pub async fn run_voice_pipeline(
                                         if verbose {
                                             eprintln!("[pace] WakeWindow standby dropped utterance (0 STT)");
                                         }
+                                        restore_barge_in_mute_if_active(
+                                            &mut dialog,
+                                            &active_playback,
+                                            verbose,
+                                        );
                                         continue;
                                     }
                                 }
@@ -1812,6 +1977,13 @@ async fn run_pre_dispatch_eval(
                             "[pace] SV dropped Uncertain before STT (voiced_ms={voiced_ms}, active_window={active_window_open}, barge_in={was_barge_in})"
                         );
                     }
+                    if !cancel.is_cancelled() {
+                        let _ = eval_tx.send(EvalOutcome::Ignored {
+                            eval_cancel: cancel,
+                            had_active_window: active_window_open,
+                            notify_standby: false,
+                        });
+                    }
                     return;
                 }
                 verdict
@@ -1863,6 +2035,13 @@ async fn run_pre_dispatch_eval(
             if verbose {
                 eprintln!("[pace] ignored non-speech transcript: {:?}", tr.text);
             }
+            if !cancel.is_cancelled() {
+                let _ = eval_tx.send(EvalOutcome::Ignored {
+                    eval_cancel: cancel,
+                    had_active_window: active_window_open,
+                    notify_standby: false,
+                });
+            }
             return;
         }
         Ok(_) => {
@@ -1877,16 +2056,31 @@ async fn run_pre_dispatch_eval(
                     && sv_verdict == SpeakerVerdict::VerifiedOwner
                     && voiced_ms >= 900
                     && voiced_snr_p90_db >= 12.0);
-            if should_prompt && !cancel.is_cancelled() {
-                let _ = eval_tx.send(EvalOutcome::SpeakDidntCatch {
-                    eval_cancel: cancel,
-                });
+            if !cancel.is_cancelled() {
+                if should_prompt {
+                    let _ = eval_tx.send(EvalOutcome::SpeakDidntCatch {
+                        eval_cancel: cancel,
+                    });
+                } else {
+                    let _ = eval_tx.send(EvalOutcome::Ignored {
+                        eval_cancel: cancel,
+                        had_active_window: active_window_open,
+                        notify_standby: false,
+                    });
+                }
             }
             return;
         }
         Err(e) => {
             if verbose {
                 eprintln!("[pace] STT error: {e}");
+            }
+            if !cancel.is_cancelled() {
+                let _ = eval_tx.send(EvalOutcome::Ignored {
+                    eval_cancel: cancel,
+                    had_active_window: active_window_open,
+                    notify_standby: false,
+                });
             }
             return;
         }
@@ -1934,6 +2128,7 @@ async fn run_pre_dispatch_eval(
                 let _ = eval_tx.send(EvalOutcome::Ignored {
                     eval_cancel: cancel,
                     had_active_window: active_window_open,
+                    notify_standby: true,
                 });
             }
         }
@@ -2161,7 +2356,7 @@ async fn run_approved_turn_worker(
     let clause_flush_timer = tokio::time::sleep(Duration::from_millis(200));
     tokio::pin!(clause_flush_timer);
 
-    let mut final_reply = String::new();
+    let mut note_tx = Some(note_tx);
     loop {
         tokio::select! {
             biased;
@@ -2215,7 +2410,18 @@ async fn run_approved_turn_worker(
                         if let Some(tail) = chunker.finish() {
                             let _ = clause_tx.send(tail);
                         }
-                        final_reply = full_text;
+                        // Post the Discord companion text card immediately on TurnComplete
+                        // rather than waiting for TTS drain so an interruption mid-playout
+                        // never drops the written reply.
+                        if !full_text.is_empty() {
+                            let _ = bot_reply_tx.send(full_text.clone());
+                            if let Some(tx) = note_tx.take() {
+                                let _ = tx.send(Some(CompanionNotice::Status {
+                                    title: "PACE reply".to_string(),
+                                    body: full_text,
+                                }));
+                            }
+                        }
                         break;
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -2229,14 +2435,8 @@ async fn run_approved_turn_worker(
     drop(earcon_tx);
     let _ = tts_worker.await;
 
-    if !cancel.is_cancelled() && !final_reply.is_empty() {
-        let _ = bot_reply_tx.send(final_reply.clone());
-        let _ = note_tx.send(Some(CompanionNotice::Status {
-            title: "PACE reply".to_string(),
-            body: final_reply,
-        }));
-    } else {
-        let _ = note_tx.send(None);
+    if let Some(tx) = note_tx.take() {
+        let _ = tx.send(None);
     }
     pipe_writer.finish();
 }
@@ -2561,5 +2761,610 @@ mod tests {
             ListeningMode::WakeWindow,
             true
         ));
+    }
+
+    fn make_vad_step(
+        prob: f32,
+        rms: f32,
+        snr_db: f32,
+        sfm: f32,
+        peak_bin_conc: f32,
+        is_dtx_zero: bool,
+    ) -> VadStep512 {
+        VadStep512 {
+            prob,
+            rms,
+            snr_db,
+            sfm,
+            pitch_rmax: 0.70,
+            peak_bin_conc,
+            is_dtx_zero,
+            voiced_like: !is_dtx_zero && prob >= 0.35 && peak_bin_conc <= SIREN_PEAK_BIN_CONC_MAX,
+            hpf_pcm16: vec![0i16; SILERO_CHUNK],
+        }
+    }
+
+    #[test]
+    fn barge_in_step_rejects_short_glitches_and_narrowband_chimes_but_accepts_sustained_floor_take()
+    {
+        let strong_ft = Some(BackchannelVerdict {
+            p_backchannel: 0.02,
+            p_floor_take: 0.96,
+            p_non_speech: 0.02,
+            vad_prob: 0.92,
+        });
+
+        // 1. Narrowband chime/earcon echo (conc=0.84 / 0.96, matching live logs at 20:16:04 & 20:18:21)
+        //    must NEVER duck or hard-stop even across 12 consecutive frames with strong p_floor_take.
+        let mut guard = DuckAndVerifyGuard::default();
+        let mut streak = 0u8;
+        let chime_step = make_vad_step(0.95, 0.08, 22.0, 0.10, 0.84, false);
+        for _ in 0..12 {
+            let (act, _) = evaluate_barge_in_step(
+                &chime_step,
+                &mut guard,
+                0.004,
+                strong_ft,
+                &mut streak,
+                0.7,
+                0.7,
+            );
+            assert_eq!(act, BargeInAction::None);
+        }
+        assert_eq!(streak, 0);
+
+        // 2. DTX zero frame with stale floor_take verdict must never trigger barge-in.
+        let dtx_step = make_vad_step(0.0, 0.0, -60.0, 1.0, 0.0, true);
+        let (dtx_act, _) = evaluate_barge_in_step(
+            &dtx_step,
+            &mut guard,
+            0.004,
+            strong_ft,
+            &mut streak,
+            0.7,
+            0.7,
+        );
+        assert_eq!(dtx_act, BargeInAction::None);
+
+        // 3. Brief 96 ms burst (3 steps) ducks on step 2, never hard-stops, then restores 100% on silence.
+        let voice_step = make_vad_step(0.90, 0.06, 20.0, 0.15, 0.35, false);
+        let silent_step = make_vad_step(0.05, 0.002, 0.0, 0.80, 0.20, false);
+        let (a1, _) = evaluate_barge_in_step(
+            &voice_step,
+            &mut guard,
+            0.004,
+            strong_ft,
+            &mut streak,
+            0.7,
+            0.7,
+        );
+        assert_eq!(a1, BargeInAction::None);
+        let (a2, _) = evaluate_barge_in_step(
+            &voice_step,
+            &mut guard,
+            0.004,
+            strong_ft,
+            &mut streak,
+            0.7,
+            0.7,
+        );
+        assert_eq!(a2, BargeInAction::Duck { volume_pct: 12 });
+        let (a3, _) = evaluate_barge_in_step(
+            &voice_step,
+            &mut guard,
+            0.004,
+            strong_ft,
+            &mut streak,
+            0.7,
+            0.7,
+        );
+        assert_eq!(a3, BargeInAction::None);
+        let mut resumed = false;
+        for _ in 0..25 {
+            let (act, _) = evaluate_barge_in_step(
+                &silent_step,
+                &mut guard,
+                0.004,
+                None,
+                &mut streak,
+                0.7,
+                0.7,
+            );
+            if act == BargeInAction::ResumeFullVolume {
+                resumed = true;
+            }
+        }
+        assert!(resumed, "ducked false alarm must restore 100% volume");
+        assert!(!guard.is_ducked());
+
+        // 4. Sustained qualified floor-take (4 steps = 128 ms) ducks at step 2 and hard-stops at step 4.
+        let mut saw_duck = false;
+        let mut saw_stop = false;
+        for _ in 0..4 {
+            let (act, _) = evaluate_barge_in_step(
+                &voice_step,
+                &mut guard,
+                0.004,
+                strong_ft,
+                &mut streak,
+                0.7,
+                0.7,
+            );
+            if act == (BargeInAction::Duck { volume_pct: 12 }) {
+                saw_duck = true;
+            }
+            if act == BargeInAction::HardStop {
+                saw_stop = true;
+            }
+        }
+        assert!(saw_duck);
+        assert!(saw_stop);
+
+        // 5. Backchannel nod suppresses DuckAndVerifyGuard barge-in.
+        let mut bc_guard = DuckAndVerifyGuard::default();
+        let mut bc_streak = 0u8;
+        let nod = Some(BackchannelVerdict {
+            p_backchannel: 0.88,
+            p_floor_take: 0.04,
+            p_non_speech: 0.08,
+            vad_prob: 0.85,
+        });
+        let mut suppressed_any = false;
+        for _ in 0..10 {
+            let (act, suppressed) = evaluate_barge_in_step(
+                &voice_step,
+                &mut bc_guard,
+                0.004,
+                nod,
+                &mut bc_streak,
+                0.7,
+                0.7,
+            );
+            assert_eq!(act, BargeInAction::None);
+            if suppressed {
+                suppressed_any = true;
+            }
+        }
+        assert!(suppressed_any);
+    }
+
+    #[test]
+    fn silent_thinking_turn_is_not_actively_speaking_and_false_barge_in_unmutes_cleanly() {
+        let shutdown = CancellationToken::new();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let mut active_playback = None;
+        let (active, _note_tx) = spawn_outbound_turn(
+            &shutdown,
+            24_000,
+            String::new(),
+            false,
+            &out_tx,
+            &mut active_playback,
+        );
+        let outbound = out_rx.try_recv().unwrap();
+        active_playback = Some(active);
+
+        // While waiting on agent tool calls (before real speech PCM), reply is active
+        // (keeps wake window paused) but NOT actively speaking (barge-in gate stays off).
+        assert!(is_bot_reply_active(&active_playback));
+        assert!(!is_bot_audio_actively_speaking(&active_playback));
+
+        // Muting during barge-in capture and discarding on false alarm restores 100% volume
+        // without cancelling the underlying reply turn.
+        let mut dialog = DialogState::new(&ListeningConfig::default(), None, false);
+        dialog.barge_in_muted = true;
+        if let Some(p) = active_playback.as_ref() {
+            p.telemetry.set_volume(0.0);
+            let _ = p.volume_tx.send(0.0);
+        }
+        assert_eq!(*outbound.volume_rx.borrow(), 0.0);
+
+        restore_barge_in_mute_if_active(&mut dialog, &active_playback, false);
+        assert!(!dialog.barge_in_muted);
+        assert_eq!(*outbound.volume_rx.borrow(), 1.0);
+        assert!(!outbound.cancel.is_cancelled());
+        assert!(is_bot_reply_active(&active_playback));
+    }
+
+    struct StubTurnBackend {
+        events_tx: tokio::sync::broadcast::Sender<ConversationEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl ConversationBackend for StubTurnBackend {
+        async fn connect(&self) -> Result<()> {
+            Ok(())
+        }
+        fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<ConversationEvent> {
+            self.events_tx.subscribe()
+        }
+        async fn send_turn(&self, _text: &str, _opts: TurnOptions) -> Result<u64> {
+            let tx = self.events_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(ConversationEvent::TextDelta {
+                    turn_gen: 1,
+                    phase: "final_answer".to_string(),
+                    chunk: "All 119 tests passed and the release is ready.".to_string(),
+                    done: true,
+                });
+                let _ = tx.send(ConversationEvent::TurnComplete {
+                    turn_gen: 1,
+                    full_text: "All 119 tests passed and the release is ready.".to_string(),
+                });
+            });
+            Ok(1)
+        }
+        async fn interrupt(&self, _reason: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_approval(&self, _t: &str, _r: &str, _d: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn status_summary(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn disconnect(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_complete_posts_companion_notice_even_if_tts_cancelled_before_drain() {
+        // Loopback TTS endpoint that accepts the HTTP request and stalls until cancelled,
+        // simulating a slow TTS drain interrupted mid-playout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _stall_tts = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let tts = Arc::new(LiveTts::Cloud(CloudTtsClient::new(
+            "openai".to_string(),
+            None,
+            None,
+            Some(format!("http://{addr}/tts")),
+            Some("test-key".to_string()),
+            None,
+        )));
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let backend: Arc<dyn ConversationBackend> = Arc::new(StubTurnBackend { events_tx });
+        let cancel = CancellationToken::new();
+        let (pipe_writer, _pipe_reader, _tel) = PipeMediaSource::pair(24_000, cancel.clone());
+        let (note_tx, note_rx) = tokio::sync::oneshot::channel();
+        let (bot_reply_tx, mut bot_reply_rx) = mpsc::unbounded_channel();
+
+        let worker_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            run_approved_turn_worker(
+                "What's the status?".to_string(),
+                SpeakerVerdict::VerifiedOwner,
+                true,
+                None,
+                Vec::new(),
+                false,
+                ApprovalPolicy::NotifyOnly,
+                AckPolicy::None,
+                false,
+                1,
+                tts,
+                backend,
+                pipe_writer,
+                note_tx,
+                bot_reply_tx,
+                worker_cancel,
+            )
+            .await;
+        });
+
+        // Companion notice must arrive immediately on TurnComplete even while TTS is still stalled.
+        let notice = tokio::time::timeout(Duration::from_secs(2), note_rx)
+            .await
+            .expect("companion notice timed out waiting for TTS drain")
+            .expect("note_tx dropped")
+            .expect("expected Some(CompanionNotice::Status)");
+        match notice {
+            CompanionNotice::Status { title, body } => {
+                assert_eq!(title, "PACE reply");
+                assert_eq!(body, "All 119 tests passed and the release is ready.");
+            }
+            other => panic!("unexpected companion notice: {other:?}"),
+        }
+        assert_eq!(
+            bot_reply_rx.try_recv().unwrap(),
+            "All 119 tests passed and the release is ready."
+        );
+
+        // Cancelling TTS mid-drain now completes cleanly without losing the posted notice.
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("worker did not exit after cancel")
+            .unwrap();
+    }
+
+    struct StubLocalStt {
+        transcript: String,
+    }
+
+    impl LocalSttEngine for StubLocalStt {
+        fn actual_device(&self) -> &str {
+            "cpu"
+        }
+        fn engine_name(&self) -> &str {
+            "stub"
+        }
+        fn transcribe(&mut self, _pcm16: &[i16], _hotwords: &[String]) -> Result<(String, f64)> {
+            Ok((self.transcript.clone(), 5.0))
+        }
+    }
+
+    struct DelayedTurnBackend {
+        events_tx: tokio::sync::broadcast::Sender<ConversationEvent>,
+        delay_ms: u64,
+        reply: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ConversationBackend for DelayedTurnBackend {
+        async fn connect(&self) -> Result<()> {
+            Ok(())
+        }
+        fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<ConversationEvent> {
+            self.events_tx.subscribe()
+        }
+        async fn send_turn(&self, _text: &str, _opts: TurnOptions) -> Result<u64> {
+            let tx = self.events_tx.clone();
+            let delay = self.delay_ms;
+            let reply = self.reply.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let _ = tx.send(ConversationEvent::TextDelta {
+                    turn_gen: 1,
+                    phase: "final_answer".to_string(),
+                    chunk: reply.clone(),
+                    done: true,
+                });
+                let _ = tx.send(ConversationEvent::TurnComplete {
+                    turn_gen: 1,
+                    full_text: reply,
+                });
+            });
+            Ok(1)
+        }
+        async fn interrupt(&self, _reason: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn respond_approval(&self, _t: &str, _r: &str, _d: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn status_summary(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn disconnect(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn build_pcm16_wav_24k(samples_i16: &[i16]) -> Vec<u8> {
+        let data_len = (samples_i16.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&24_000u32.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples_i16 {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        wav
+    }
+
+    #[tokio::test]
+    async fn real_pipeline_survives_earcon_echo_and_short_blip_when_models_env_set() {
+        let Ok(models_dir) = std::env::var("PACE_REAL_MODELS_DIR") else {
+            return;
+        };
+        let models_dir = std::path::Path::new(&models_dir);
+        let ort_dylib = models_dir
+            .parent()
+            .unwrap_or(models_dir)
+            .join("lib")
+            .join(crate::speech::ort_dylib_filename());
+        crate::speech::init_ort(&ort_dylib, "cpu").unwrap();
+
+        let vad = SileroVad::load(&crate::assets::resolve_silero_vad_path(models_dir)).unwrap();
+        let turn =
+            SmartTurnDetector::load(&models_dir.join("smart-turn-v3.2-cpu.onnx"), 240, 600, 800)
+                .unwrap();
+        let backchannel =
+            Some(BackchannelDetector::load(&models_dir.join("backchannel-fp32.onnx")).unwrap());
+
+        // Loopback TTS server returning 1.0 s of 24 kHz WAV speech.
+        let tts_samples: Vec<i16> = (0..24_000)
+            .map(|i| ((i as f32 * 0.08).sin() * 6000.0) as i16)
+            .collect();
+        let wav_bytes = build_pcm16_wav_24k(&tts_samples);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tts_server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_bytes.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&wav_bytes).await;
+            }
+        });
+
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let expected_reply = "All 119 tests passed and the release is ready.".to_string();
+        let backend: Arc<dyn ConversationBackend> = Arc::new(DelayedTurnBackend {
+            events_tx,
+            delay_ms: 600,
+            reply: expected_reply.clone(),
+        });
+        let stt = Arc::new(Mutex::new(LiveStt::Local(Box::new(StubLocalStt {
+            transcript: "Hey PACE, check the release status.".to_string(),
+        }))));
+        let tts = Arc::new(LiveTts::Cloud(CloudTtsClient::new(
+            "openai".to_string(),
+            None,
+            None,
+            Some(format!("http://{addr}/tts")),
+            Some("test-key".to_string()),
+            None,
+        )));
+
+        let mut listening = ListeningConfig {
+            mode: ListeningMode::OpenFiltered,
+            ..Default::default()
+        };
+        listening.backchannel.enabled = true;
+        let ddsd = Arc::new(DdsdGate::new(listening.ddsd.clone(), None, None));
+
+        let deps = VoicePipelineDeps {
+            backend,
+            vad,
+            turn,
+            stt,
+            tts,
+            approval_policy: ApprovalPolicy::NotifyOnly,
+            ack_policy: AckPolicy::Earcon,
+            probe_ms: 240,
+            fast_commit_ms: 600,
+            walking_hold_ms: 800,
+            hotwords_enabled: false,
+            verbose: false,
+            listening,
+            speaker_verifier: None,
+            voiceprint: None,
+            voiceprint_path: std::env::temp_dir().join("pace-unused-vp.json"),
+            backchannel,
+            kws: None,
+            ddsd,
+        };
+
+        let shutdown = CancellationToken::new();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_cs_tx, cs_rx) = mpsc::unbounded_channel();
+        let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let pipe_task = tokio::spawn(run_voice_pipeline(
+            deps,
+            shutdown.clone(),
+            in_rx,
+            cs_rx,
+            ctrl_rx,
+            out_tx,
+        ));
+
+        // 1. Feed a real multi-harmonic speech-like utterance (640 ms) + trailing silence so VAD commits.
+        let mut speech_utt = Vec::with_capacity(16_000);
+        for i in 0..10_240 {
+            let t = i as f32 / 16_000.0;
+            let f0 = 150.0 + 30.0 * (2.0 * std::f32::consts::PI * 3.0 * t).sin();
+            let s = 0.25 * (2.0 * std::f32::consts::PI * f0 * t).sin()
+                + 0.20 * (2.0 * std::f32::consts::PI * 2.0 * f0 * t).sin()
+                + 0.15 * (2.0 * std::f32::consts::PI * 3.0 * f0 * t).sin()
+                + 0.10 * (2.0 * std::f32::consts::PI * 5.0 * f0 * t).sin();
+            speech_utt.push((s * 24_000.0).clamp(-32_767.0, 32_767.0) as i16);
+        }
+        for chunk in speech_utt.chunks(320) {
+            in_tx.send(IngressAudio::live(chunk.to_vec())).unwrap();
+        }
+        for _ in 0..80 {
+            in_tx
+                .send(IngressAudio::synthetic_silence(vec![0i16; 320]))
+                .unwrap();
+        }
+
+        // Wait for the OutboundTurn spawned when the user's utterance is approved.
+        let mut outbound = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("timed out waiting for outbound turn")
+            .expect("out_rx closed");
+
+        // Drain pipe_reader in background just like Songbird does so earcon & TTS telemetry advance.
+        let reader_task = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut total_bytes = 0usize;
+            let mut buf = [0u8; 1920];
+            loop {
+                match outbound.pipe_reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf[..n].iter().any(|&b| b != 0) {
+                            total_bytes += n;
+                        }
+                    }
+                }
+            }
+            total_bytes
+        });
+
+        // 2. At t=420 ms (right after warm earcon plays during silent tool-call wait), inject
+        //    an acoustic echo of the 90 ms warm marimba earcon + a 64 ms pure-tone blip.
+        tokio::time::sleep(Duration::from_millis(420)).await;
+        let earcon_echo: Vec<i16> = (0..1440)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let s = (2.0 * std::f32::consts::PI * 523.25 * t).sin() * 0.5
+                    + (2.0 * std::f32::consts::PI * 783.99 * t).sin() * 0.25;
+                (s * 18_000.0) as i16
+            })
+            .collect();
+        for chunk in earcon_echo.chunks(320) {
+            in_tx.send(IngressAudio::live(chunk.to_vec())).unwrap();
+        }
+        for _ in 0..40 {
+            in_tx
+                .send(IngressAudio::synthetic_silence(vec![0i16; 320]))
+                .unwrap();
+        }
+
+        // 3. Observable result: companion notice MUST arrive intact, turn MUST NOT be cancelled,
+        //    and non-zero synthesized speech bytes MUST drain through the pipe!
+        let notice = tokio::time::timeout(Duration::from_secs(5), outbound.companion_note_rx)
+            .await
+            .expect("timed out waiting for companion notice")
+            .expect("note_tx dropped")
+            .expect("companion notice was dropped (None)");
+        match notice {
+            CompanionNotice::Status { title, body } => {
+                assert_eq!(title, "PACE reply");
+                assert_eq!(body, expected_reply);
+            }
+            other => panic!("unexpected notice: {other:?}"),
+        }
+        assert!(
+            !outbound.cancel.is_cancelled(),
+            "outbound turn must not be cancelled by earcon echo during thinking wait"
+        );
+        let non_zero_bytes = tokio::time::timeout(Duration::from_secs(5), reader_task)
+            .await
+            .expect("timed out draining pipe")
+            .unwrap();
+        assert!(
+            non_zero_bytes >= 24_000 * 4,
+            "expected full 1.0 s of f32le TTS audio (96000 bytes), got {non_zero_bytes}"
+        );
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), pipe_task).await;
+        let _ = tts_server.await;
     }
 }
