@@ -587,9 +587,7 @@ fn is_bot_reply_active(active_playback: &Option<ActivePlayback>) -> bool {
 /// is actively playing out or within its 220 ms acoustic echo tail.
 fn is_bot_audio_actively_speaking(active_playback: &Option<ActivePlayback>) -> bool {
     active_playback.as_ref().is_some_and(|p| {
-        !p.is_earcon
-            && !p.cancel.is_cancelled()
-            && p.telemetry.in_speech_playback_or_echo_tail(220)
+        !p.is_earcon && !p.cancel.is_cancelled() && p.telemetry.in_speech_playback_or_echo_tail(220)
     })
 }
 
@@ -2802,34 +2800,76 @@ mod tests {
         let mut streak = 0u8;
         let chime_step = make_vad_step(0.95, 0.08, 22.0, 0.10, 0.84, false);
         for _ in 0..12 {
-            let (act, _) =
-                evaluate_barge_in_step(&chime_step, &mut guard, 0.004, strong_ft, &mut streak, 0.7, 0.7);
+            let (act, _) = evaluate_barge_in_step(
+                &chime_step,
+                &mut guard,
+                0.004,
+                strong_ft,
+                &mut streak,
+                0.7,
+                0.7,
+            );
             assert_eq!(act, BargeInAction::None);
         }
         assert_eq!(streak, 0);
 
         // 2. DTX zero frame with stale floor_take verdict must never trigger barge-in.
         let dtx_step = make_vad_step(0.0, 0.0, -60.0, 1.0, 0.0, true);
-        let (dtx_act, _) =
-            evaluate_barge_in_step(&dtx_step, &mut guard, 0.004, strong_ft, &mut streak, 0.7, 0.7);
+        let (dtx_act, _) = evaluate_barge_in_step(
+            &dtx_step,
+            &mut guard,
+            0.004,
+            strong_ft,
+            &mut streak,
+            0.7,
+            0.7,
+        );
         assert_eq!(dtx_act, BargeInAction::None);
 
         // 3. Brief 96 ms burst (3 steps) ducks on step 2, never hard-stops, then restores 100% on silence.
         let voice_step = make_vad_step(0.90, 0.06, 20.0, 0.15, 0.35, false);
         let silent_step = make_vad_step(0.05, 0.002, 0.0, 0.80, 0.20, false);
-        let (a1, _) =
-            evaluate_barge_in_step(&voice_step, &mut guard, 0.004, strong_ft, &mut streak, 0.7, 0.7);
+        let (a1, _) = evaluate_barge_in_step(
+            &voice_step,
+            &mut guard,
+            0.004,
+            strong_ft,
+            &mut streak,
+            0.7,
+            0.7,
+        );
         assert_eq!(a1, BargeInAction::None);
-        let (a2, _) =
-            evaluate_barge_in_step(&voice_step, &mut guard, 0.004, strong_ft, &mut streak, 0.7, 0.7);
+        let (a2, _) = evaluate_barge_in_step(
+            &voice_step,
+            &mut guard,
+            0.004,
+            strong_ft,
+            &mut streak,
+            0.7,
+            0.7,
+        );
         assert_eq!(a2, BargeInAction::Duck { volume_pct: 12 });
-        let (a3, _) =
-            evaluate_barge_in_step(&voice_step, &mut guard, 0.004, strong_ft, &mut streak, 0.7, 0.7);
+        let (a3, _) = evaluate_barge_in_step(
+            &voice_step,
+            &mut guard,
+            0.004,
+            strong_ft,
+            &mut streak,
+            0.7,
+            0.7,
+        );
         assert_eq!(a3, BargeInAction::None);
         let mut resumed = false;
         for _ in 0..25 {
-            let (act, _) =
-                evaluate_barge_in_step(&silent_step, &mut guard, 0.004, None, &mut streak, 0.7, 0.7);
+            let (act, _) = evaluate_barge_in_step(
+                &silent_step,
+                &mut guard,
+                0.004,
+                None,
+                &mut streak,
+                0.7,
+                0.7,
+            );
             if act == BargeInAction::ResumeFullVolume {
                 resumed = true;
             }
@@ -2841,8 +2881,15 @@ mod tests {
         let mut saw_duck = false;
         let mut saw_stop = false;
         for _ in 0..4 {
-            let (act, _) =
-                evaluate_barge_in_step(&voice_step, &mut guard, 0.004, strong_ft, &mut streak, 0.7, 0.7);
+            let (act, _) = evaluate_barge_in_step(
+                &voice_step,
+                &mut guard,
+                0.004,
+                strong_ft,
+                &mut streak,
+                0.7,
+                0.7,
+            );
             if act == (BargeInAction::Duck { volume_pct: 12 }) {
                 saw_duck = true;
             }
@@ -2864,8 +2911,15 @@ mod tests {
         });
         let mut suppressed_any = false;
         for _ in 0..10 {
-            let (act, suppressed) =
-                evaluate_barge_in_step(&voice_step, &mut bc_guard, 0.004, nod, &mut bc_streak, 0.7, 0.7);
+            let (act, suppressed) = evaluate_barge_in_step(
+                &voice_step,
+                &mut bc_guard,
+                0.004,
+                nod,
+                &mut bc_streak,
+                0.7,
+                0.7,
+            );
             assert_eq!(act, BargeInAction::None);
             if suppressed {
                 suppressed_any = true;
@@ -3128,16 +3182,11 @@ mod tests {
         crate::speech::init_ort(&ort_dylib, "cpu").unwrap();
 
         let vad = SileroVad::load(&crate::assets::resolve_silero_vad_path(models_dir)).unwrap();
-        let turn = SmartTurnDetector::load(
-            &models_dir.join("smart-turn-v3.2-cpu.onnx"),
-            240,
-            600,
-            800,
-        )
-        .unwrap();
-        let backchannel = Some(
-            BackchannelDetector::load(&models_dir.join("backchannel-fp32.onnx")).unwrap(),
-        );
+        let turn =
+            SmartTurnDetector::load(&models_dir.join("smart-turn-v3.2-cpu.onnx"), 240, 600, 800)
+                .unwrap();
+        let backchannel =
+            Some(BackchannelDetector::load(&models_dir.join("backchannel-fp32.onnx")).unwrap());
 
         // Loopback TTS server returning 1.0 s of 24 kHz WAV speech.
         let tts_samples: Vec<i16> = (0..24_000)

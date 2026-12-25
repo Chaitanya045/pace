@@ -844,8 +844,8 @@ impl DdsdGate {
         let t0 = Instant::now();
         let total_ms = self.cfg.timeout_ms.max(50);
         let deadline = t0 + Duration::from_millis(total_ms);
-        let has_fallback = !self.cfg.fallback_model.trim().is_empty()
-            && self.cfg.fallback_model != self.cfg.model;
+        let has_fallback =
+            !self.cfg.fallback_model.trim().is_empty() && self.cfg.fallback_model != self.cfg.model;
         // Reserve ~1/3 of the budget for `fallback_model` when `total_ms >= 350` so a slow
         // primary provider does not starve fallback into `llm_timeout_fail_closed`.
         let primary_deadline = if has_fallback && total_ms >= 350 {
@@ -861,7 +861,11 @@ impl DdsdGate {
 
         let final_res = match primary_res {
             Ok(ok) => Ok(ok),
-            Err(err @ (LlmCallError::Timeout | LlmCallError::HttpStatus(_) | LlmCallError::Transport)) => {
+            Err(
+                err @ (LlmCallError::Timeout
+                | LlmCallError::HttpStatus(_)
+                | LlmCallError::Transport),
+            ) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if has_fallback && remaining > Duration::from_millis(150) {
                     self.call_openrouter_model(
