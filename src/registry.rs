@@ -192,6 +192,8 @@ impl SessionRegistry {
         }
 
         for fixed in [
+            "PACE",
+            "UI",
             "worktree",
             "thread",
             "threads",
@@ -951,8 +953,11 @@ mod tests {
         assert!(!list_summary.contains("in No project"));
         assert!(list_summary.contains("Auth Refresh in web-app is completed"));
 
-        // 8. vocabulary_terms skips "No project".
-        assert!(!reg.vocabulary_terms(32).iter().any(|t| t == "No project"));
+        // 8. vocabulary_terms skips "No project" and includes PACE + UI hotwords.
+        let vocab = reg.vocabulary_terms(32);
+        assert!(!vocab.iter().any(|t| t == "No project"));
+        assert!(vocab.iter().any(|t| t == "PACE"));
+        assert!(vocab.iter().any(|t| t == "UI"));
 
         // 9. UUID project fallback strips cleanly.
         assert_eq!(
