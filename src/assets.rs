@@ -208,16 +208,16 @@ pub fn assets_for_mode(stt_mode: &str, stt_provider: &str, tts_mode: &str) -> Ve
             },
             AssetSpec {
                 id: "pocket-tts-voice-michael",
-                url: "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/embeddings_v3/michael.safetensors",
-                sha256: Some("7bc77e645e7a530484844454de003fc434c9f2dca08e88ba4bcae1e5f52b1653"),
+                url: "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages/english_2026-10_wer_rl/embeddings/michael.safetensors",
+                sha256: Some("20d3b5fc0ed11e35ac5e5bda0bfcf9f0881a2a8f1a16387165acc10494d87612"),
                 dest_rel: "models/pocket-tts/voices/michael.safetensors",
                 archive_member_suffix: None,
                 executable: false,
             },
             AssetSpec {
                 id: "pocket-tts-voice-eve",
-                url: "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/embeddings_v3/eve.safetensors",
-                sha256: Some("2a0501e2a90c56cb83fc5ac20796dab9d5f6189ed2f98d5cb7aa7f55047c76bf"),
+                url: "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages/english_2026-10_wer_rl/embeddings/eve.safetensors",
+                sha256: Some("27f7bec5353e802a6530131418d8dd9bbaf4b512bdbee901d75fd2e8d5741e77"),
                 dest_rel: "models/pocket-tts/voices/eve.safetensors",
                 archive_member_suffix: None,
                 executable: false,
@@ -1123,5 +1123,31 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pocket_voice_assets_match_wer_rl_checkpoint() {
+        let assets = assets_for_mode("cloud", "openrouter", "local");
+        for id in ["pocket-tts-voice-michael", "pocket-tts-voice-eve"] {
+            let spec = assets
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("missing asset {id}"));
+            assert!(
+                spec.url
+                    .contains("/languages/english_2026-10_wer_rl/embeddings/"),
+                "{id} must point to english_2026-10_wer_rl embeddings, got {}",
+                spec.url
+            );
+            assert!(
+                !spec.url.contains("/embeddings_v3/"),
+                "{id} must not point to embeddings_v3, got {}",
+                spec.url
+            );
+            assert!(
+                spec.sha256.is_some_and(|h| h.len() == 64),
+                "{id} must pin a SHA-256 checksum"
+            );
+        }
     }
 }
