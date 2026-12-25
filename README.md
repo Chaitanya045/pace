@@ -99,7 +99,7 @@ Set `coordinator.harness` in config (or pass `--harness <name> --workspace <dir>
 
 ## Intentional-voice listening modes and enrollment
 
-PACE v0.5 filters bystanders, ambient noise, backchannel nods (`mm-hmm`, `right`), and side conversations before cancelling playback or touching your coding agent:
+PACE filters bystanders, ambient noise, backchannel nods (`mm-hmm`, `right`), and side conversations before cancelling playback or touching your coding agent:
 
 - `voiceprint-smart` (recommended with OpenRouter): Uses your locally enrolled 3D-Speaker CAM++ voiceprint (`~/.config/pace/voiceprint.json`, `0600`) to drop bystanders before STT (`0` STT calls) and runs the pre-dispatch DDSD fast-path + OpenRouter ZDR micro-gate to drop owner side-talk, TV/podcast narration, and prompt injections. Gracefully degrades to `wake-window` (or `open-filtered`) until you enroll.
 - `wake-window` (recommended for 100% local offline): Runs local streaming Zipformer2 KWS (`Hey PACE`, `Okay PACE`, `Stop listening`) while in standby and opens a 20 s active conversation window (30 s for pending approvals) after each reply finishes.
@@ -187,7 +187,7 @@ The offline T3 Code v2 and speech simulator lives in `tests/harness/` (`sim_serv
 
 ## Releases and verification
 
-Pushing a semver tag matching `Cargo.toml` (for example `git tag v0.4.0 && git push origin v0.4.0`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite, builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries, smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
+Pushing a semver tag matching `Cargo.toml` (for example `git tag v0.0.1 && git push origin v0.0.1`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite, builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries, smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
 
 Verify downloaded release archives before extracting:
 

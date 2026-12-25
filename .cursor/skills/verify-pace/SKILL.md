@@ -1,11 +1,11 @@
 ---
 name: verify-pace
-description: "Verify PACE v0.5.0 (pace-voice / pace CLI) end to end: launch the isolated T3 Code v2 simulator, run read-only doctor checks, drive setup, enroll, install-skill, init, Discord Voice DAVE guards, SIP loopback, multi-harness backend checks, coordinator thread binding, approval hydration and policies, intentional-voice gating (S6), and local/hybrid/cloud/T3 audio.cpp speech modes, capture proof artifacts, and tear down cleanly. Use when modifying PACE CLI, setup, skills, assets, speech pipelines, intentional-voice gating, enrollment, approval rules, coordinator or CLI harness backends, Discord voice, or SIP transport."
+description: "Verify PACE v0.0.1 (pace-voice / pace CLI) end to end: launch the isolated T3 Code v2 simulator, run read-only doctor checks, drive setup, enroll, install-skill, init, Discord Voice DAVE guards, SIP loopback, multi-harness backend checks, coordinator thread binding, approval hydration and policies, intentional-voice gating (S6), and local/hybrid/cloud/T3 audio.cpp speech modes, capture proof artifacts, and tear down cleanly. Use when modifying PACE CLI, setup, skills, assets, speech pipelines, intentional-voice gating, enrollment, approval rules, coordinator or CLI harness backends, Discord voice, or SIP transport."
 ---
 
 # Verify PACE
 
-PACE is a single-binary Rust CLI and voice bridge (`pace`, built from crate `pace-voice` v0.5.0) that connects hands-free audio over Discord Voice DAVE E2EE (`songbird 0.6.1`, `davey`, and `serenity 0.12.5`, enabled by default) or embedded RFC 3261 SIP/RTP to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or a custom CLI coding agent, guided by the portable `pace-voice` Agent Skill and a four-stage intentional-voice gating pipeline. Primary user surfaces are `pace setup`, `pace enroll`, `pace install-skill`, `pace init`, `pace doctor`, `pace start`, `pace repl`, `pace sim`, and `pace sip-selftest`.
+PACE is a single-binary Rust CLI and voice bridge (`pace`, built from crate `pace-voice` v0.0.1) that connects hands-free audio over Discord Voice DAVE E2EE (`songbird 0.6.1`, `davey`, and `serenity 0.12.5`, enabled by default) or embedded RFC 3261 SIP/RTP to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or a custom CLI coding agent, guided by the portable `pace-voice` Agent Skill and a four-stage intentional-voice gating pipeline. Primary user surfaces are `pace setup`, `pace enroll`, `pace install-skill`, `pace init`, `pace doctor`, `pace start`, `pace repl`, `pace sim`, and `pace sip-selftest`.
 
 ## Launch
 
@@ -28,7 +28,7 @@ Run each verification with a unique `--run-id` and `--port`. Do not drive a simu
 
 ## Doctor
 
-Run the read-only health check first whenever starting a run or investigating a failure. It confirms the recorded simulator PID is alive, `/sim/state` answers, the release binary reports `0.5.0`, and `pace doctor --json` validates config, `listening` state, coordinator settings, secrets, and asset paths without modifying state or printing secret values. By default `control-pace.sh doctor` probes `http://127.0.0.1:<sim_port>` instead of live `:3773`.
+Run the read-only health check first whenever starting a run or investigating a failure. It confirms the recorded simulator PID is alive, `/sim/state` answers, the release binary reports `0.0.1`, and `pace doctor --json` validates config, `listening` state, coordinator settings, secrets, and asset paths without modifying state or printing secret values. By default `control-pace.sh doctor` probes `http://127.0.0.1:<sim_port>` instead of live `:3773`.
 
 ```sh
 .cursor/skills/verify-pace/scripts/control-pace.sh doctor --run-id dev1 --assets-dir "$PACE_ASSETS_DIR"

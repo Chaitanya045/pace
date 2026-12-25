@@ -1,6 +1,6 @@
 # PACE verification map
 
-This directory is the maintained source for verifying user-facing behavior of PACE v0.5.0. Read this index before driving the app, then open the matching feature file as the recipe.
+This directory is the maintained source for verifying user-facing behavior of PACE v0.0.1. Read this index before driving the app, then open the matching feature file as the recipe.
 
 ## Baseline preconditions
 
