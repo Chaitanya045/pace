@@ -26,11 +26,15 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Build pace host binary
+        run: cargo build --locked --bin pace
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Package crate (no-verify)
-        run: cargo package --locked --no-verify
+        run: cargo package -p pace-voice --locked --no-verify
+      - name: Check UniFFI Kotlin bindings
+        run: ./scripts/build-android-core.sh --check-kotlin-only --out-dir /tmp/pace-kotlin-check
       - name: Build release
         run: cargo build --locked --release
       - name: Run app transport selftest
@@ -52,5 +56,7 @@ jobs:
         run: brew install opus pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Build pace host binary
+        run: cargo build --locked --bin pace
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked

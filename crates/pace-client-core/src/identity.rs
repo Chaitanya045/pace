@@ -121,7 +121,7 @@ pub fn parse_pairing_uri(uri: &str) -> Result<ParsedPairingUri> {
             bail!("Pairing URI contains an empty query segment");
         }
         let Some((key, raw_val)) = pair.split_once('=') else {
-            bail!("Malformed pairing URI parameter '{pair}': missing '='");
+            bail!("Malformed pairing URI parameter: missing '='");
         };
         if raw_val.is_empty() {
             bail!("Pairing URI parameter '{key}' must not be empty");
