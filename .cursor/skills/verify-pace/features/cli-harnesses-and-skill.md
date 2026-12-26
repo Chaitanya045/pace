@@ -12,7 +12,7 @@ PACE routes `pace start` and `pace repl` through `build_conversation_backend` to
 ## How to get to it (user POV)
 
 - Run `pace install-skill [--harness <t3code|claude|codex|opencode|custom-cli>] [--dir <path>]` in a terminal.
-- Set `coordinator.harness`, `coordinator.workspace_dir`, `coordinator.model`, and optional `coordinator.command` and `coordinator.args` (required for `custom-cli`; also supported as binary/arg overrides for `claude`, `codex`, and `opencode`) in `pace.json`, or override via `--harness`, `--workspace`, and `--model` on `pace setup`, `pace start`, and `pace repl`.
+- Set `coordinator.harness`, `coordinator.workspace_dir`, `coordinator.model`, and optional `coordinator.command` (required for `custom-cli`; also supported as binary override for `claude`, `codex`, and `opencode`) and `coordinator.args` in `pace.json`, or override via `--harness`, `--workspace`, and `--model` on `pace setup`, `pace start`, and `pace repl`.
 - Run `pace doctor --config <file> --json` or `control-pace.sh doctor --run-id <id> --config <file>` to inspect `cli_binary`, `harness_ready`, `skill_installed`, and `t3_ws_probe.skipped`.
 - Run `pace repl --config <file>` to exercise `/status`, `/interrupt`, and multi-turn streaming directly against the configured CLI harness.
 
