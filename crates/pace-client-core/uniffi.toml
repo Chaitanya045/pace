@@ -1,0 +1,3 @@
+[crates.pace_client_core.bindings.kotlin]
+android = true
+java_8_compatible = true

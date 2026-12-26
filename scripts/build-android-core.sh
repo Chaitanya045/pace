@@ -70,7 +70,9 @@ generate_and_verify_kotlin() {
   echo "Generating UniFFI Kotlin bindings from: $library_path"
   cargo run --manifest-path "$REPO_ROOT/Cargo.toml" --locked \
     -p pace-client-core --features bindgen-cli --bin uniffi-bindgen -- \
-    generate --library "$library_path" --language kotlin --out-dir "$OUT_DIR"
+    generate --library "$library_path" --language kotlin \
+    --config "$REPO_ROOT/crates/pace-client-core/uniffi.toml" \
+    --out-dir "$OUT_DIR"
 
   local kt_files
   kt_files="$(find "$OUT_DIR" -type f -name '*.kt' -size +0c | sort)"
@@ -122,9 +124,42 @@ if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
   exit 1
 fi
 
+# Generate stable per-ABI CMake toolchain shims under target/ so CMake's try_compile,
+# libopus_sys (bundled-opus), and incremental rebuilds always receive the exact ABI and API level
+# matching minSdk = 26 without referencing deleted temp paths.
+TOOLCHAIN_DIR="$REPO_ROOT/target/android/cmake-toolchains"
+mkdir -p "$TOOLCHAIN_DIR"
+
+cat > "$TOOLCHAIN_DIR/arm64-v8a.cmake" <<EOF
+set(ANDROID_ABI "arm64-v8a" CACHE STRING "" FORCE)
+set(ANDROID_PLATFORM "android-26" CACHE STRING "" FORCE)
+include("${NDK_DIR}/build/cmake/android.toolchain.cmake")
+EOF
+
+cat > "$TOOLCHAIN_DIR/x86_64.cmake" <<EOF
+set(ANDROID_ABI "x86_64" CACHE STRING "" FORCE)
+set(ANDROID_PLATFORM "android-26" CACHE STRING "" FORCE)
+include("${NDK_DIR}/build/cmake/android.toolchain.cmake")
+EOF
+
+export ANDROID_NDK="$NDK_DIR"
+export ANDROID_NDK_ROOT="$NDK_DIR"
+export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$TOOLCHAIN_DIR/arm64-v8a.cmake"
+export CMAKE_TOOLCHAIN_FILE_x86_64_linux_android="$TOOLCHAIN_DIR/x86_64.cmake"
+if [[ -z "${CMAKE_GENERATOR:-}" ]]; then
+  if command -v ninja >/dev/null 2>&1; then
+    export CMAKE_GENERATOR="Ninja"
+  else
+    export CMAKE_GENERATOR="Unix Makefiles"
+    if [[ -z "${CMAKE_MAKE_PROGRAM:-}" ]] && command -v make >/dev/null 2>&1; then
+      export CMAKE_MAKE_PROGRAM="$(command -v make)"
+    fi
+  fi
+fi
+
 mkdir -p "$JNI_OUT_DIR"
 echo "Building Android native libraries (arm64-v8a, x86_64) into $JNI_OUT_DIR..."
-cargo ndk -t arm64-v8a -t x86_64 -o "$JNI_OUT_DIR" build \
+cargo ndk -P 26 -t arm64-v8a -t x86_64 -o "$JNI_OUT_DIR" build \
   --manifest-path "$REPO_ROOT/Cargo.toml" --locked --release \
   -p pace-client-core --features bundled-opus
 
@@ -132,5 +167,22 @@ ANDROID_CDYLIB="$JNI_OUT_DIR/arm64-v8a/libpace_client_core.so"
 if [[ ! -f "$ANDROID_CDYLIB" ]]; then
   ANDROID_CDYLIB="$JNI_OUT_DIR/x86_64/libpace_client_core.so"
 fi
+if [[ ! -f "$ANDROID_CDYLIB" ]]; then
+  echo "Error: expected compiled Android library under $JNI_OUT_DIR" >&2
+  exit 1
+fi
 
-generate_and_verify_kotlin "$ANDROID_CDYLIB"
+# Release profile strips `.symtab` which `uniffi-bindgen --library` scans, so build the
+# unstripped host cdylib from the exact same crate sources to emit Kotlin bindings.
+echo "Building unstripped host pace-client-core cdylib for UniFFI Kotlin metadata..."
+cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --locked -p pace-client-core --lib
+case "$(uname -s)" in
+  Darwin)
+    HOST_CDYLIB="$REPO_ROOT/target/debug/libpace_client_core.dylib"
+    ;;
+  *)
+    HOST_CDYLIB="$REPO_ROOT/target/debug/libpace_client_core.so"
+    ;;
+esac
+
+generate_and_verify_kotlin "$HOST_CDYLIB"

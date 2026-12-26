@@ -11,40 +11,43 @@ use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum PaceClientError {
-    #[error("invalid input: {message}")]
-    InvalidInput { message: String },
+    #[error("invalid input: {detail}")]
+    InvalidInput { detail: String },
     #[error("client is not connected")]
     NotConnected,
     #[error("device has been revoked by host")]
     Revoked,
-    #[error("pairing failed: {message}")]
-    PairingFailed { message: String },
-    #[error("authentication failed: {message}")]
-    AuthFailed { message: String },
+    #[error("pairing failed: {detail}")]
+    PairingFailed { detail: String },
+    #[error("authentication failed: {detail}")]
+    AuthFailed { detail: String },
     #[error("RPC request timed out after {timeout_ms} ms: {method}")]
     Timeout { method: String, timeout_ms: u64 },
-    #[error("RPC error ({code}): {message}")]
-    Rpc { code: String, message: String },
-    #[error("transport error: {message}")]
-    Transport { message: String },
-    #[error("audio error: {message}")]
-    Audio { message: String },
-    #[error("internal error: {message}")]
-    Internal { message: String },
+    #[error("RPC error ({code}): {detail}")]
+    Rpc { code: String, detail: String },
+    #[error("transport error: {detail}")]
+    Transport { detail: String },
+    #[error("audio error: {detail}")]
+    Audio { detail: String },
+    #[error("internal error: {detail}")]
+    Internal { detail: String },
 }
 
 impl From<ClientError> for PaceClientError {
     fn from(err: ClientError) -> Self {
         match err {
-            ClientError::InvalidInput(message) => Self::InvalidInput { message },
+            ClientError::InvalidInput(detail) => Self::InvalidInput { detail },
             ClientError::NotConnected => Self::NotConnected,
             ClientError::Revoked => Self::Revoked,
-            ClientError::PairingFailed(message) => Self::PairingFailed { message },
-            ClientError::AuthFailed(message) => Self::AuthFailed { message },
+            ClientError::PairingFailed(detail) => Self::PairingFailed { detail },
+            ClientError::AuthFailed(detail) => Self::AuthFailed { detail },
             ClientError::Timeout { method, timeout_ms } => Self::Timeout { method, timeout_ms },
-            ClientError::Rpc { code, message } => Self::Rpc { code, message },
-            ClientError::Transport(message) => Self::Transport { message },
-            ClientError::Audio(message) => Self::Audio { message },
+            ClientError::Rpc { code, message } => Self::Rpc {
+                code,
+                detail: message,
+            },
+            ClientError::Transport(detail) => Self::Transport { detail },
+            ClientError::Audio(detail) => Self::Audio { detail },
         }
     }
 }
@@ -263,7 +266,7 @@ fn wrap_listener(
 fn serialize_rpc_result(res: Result<Value, ClientError>) -> Result<String, PaceClientError> {
     let value = res.map_err(PaceClientError::from)?;
     serde_json::to_string(&value).map_err(|e| PaceClientError::Internal {
-        message: format!("Failed to serialize RPC response JSON: {e}"),
+        detail: format!("Failed to serialize RPC response JSON: {e}"),
     })
 }
 
@@ -276,7 +279,7 @@ fn looks_like_manual_code(token: &str) -> bool {
 #[uniffi::export]
 pub fn generate_client_secret_key() -> Result<String, PaceClientError> {
     let identity = ClientIdentity::generate().map_err(|e| PaceClientError::Internal {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     Ok(identity.secret_key_hex())
 }
@@ -285,7 +288,7 @@ pub fn generate_client_secret_key() -> Result<String, PaceClientError> {
 #[uniffi::export]
 pub fn parse_pairing_qr(uri: String) -> Result<PairingPreview, PaceClientError> {
     let parsed = ParsedPairingUri::parse(&uri).map_err(|e| PaceClientError::InvalidInput {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     Ok(PairingPreview {
         host_endpoint_id: parsed.endpoint_id.to_string(),
@@ -314,7 +317,7 @@ impl PaceClient {
     ) -> Result<Arc<Self>, PaceClientError> {
         let identity = ClientIdentity::from_secret_key_hex(&secret_key_hex).map_err(|_| {
             PaceClientError::InvalidInput {
-                message: "Invalid client secret key hex: expected 64 hex characters".to_string(),
+                detail: "Invalid client secret key hex: expected 64 hex characters".to_string(),
             }
         })?;
         let inner = PaceClientCore::new(identity, config.into(), wrap_listener(listener))
@@ -445,7 +448,7 @@ impl PaceClient {
     pub async fn apply_config_json(&self, patch_json: String) -> Result<String, PaceClientError> {
         let patch: Value =
             serde_json::from_str(&patch_json).map_err(|e| PaceClientError::InvalidInput {
-                message: format!("Invalid JSON in patch_json: {e}"),
+                detail: format!("Invalid JSON in patch_json: {e}"),
             })?;
         serialize_rpc_result(self.inner.apply_config(patch).await)
     }

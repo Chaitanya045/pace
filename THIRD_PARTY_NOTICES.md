@@ -42,6 +42,13 @@ PACE source code is licensed under MIT (`LICENSE`). Runtime binaries and model w
 - `rustfft` (6.4.1) is **MIT OR Apache-2.0** licensed.
 - `cliclack` (0.5.8), `indicatif` (0.18), `directories` (6.0), `sha2` (0.10), `flate2` (1.0), and `tar` (0.4) are **MIT** or **MIT OR Apache-2.0** licensed.
 
+## Android app dependencies and fonts
+
+- `IBM Plex Sans` (`ibm_plex_sans_{regular,medium,semibold}.ttf`) is **SIL OFL 1.1** licensed by IBM Corp.
+- `JetBrains Mono` (`jetbrains_mono_{regular,medium}.ttf`) is **SIL OFL 1.1** licensed by JetBrains.
+- `com.google.zxing:core` (3.5.3), AndroidX Jetpack Compose, CameraX, Lifecycle, Media, `kotlinx-serialization-json`, and `kotlinx-coroutines-android` are **Apache-2.0** licensed.
+- `net.java.dev.jna:jna` (5.15.0) is **Apache-2.0 OR LGPL-2.1-or-later** licensed (used under the Apache-2.0 option).
+
 ## GPL hygiene
 
 PACE has zero GPL-only, LGPL-only, or CC-BY-NC dependencies in `Cargo.toml` or `Cargo.lock`. It avoids `espeak-ng` and `phonemizer` completely by using Kyutai Pocket TTS v4.0.1, optional Gradium Phonon 31M Q8, or cloud studio TTS.

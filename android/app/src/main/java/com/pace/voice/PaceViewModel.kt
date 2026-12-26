@@ -1,0 +1,1993 @@
+package com.pace.voice
+
+import android.content.Context
+import android.os.Build
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.pace.voice.data.AcousticTapeState
+import com.pace.voice.data.ActiveConfigDto
+import com.pace.voice.data.AgentHarnessCatalogDto
+import com.pace.voice.data.AgentModelOptionDto
+import com.pace.voice.data.AndroidKeystoreVault
+import com.pace.voice.data.ApiKeyStatusDto
+import com.pace.voice.data.AppRoute
+import com.pace.voice.data.AssetDownloadState
+import com.pace.voice.data.AssetsEnsureResponseDto
+import com.pace.voice.data.AudioConfigDto
+import com.pace.voice.data.AudioRoute
+import com.pace.voice.data.ConfigApplyResponseDto
+import com.pace.voice.data.ConversationTurn
+import com.pace.voice.data.CoordinatorConfigDto
+import com.pace.voice.data.DdsdConfigDto
+import com.pace.voice.data.DdsdModelEntryDto
+import com.pace.voice.data.DevicesListResponseDto
+import com.pace.voice.data.EnrollmentUiState
+import com.pace.voice.data.GatewayAudioStats
+import com.pace.voice.data.GatewayConnectionState
+import com.pace.voice.data.GatewayEventListener
+import com.pace.voice.data.GatewayException
+import com.pace.voice.data.GatewayListeningMode
+import com.pace.voice.data.GatewayVoiceAction
+import com.pace.voice.data.HarnessStatusDto
+import com.pace.voice.data.HostSnapshotDto
+import com.pace.voice.data.KeysDeleteResponseDto
+import com.pace.voice.data.KeysSetResponseDto
+import com.pace.voice.data.ListeningConfigDto
+import com.pace.voice.data.ModelCategory
+import com.pace.voice.data.ModelsCatalogDto
+import com.pace.voice.data.PaceClientGateway
+import com.pace.voice.data.PaceJson
+import com.pace.voice.data.PaceUiState
+import com.pace.voice.data.PaceVault
+import com.pace.voice.data.PairedDeviceDto
+import com.pace.voice.data.RealPaceClientGateway
+import com.pace.voice.data.SheetTab
+import com.pace.voice.data.SpeechConfigDto
+import com.pace.voice.data.StoredPairedHost
+import com.pace.voice.data.SttConfigDto
+import com.pace.voice.data.SttModelEntryDto
+import com.pace.voice.data.TtsConfigDto
+import com.pace.voice.data.TtsModelEntryDto
+import com.pace.voice.data.TurnRole
+import com.pace.voice.data.VoicePhase
+import com.pace.voice.data.VoiceprintProfileDto
+import com.pace.voice.data.VoiceprintSummaryDto
+import com.pace.voice.data.WorkspaceEntryDto
+import com.pace.voice.data.WorkspacesBrowseResponseDto
+import com.pace.voice.data.parseManualOrQrInput
+import com.pace.voice.data.reduceConnectionState
+import com.pace.voice.data.reduceEventJson
+import com.pace.voice.data.reduceHostSnapshot
+import com.pace.voice.data.reduceModelsCatalog
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * Primary ViewModel coordinating [PaceVault], [PaceClientGateway], and [PaceUiState]
+ * across pairing, API key onboarding, live walk voice controls, model/workspace/audio
+ * configuration, voiceprint enrollment, paired device management, and debug preview fixtures.
+ */
+class PaceViewModel(
+    private val vault: PaceVault,
+    private val gatewayFactory: (secretKeyHex: String, listener: GatewayEventListener) -> PaceClientGateway,
+    private val secretKeyGenerator: () -> String,
+    private val deviceNameProvider: () -> String = { "Android" },
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val statsPollIntervalMs: Long = 1_000L,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(PaceUiState())
+    val uiState: StateFlow<PaceUiState> = _uiState.asStateFlow()
+
+    private val _isSheetOpen = MutableStateFlow(false)
+    val isSheetOpen: StateFlow<Boolean> = _isSheetOpen.asStateFlow()
+
+    private val _keyStatusFeedback = MutableStateFlow<Map<String, String>>(emptyMap())
+    val keyStatusFeedback: StateFlow<Map<String, String>> = _keyStatusFeedback.asStateFlow()
+
+    private val _savingProvider = MutableStateFlow<String?>(null)
+    val savingProvider: StateFlow<String?> = _savingProvider.asStateFlow()
+
+    private val _pairingError = MutableStateFlow<String?>(null)
+    val pairingError: StateFlow<String?> = _pairingError.asStateFlow()
+
+    private val _isPairing = MutableStateFlow(false)
+    val isPairing: StateFlow<Boolean> = _isPairing.asStateFlow()
+
+    private val _activeGateway = MutableStateFlow<PaceClientGateway?>(null)
+    val activeGateway: StateFlow<PaceClientGateway?> = _activeGateway.asStateFlow()
+
+    private val connectionMutex = Mutex()
+    private val gatewayGeneration = AtomicLong(0L)
+    private val cleared = AtomicBoolean(false)
+    private val pairingInProgress = AtomicBoolean(false)
+
+    private val gatewayRef = AtomicReference<PaceClientGateway?>(null)
+    private val gateway: PaceClientGateway?
+        get() = gatewayRef.get()
+
+    private var initialized = false
+    private var cachedSecretKeyHex: String? = null
+    private val statsPollJob = AtomicReference<Job?>(null)
+    private var phaseBeforeMute: VoicePhase? = null
+
+    // -----------------------------------------------------------------------
+    // Lifecycle, pairing, and connection management
+    // -----------------------------------------------------------------------
+
+    fun initialize() {
+        if (initialized) return
+        initialized = true
+        viewModelScope.launch {
+            connectionMutex.withLock {
+                val clientNs = withContext(ioDispatcher) { vault.loadClientNsActive() }
+                ensureSecretKeyLocked()
+                val savedHost = withContext(ioDispatcher) { vault.loadPairedHost() }
+
+                if (savedHost != null) {
+                    _uiState.update {
+                        it.copy(
+                            route = AppRoute.WALK,
+                            connectionState = GatewayConnectionState.CONNECTING,
+                            voicePhase = VoicePhase.CONNECTING,
+                            pairedHost = savedHost,
+                            hostName = savedHost.hostName,
+                            clientNsActive = clientNs,
+                            lastError = null,
+                        )
+                    }
+                    connectToHostLocked(savedHost, clientNs)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            route = AppRoute.PAIR,
+                            connectionState = GatewayConnectionState.DISCONNECTED,
+                            voicePhase = VoicePhase.DISCONNECTED,
+                            pairedHost = null,
+                            clientNsActive = clientNs,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun pairWithInput(rawUriOrHostId: String, manualCode: String? = null) {
+        if (cleared.get()) return
+        if (!pairingInProgress.compareAndSet(false, true)) return
+        _isPairing.value = true
+        _pairingError.value = null
+        _uiState.update { it.copy(lastError = null, isBusy = true) }
+
+        viewModelScope.launch {
+            try {
+                // Validate input format before acquiring the mutex or tearing down any gateway.
+                val normalizedUri = parseManualOrQrInput(rawUriOrHostId, manualCode)
+
+                connectionMutex.withLock {
+                    val gw = replaceGatewayLocked()
+                    try {
+                        withContext(ioDispatcher) { gw.parsePairingQr(normalizedUri) }
+
+                        _uiState.update {
+                            reduceConnectionState(it, GatewayConnectionState.PAIRING)
+                        }
+
+                        val deviceName = deviceNameProvider().trim().ifEmpty { "Android" }
+                        val pairedHost = withContext(ioDispatcher) {
+                            gw.pairWithQr(normalizedUri, deviceName)
+                        }
+                        val clientNs = withContext(ioDispatcher) {
+                            vault.savePairedHost(pairedHost)
+                            vault.loadClientNsActive()
+                        }
+
+                        _uiState.update {
+                            it.copy(
+                                pairedHost = pairedHost,
+                                hostName = pairedHost.hostName,
+                                clientNsActive = clientNs,
+                                connectionState = GatewayConnectionState.CONNECTING,
+                                voicePhase = VoicePhase.CONNECTING,
+                                lastError = null,
+                            )
+                        }
+
+                        withContext(ioDispatcher) { gw.connect(pairedHost, clientNs) }
+                        _uiState.update { reduceConnectionState(it, GatewayConnectionState.CONNECTED) }
+                        startStatsPollingIfConnected()
+
+                        syncHostAfterConnectLocked(gw, enforceSetupRouting = true)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        disconnectAndCloseGatewayLocked()
+                        throw e
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: IllegalArgumentException) {
+                _pairingError.value = e.message ?: "Invalid pairing code or URI."
+                _uiState.update { it.copy(isBusy = false) }
+            } catch (e: GatewayException.Revoked) {
+                stopStatsPolling()
+                _pairingError.value = e.message
+                _uiState.update {
+                    reduceConnectionState(it, GatewayConnectionState.REVOKED)
+                        .copy(lastError = e.message, isBusy = false)
+                }
+            } catch (e: GatewayException) {
+                stopStatsPolling()
+                _pairingError.value = e.message
+                _uiState.update {
+                    reduceConnectionState(it, GatewayConnectionState.DISCONNECTED)
+                        .copy(lastError = e.message, isBusy = false)
+                }
+            } catch (e: Exception) {
+                stopStatsPolling()
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Pairing failed."
+                _pairingError.value = msg
+                _uiState.update {
+                    reduceConnectionState(it, GatewayConnectionState.DISCONNECTED)
+                        .copy(lastError = msg, isBusy = false)
+                }
+            } finally {
+                pairingInProgress.set(false)
+                _isPairing.value = false
+                _uiState.update { it.copy(isBusy = false) }
+            }
+        }
+    }
+
+    fun reconnect() {
+        viewModelScope.launch {
+            connectionMutex.withLock {
+                val savedHost = withContext(ioDispatcher) { vault.loadPairedHost() }
+                    ?: _uiState.value.pairedHost
+                if (savedHost == null) {
+                    _uiState.update {
+                        it.copy(
+                            route = AppRoute.PAIR,
+                            connectionState = GatewayConnectionState.DISCONNECTED,
+                            voicePhase = VoicePhase.DISCONNECTED,
+                            lastError = "No paired host saved. Pair a host first.",
+                        )
+                    }
+                    return@withLock
+                }
+                val clientNs = withContext(ioDispatcher) { vault.loadClientNsActive() }
+                connectToHostLocked(savedHost, clientNs)
+            }
+        }
+    }
+
+    fun disconnect() {
+        viewModelScope.launch {
+            connectionMutex.withLock {
+                stopStatsPolling()
+                val gw = gateway
+                if (gw != null) {
+                    try {
+                        withContext(ioDispatcher) { gw.disconnect() }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        // Best-effort disconnect.
+                    }
+                }
+                _uiState.update {
+                    reduceConnectionState(it, GatewayConnectionState.DISCONNECTED)
+                        .copy(isBusy = false)
+                }
+            }
+        }
+    }
+
+    fun unpairAndReset() {
+        viewModelScope.launch {
+            connectionMutex.withLock {
+                disconnectAndCloseGatewayLocked()
+                val clientNs = withContext(ioDispatcher) {
+                    vault.clearPairedHost()
+                    vault.loadClientNsActive()
+                }
+                initialized = false
+                phaseBeforeMute = null
+                _isSheetOpen.value = false
+                _isPairing.value = false
+                _pairingError.value = null
+                _savingProvider.value = null
+                _keyStatusFeedback.value = emptyMap()
+                _uiState.value = PaceUiState(
+                    route = AppRoute.PAIR,
+                    clientNsActive = clientNs,
+                )
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Navigation & bottom sheet controls
+    // -----------------------------------------------------------------------
+
+    fun openRoute(route: AppRoute) {
+        _uiState.update { it.copy(route = route) }
+    }
+
+    fun openSheet(tab: SheetTab = SheetTab.AUDIO) {
+        _uiState.update { it.copy(activeSheetTab = tab) }
+        _isSheetOpen.value = true
+    }
+
+    fun closeSheet() {
+        _isSheetOpen.value = false
+    }
+
+    fun selectSheetTab(tab: SheetTab) {
+        _uiState.update { it.copy(activeSheetTab = tab) }
+    }
+
+    fun selectModelCategory(category: ModelCategory) {
+        _uiState.update { it.copy(activeModelCategory = category) }
+    }
+
+    // -----------------------------------------------------------------------
+    // Voice controls (optimistic UI + rollback on RPC error)
+    // -----------------------------------------------------------------------
+
+    fun toggleMute() {
+        val current = _uiState.value
+        val isMuted = current.voicePhase == VoicePhase.MUTED
+        val action = if (isMuted) GatewayVoiceAction.UNMUTE else GatewayVoiceAction.MUTE
+        val optimisticPhase = if (isMuted) {
+            phaseBeforeMute?.takeUnless {
+                it == VoicePhase.MUTED ||
+                    it == VoicePhase.DISCONNECTED ||
+                    it == VoicePhase.CONNECTING ||
+                    it == VoicePhase.REVOKED
+            } ?: VoicePhase.LISTENING
+        } else {
+            phaseBeforeMute = current.voicePhase
+            VoicePhase.MUTED
+        }
+        sendVoiceAction(
+            action = action,
+            optimisticPhase = optimisticPhase,
+            optimisticMuted = !isMuted,
+        )
+    }
+
+    fun toggleStandby() {
+        val current = _uiState.value
+        val enteringListen = current.voicePhase == VoicePhase.STANDBY
+        val action = if (enteringListen) GatewayVoiceAction.LISTEN else GatewayVoiceAction.STANDBY
+        val optimisticPhase = if (enteringListen) VoicePhase.LISTENING else VoicePhase.STANDBY
+        sendVoiceAction(
+            action = action,
+            optimisticPhase = optimisticPhase,
+            optimisticMuted = false,
+        )
+    }
+
+    fun bargeInStop() {
+        sendVoiceAction(
+            action = GatewayVoiceAction.BARGE_IN_STOP,
+            optimisticPhase = VoicePhase.LISTENING,
+            optimisticMuted = false,
+        )
+    }
+
+    fun handlePrimaryDockAction() {
+        when (_uiState.value.voicePhase) {
+            VoicePhase.SPEAKING -> bargeInStop()
+            VoicePhase.STANDBY -> sendVoiceAction(
+                action = GatewayVoiceAction.LISTEN,
+                optimisticPhase = VoicePhase.LISTENING,
+                optimisticMuted = false,
+            )
+            else -> sendVoiceAction(
+                action = GatewayVoiceAction.STANDBY,
+                optimisticPhase = VoicePhase.STANDBY,
+                optimisticMuted = false,
+            )
+        }
+    }
+
+    fun setListeningMode(mode: GatewayListeningMode) {
+        val gen = gatewayGeneration.get()
+        val previousMode = _uiState.value.listeningMode
+        _uiState.update { it.copy(listeningMode = mode.wireName, lastError = null) }
+
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = gateway
+            if (gw == null) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        listeningMode = previousMode,
+                        lastError = GatewayException.NotConnected().message,
+                    )
+                }
+                return@launch
+            }
+            try {
+                withContext(ioDispatcher) { gw.setListeningModeJson(mode) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        listeningMode = previousMode,
+                        lastError = e.message,
+                    )
+                }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        listeningMode = previousMode,
+                        lastError = e.message ?: "Failed to update listening mode.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun setNoiseSuppression(clientNsActive: Boolean) {
+        val gen = gatewayGeneration.get()
+        val previousNs = _uiState.value.clientNsActive
+        val previousConfig = _uiState.value.activeConfig
+        val desiredHostDenoiser = if (clientNsActive) "off" else "gtcrn"
+
+        _uiState.update { state ->
+            state.copy(
+                clientNsActive = clientNsActive,
+                activeConfig = state.activeConfig.copy(
+                    audio = state.activeConfig.audio.copy(hostDenoiser = desiredHostDenoiser),
+                ),
+                lastError = null,
+            )
+        }
+
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            try {
+                withContext(ioDispatcher) { vault.saveClientNsActive(clientNsActive) }
+                if (gatewayGeneration.get() != gen) return@launch
+                val gw = gateway ?: return@launch
+                withContext(ioDispatcher) { gw.setClientNsActive(clientNsActive) }
+                if (gatewayGeneration.get() != gen) return@launch
+
+                if (_uiState.value.isConnected) {
+                    val patchJson = buildJsonObject {
+                        put("host_denoiser", desiredHostDenoiser)
+                    }.toString()
+                    val respJson = withContext(ioDispatcher) { gw.applyConfigJson(patchJson) }
+                    if (gatewayGeneration.get() != gen) return@launch
+                    applyConfigResponse(respJson)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        clientNsActive = previousNs,
+                        activeConfig = previousConfig,
+                        lastError = e.message,
+                    )
+                }
+                runCatching {
+                    withContext(ioDispatcher) {
+                        if (gatewayGeneration.get() != gen) return@withContext
+                        vault.saveClientNsActive(previousNs)
+                        gateway?.setClientNsActive(previousNs)
+                    }
+                }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        clientNsActive = previousNs,
+                        activeConfig = previousConfig,
+                        lastError = e.message ?: "Failed to update noise suppression.",
+                    )
+                }
+                runCatching {
+                    withContext(ioDispatcher) {
+                        if (gatewayGeneration.get() != gen) return@withContext
+                        vault.saveClientNsActive(previousNs)
+                        gateway?.setClientNsActive(previousNs)
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // API keys (strictly write-only: raw key is NEVER persisted in UI state)
+    // -----------------------------------------------------------------------
+
+    fun saveApiKey(provider: String, apiKey: String, validate: Boolean = true) {
+        val cleanProvider = provider.trim().lowercase().ifEmpty { "auto" }
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            setProviderFeedback(cleanProvider, "Enter an API key first.")
+            return
+        }
+
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = gateway
+            if (gw == null) {
+                val msg = GatewayException.NotConnected().message
+                setProviderFeedback(cleanProvider, msg)
+                _uiState.update { it.copy(lastError = msg) }
+                return@launch
+            }
+
+            _savingProvider.value = cleanProvider
+            clearProviderFeedback(cleanProvider)
+
+            try {
+                val respJson = withContext(ioDispatcher) {
+                    gw.setApiKeyJson(cleanProvider, cleanKey, validate)
+                }
+                if (gatewayGeneration.get() != gen) return@launch
+                val resp = decodeJsonOrNull<KeysSetResponseDto>(respJson)
+                val resolvedProvider = resp?.provider?.trim()?.lowercase()?.ifEmpty { cleanProvider }
+                    ?: cleanProvider
+
+                if (resp != null) {
+                    updateKeyStatusFromSetResponse(resolvedProvider, resp)
+                }
+
+                val feedback = when {
+                    resp == null -> "Saved"
+                    resp.valid || resp.validationStatus.equals("verified", ignoreCase = true) ->
+                        "Saved and verified"
+                    resp.validationStatus.equals("saved_unverified", ignoreCase = true) || !validate ->
+                        "Saved"
+                    resp.validationStatus.isNotBlank() ->
+                        sanitizeMessageFromSecret(resp.validationStatus, cleanKey)
+                    else -> "Saved"
+                }
+                setProviderFeedback(cleanProvider, feedback)
+                if (resolvedProvider != cleanProvider) {
+                    setProviderFeedback(resolvedProvider, feedback)
+                }
+
+                // Refresh catalog (and snapshot metadata while preserving current route) so
+                // keyConfigured flags and setupPending stay authoritative.
+                refreshCatalogBestEffort(gw, refreshLive = false, expectedGen = gen)
+                refreshSnapshotPreservingRouteBestEffort(gw, expectedGen = gen)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                val safeMsg = sanitizeMessageFromSecret(e.message, cleanKey)
+                setProviderFeedback(cleanProvider, safeMsg)
+                _uiState.update { it.copy(lastError = safeMsg) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                val safeMsg = sanitizeMessageFromSecret(
+                    e.message ?: "Failed to save API key.",
+                    cleanKey,
+                )
+                setProviderFeedback(cleanProvider, safeMsg)
+                _uiState.update { it.copy(lastError = safeMsg) }
+            } finally {
+                if (gatewayGeneration.get() == gen && _savingProvider.value == cleanProvider) {
+                    _savingProvider.value = null
+                }
+            }
+        }
+    }
+
+    fun deleteApiKey(provider: String) {
+        val cleanProvider = provider.trim().lowercase()
+        if (cleanProvider.isEmpty()) return
+
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = gateway
+            if (gw == null) {
+                val msg = GatewayException.NotConnected().message
+                setProviderFeedback(cleanProvider, msg)
+                _uiState.update { it.copy(lastError = msg) }
+                return@launch
+            }
+
+            _savingProvider.value = cleanProvider
+            clearProviderFeedback(cleanProvider)
+
+            try {
+                val respJson = withContext(ioDispatcher) { gw.deleteApiKeyJson(cleanProvider) }
+                if (gatewayGeneration.get() != gen) return@launch
+                val resp = decodeJsonOrNull<KeysDeleteResponseDto>(respJson)
+                val resolvedProvider = resp?.provider?.trim()?.lowercase()?.ifEmpty { cleanProvider }
+                    ?: cleanProvider
+
+                _uiState.update { state ->
+                    val nextKeys = state.keys.map { existing ->
+                        if (existing.provider.equals(resolvedProvider, ignoreCase = true)) {
+                            existing.copy(
+                                configured = false,
+                                source = "none",
+                                maskedHint = null,
+                                validatedAtUnix = null,
+                            )
+                        } else {
+                            existing
+                        }
+                    }
+                    state.copy(keys = nextKeys, lastError = null)
+                }
+
+                setProviderFeedback(cleanProvider, "Removed")
+                refreshSnapshotPreservingRouteBestEffort(gw, expectedGen = gen)
+                refreshCatalogBestEffort(gw, refreshLive = false, expectedGen = gen)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                setProviderFeedback(cleanProvider, e.message)
+                _uiState.update { it.copy(lastError = e.message) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                val msg = e.message ?: "Failed to remove API key."
+                setProviderFeedback(cleanProvider, msg)
+                _uiState.update { it.copy(lastError = msg) }
+            } finally {
+                if (gatewayGeneration.get() == gen && _savingProvider.value == cleanProvider) {
+                    _savingProvider.value = null
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Models, harness, workspace, and assets
+    // -----------------------------------------------------------------------
+
+    fun refreshCatalog(refreshLive: Boolean = true) {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            _uiState.update { it.copy(isBusy = true, lastError = null) }
+            try {
+                val json = withContext(ioDispatcher) { gw.getModelsCatalogJson(refreshLive) }
+                if (gatewayGeneration.get() != gen) return@launch
+                val catalog = PaceJson.decodeFromString<ModelsCatalogDto>(json)
+                _uiState.update { reduceModelsCatalog(it, catalog).copy(isBusy = false) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message, isBusy = false) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        lastError = e.message ?: "Failed to refresh models catalog.",
+                        isBusy = false,
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectAgentModel(harnessId: String, modelId: String) {
+        val patchJson = buildJsonObject {
+            put(
+                "coordinator",
+                buildJsonObject {
+                    put("harness", harnessId.trim())
+                    put("model", modelId.trim())
+                },
+            )
+        }.toString()
+        applyConfigPatchAsync(patchJson)
+    }
+
+    fun selectSttModel(mode: String, provider: String, modelId: String?) {
+        val patchJson = buildJsonObject {
+            put(
+                "stt",
+                buildJsonObject {
+                    put("mode", mode.trim())
+                    put("provider", provider.trim())
+                    put("model", modelId?.trim()?.ifEmpty { null })
+                },
+            )
+        }.toString()
+        applyConfigPatchAsync(patchJson)
+    }
+
+    fun selectTtsModel(mode: String, provider: String, modelId: String?, voice: String?) {
+        val patchJson = buildJsonObject {
+            put(
+                "tts",
+                buildJsonObject {
+                    put("mode", mode.trim())
+                    put("provider", provider.trim())
+                    put("model", modelId?.trim()?.ifEmpty { null })
+                    put("voice", voice?.trim()?.ifEmpty { null })
+                },
+            )
+        }.toString()
+        applyConfigPatchAsync(patchJson)
+    }
+
+    fun browseWorkspaces(path: String? = null) {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            _uiState.update { it.copy(isBusy = true, lastError = null) }
+            try {
+                val json = withContext(ioDispatcher) { gw.browseWorkspacesJson(path) }
+                if (gatewayGeneration.get() != gen) return@launch
+                val response = PaceJson.decodeFromString<WorkspacesBrowseResponseDto>(json)
+                _uiState.update { it.copy(workspaceBrowser = response, isBusy = false) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message, isBusy = false) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        lastError = e.message ?: "Failed to browse workspaces.",
+                        isBusy = false,
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectWorkspace(path: String) {
+        val cleanPath = path.trim()
+        if (cleanPath.isEmpty()) return
+        val patchJson = buildJsonObject {
+            put(
+                "coordinator",
+                buildJsonObject {
+                    put("workspace_dir", cleanPath)
+                },
+            )
+        }.toString()
+        applyConfigPatchAsync(patchJson)
+    }
+
+    fun ensureAssets(assetIds: List<String>? = null) {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            _uiState.update { it.copy(lastError = null) }
+            try {
+                val json = withContext(ioDispatcher) { gw.ensureAssetsJson(assetIds) }
+                if (gatewayGeneration.get() != gen) return@launch
+                val resp = decodeJsonOrNull<AssetsEnsureResponseDto>(json)
+                if (resp != null) {
+                    _uiState.update { state ->
+                        val nextAssets = resp.assets ?: state.assets
+                        val nextDownload = when {
+                            resp.alreadyReady -> null
+                            !resp.jobId.isNullOrBlank() -> AssetDownloadState(
+                                jobId = resp.jobId,
+                                assetId = assetIds?.firstOrNull().orEmpty(),
+                                assetIndex = 0,
+                                assetCount = resp.missingCount.coerceAtLeast(1),
+                                stage = "queued",
+                                bytesDone = 0L,
+                                bytesTotal = null,
+                            )
+                            else -> state.assetDownload
+                        }
+                        state.copy(assets = nextAssets, assetDownload = nextDownload)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message ?: "Failed to download assets.") }
+            }
+        }
+    }
+
+    fun cancelAssets(jobId: String? = null) {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            val targetJobId = jobId ?: _uiState.value.assetDownload?.jobId
+            try {
+                withContext(ioDispatcher) { gw.cancelAssetsJson(targetJobId) }
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(assetDownload = null, lastError = null) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message ?: "Failed to cancel download.") }
+            }
+        }
+    }
+
+    fun finishSetupAndWalk() {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = gateway
+            if (gw == null) {
+                _uiState.update { it.copy(route = AppRoute.WALK) }
+                return@launch
+            }
+            _uiState.update { it.copy(isBusy = true, lastError = null) }
+            try {
+                val snapJson = withContext(ioDispatcher) { gw.getSnapshotJson() }
+                if (gatewayGeneration.get() != gen) return@launch
+                val snapshot = PaceJson.decodeFromString<HostSnapshotDto>(snapJson)
+                _uiState.update {
+                    reduceHostSnapshot(it, snapshot).copy(
+                        route = AppRoute.WALK,
+                        isBusy = false,
+                    )
+                }
+                if (!snapshot.setupPending) {
+                    withContext(ioDispatcher) { gw.setVoiceStateJson(GatewayVoiceAction.LISTEN) }
+                    if (gatewayGeneration.get() != gen) return@launch
+                    _uiState.update {
+                        it.copy(
+                            voicePhase = VoicePhase.LISTENING,
+                            muted = false,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        route = AppRoute.WALK,
+                        lastError = e.message,
+                        isBusy = false,
+                    )
+                }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        route = AppRoute.WALK,
+                        lastError = e.message ?: "Failed to start walking session.",
+                        isBusy = false,
+                    )
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Voiceprint enrollment & paired devices
+    // -----------------------------------------------------------------------
+
+    fun startEnrollment(profile: String? = null) {
+        val gen = gatewayGeneration.get()
+        val previousEnrollment = _uiState.value.enrollment
+        val previousPhase = _uiState.value.voicePhase
+        _uiState.update {
+            it.copy(
+                voicePhase = VoicePhase.ENROLLING,
+                enrollment = EnrollmentUiState(
+                    active = true,
+                    status = "starting",
+                    clipIndex = 0,
+                    targetClips = previousEnrollment.targetClips.coerceAtLeast(1),
+                    message = "Speak normally to enroll your voice.",
+                ),
+                lastError = null,
+            )
+        }
+
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = gateway
+            if (gw == null) {
+                _uiState.update {
+                    it.copy(
+                        voicePhase = previousPhase,
+                        enrollment = previousEnrollment,
+                        lastError = GatewayException.NotConnected().message,
+                    )
+                }
+                return@launch
+            }
+            try {
+                withContext(ioDispatcher) { gw.startEnrollmentJson(profile) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        voicePhase = previousPhase,
+                        enrollment = previousEnrollment,
+                        lastError = e.message,
+                    )
+                }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        voicePhase = previousPhase,
+                        enrollment = previousEnrollment,
+                        lastError = e.message ?: "Failed to start voiceprint enrollment.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelEnrollment() {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            try {
+                withContext(ioDispatcher) { gw.cancelEnrollmentJson() }
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { state ->
+                    val nextPhase = if (state.voicePhase == VoicePhase.ENROLLING) {
+                        if (state.muted) VoicePhase.MUTED else VoicePhase.STANDBY
+                    } else {
+                        state.voicePhase
+                    }
+                    state.copy(
+                        voicePhase = nextPhase,
+                        enrollment = state.enrollment.copy(
+                            active = false,
+                            status = "cancelled",
+                            message = null,
+                        ),
+                        lastError = null,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(lastError = e.message ?: "Failed to cancel enrollment.")
+                }
+            }
+        }
+    }
+
+    fun resetEnrollment(profile: String? = null) {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            try {
+                withContext(ioDispatcher) { gw.resetEnrollmentJson(profile) }
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { state ->
+                    val nextProfiles = if (profile.isNullOrBlank()) {
+                        emptyList()
+                    } else {
+                        state.voiceprint.profiles.filterNot { it.name == profile.trim() }
+                    }
+                    state.copy(
+                        voiceprint = state.voiceprint.copy(
+                            enrolled = nextProfiles.isNotEmpty(),
+                            profiles = nextProfiles,
+                        ),
+                        enrollment = EnrollmentUiState(),
+                        lastError = null,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(lastError = e.message ?: "Failed to reset voiceprint.")
+                }
+            }
+        }
+    }
+
+    fun refreshDevices() {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            try {
+                val json = withContext(ioDispatcher) { gw.listDevicesJson() }
+                if (gatewayGeneration.get() != gen) return@launch
+                val resp = PaceJson.decodeFromString<DevicesListResponseDto>(json)
+                _uiState.update { it.copy(devices = resp.devices, lastError = null) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(lastError = e.message ?: "Failed to load paired devices.")
+                }
+            }
+        }
+    }
+
+    fun revokeDevice(deviceId: String) {
+        val cleanId = deviceId.trim()
+        if (cleanId.isEmpty()) return
+
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            val stateBefore = _uiState.value
+            val revokingSelf = stateBefore.pairedHost?.deviceId == cleanId ||
+                stateBefore.devices.any { it.deviceId == cleanId && it.isCurrent }
+
+            try {
+                withContext(ioDispatcher) { gw.revokeDeviceJson(cleanId) }
+                if (gatewayGeneration.get() != gen) return@launch
+                if (revokingSelf) {
+                    handleSelfRevoked(cleanId, gw, expectedGen = gen)
+                } else {
+                    _uiState.update { state ->
+                        state.copy(
+                            devices = state.devices.filterNot { it.deviceId == cleanId },
+                            lastError = null,
+                        )
+                    }
+                    refreshDevicesBestEffort(gw, expectedGen = gen)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException.Revoked) {
+                if (gatewayGeneration.get() != gen) return@launch
+                handleSelfRevoked(cleanId, gw, expectedGen = gen, errorMessage = e.message)
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(lastError = e.message ?: "Failed to revoke device.")
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Audio bridge hooks & transient banners
+    // -----------------------------------------------------------------------
+
+    fun onAudioRouteChanged(route: AudioRoute) {
+        _uiState.update { it.copy(audioRoute = route) }
+    }
+
+    fun onAudioLevelDb(db: Float) {
+        _uiState.update { state ->
+            val effectiveDb = when (state.voicePhase) {
+                VoicePhase.LISTENING,
+                VoicePhase.ACTIVE,
+                VoicePhase.SPEAKING,
+                VoicePhase.ENROLLING,
+                -> db
+                else -> AcousticTapeState.MIN_DB
+            }
+            state.copy(acousticTape = state.acousticTape.pushSample(effectiveDb))
+        }
+    }
+
+    fun clearError() {
+        _pairingError.value = null
+        _uiState.update { it.copy(lastError = null) }
+    }
+
+    fun clearNotice() {
+        _uiState.update { it.copy(notice = null) }
+    }
+
+    // -----------------------------------------------------------------------
+    // Debug-only visual preview fixtures
+    // -----------------------------------------------------------------------
+
+    fun loadDebugPreviewState(screen: String) {
+        if (!BuildConfig.DEBUG) return
+
+        stopStatsPolling()
+        val now = clockMs()
+        val baseState = buildDebugWalkPreviewState(now)
+
+        when (screen.trim().lowercase()) {
+            "walk" -> {
+                _uiState.value = baseState.copy(route = AppRoute.WALK)
+                _isSheetOpen.value = false
+            }
+
+            "sheet" -> {
+                _uiState.value = baseState.copy(
+                    route = AppRoute.WALK,
+                    activeSheetTab = SheetTab.AUDIO,
+                    activeModelCategory = ModelCategory.AGENT,
+                )
+                _isSheetOpen.value = true
+            }
+
+            "settings" -> {
+                _uiState.value = baseState.copy(
+                    route = AppRoute.WALK,
+                    activeSheetTab = SheetTab.SETTINGS,
+                )
+                _isSheetOpen.value = true
+            }
+
+            "pair" -> {
+                _uiState.value = PaceUiState(
+                    route = AppRoute.PAIR,
+                    connectionState = GatewayConnectionState.DISCONNECTED,
+                    voicePhase = VoicePhase.DISCONNECTED,
+                )
+                _isSheetOpen.value = false
+                _pairingError.value = null
+            }
+
+            "keys" -> {
+                _uiState.value = baseState.copy(
+                    route = AppRoute.SETUP_KEYS,
+                    setupPending = true,
+                    onboardingComplete = false,
+                    voicePhase = VoicePhase.SETUP_NEEDED,
+                )
+                _isSheetOpen.value = false
+            }
+
+            else -> {
+                _uiState.value = baseState.copy(route = AppRoute.WALK)
+                _isSheetOpen.value = false
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    override fun onCleared() {
+        cleared.set(true)
+        stopStatsPolling()
+        gatewayGeneration.incrementAndGet()
+        val old = detachGateway()
+        cachedSecretKeyHex = null
+        runCatching { old?.close() }
+        super.onCleared()
+    }
+
+    private fun setGateway(gw: PaceClientGateway?) {
+        gatewayRef.set(gw)
+        _activeGateway.value = gw
+    }
+
+    private fun detachGateway(): PaceClientGateway? {
+        val old = gatewayRef.getAndSet(null)
+        _activeGateway.value = null
+        return old
+    }
+
+    private suspend fun ensureSecretKeyLocked(): String {
+        cachedSecretKeyHex?.let { return it }
+        val loaded = withContext(ioDispatcher) {
+            vault.loadOrCreateSecretKeyHex(secretKeyGenerator)
+        }
+        cachedSecretKeyHex = loaded
+        return loaded
+    }
+
+    private suspend fun replaceGatewayLocked(): PaceClientGateway {
+        val outerJob = currentCoroutineContext()[Job]
+        if (cleared.get() || outerJob?.isActive == false) {
+            throw CancellationException("ViewModel cleared")
+        }
+        closeGatewayLocked()
+        val secretKey = ensureSecretKeyLocked()
+        val gen = gatewayGeneration.incrementAndGet()
+        val listener = createGatewayListener(gen)
+        val created = withContext(ioDispatcher + NonCancellable) {
+            val instance = gatewayFactory(secretKey, listener)
+            if (cleared.get() || gatewayGeneration.get() != gen || outerJob?.isActive == false) {
+                runCatching { instance.close() }
+                null
+            } else {
+                instance
+            }
+        }
+        if (created == null || cleared.get() || gatewayGeneration.get() != gen || outerJob?.isActive == false) {
+            if (created != null) {
+                withContext(ioDispatcher + NonCancellable) {
+                    runCatching { created.close() }
+                }
+            }
+            throw CancellationException("Gateway superseded or ViewModel cleared")
+        }
+        setGateway(created)
+        if (cleared.get() || gatewayGeneration.get() != gen || outerJob?.isActive == false) {
+            val detached = detachGateway()
+            if (detached != null) {
+                withContext(ioDispatcher + NonCancellable) {
+                    runCatching { detached.close() }
+                }
+            }
+            throw CancellationException("Gateway superseded or ViewModel cleared")
+        }
+        return created
+    }
+
+    private fun closeGatewayLocked() {
+        stopStatsPolling()
+        gatewayGeneration.incrementAndGet()
+        val old = detachGateway()
+        if (old != null) {
+            runCatching { old.close() }
+        }
+    }
+
+    private suspend fun disconnectAndCloseGatewayLocked() {
+        stopStatsPolling()
+        gatewayGeneration.incrementAndGet()
+        val old = detachGateway()
+        if (old != null) {
+            withContext(ioDispatcher + NonCancellable) {
+                runCatching { old.disconnect() }
+                runCatching { old.close() }
+            }
+        }
+    }
+
+    private suspend fun connectToHostLocked(host: StoredPairedHost, clientNsActive: Boolean) {
+        _uiState.update {
+            it.copy(
+                connectionState = GatewayConnectionState.CONNECTING,
+                voicePhase = VoicePhase.CONNECTING,
+                pairedHost = host,
+                hostName = host.hostName,
+                clientNsActive = clientNsActive,
+                lastError = null,
+                isBusy = true,
+            )
+        }
+        try {
+            val gw = replaceGatewayLocked()
+            withContext(ioDispatcher) { gw.connect(host, clientNsActive) }
+            _uiState.update { reduceConnectionState(it, GatewayConnectionState.CONNECTED) }
+            startStatsPollingIfConnected()
+            syncHostAfterConnectLocked(gw, enforceSetupRouting = true)
+            _uiState.update { it.copy(isBusy = false) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: GatewayException.Revoked) {
+            disconnectAndCloseGatewayLocked()
+            _uiState.update {
+                reduceConnectionState(it, GatewayConnectionState.REVOKED)
+                    .copy(lastError = e.message, isBusy = false)
+            }
+        } catch (e: GatewayException) {
+            disconnectAndCloseGatewayLocked()
+            _uiState.update {
+                reduceConnectionState(it, GatewayConnectionState.DISCONNECTED)
+                    .copy(lastError = e.message, isBusy = false)
+            }
+        } catch (e: Exception) {
+            disconnectAndCloseGatewayLocked()
+            _uiState.update {
+                reduceConnectionState(it, GatewayConnectionState.DISCONNECTED)
+                    .copy(lastError = e.message ?: "Failed to connect to host.", isBusy = false)
+            }
+        }
+    }
+
+    private suspend fun syncHostAfterConnectLocked(
+        gw: PaceClientGateway,
+        enforceSetupRouting: Boolean,
+    ) {
+        val gen = gatewayGeneration.get()
+        val snapJson = withContext(ioDispatcher) { gw.getSnapshotJson() }
+        if (gatewayGeneration.get() != gen) return
+        val snapshot = PaceJson.decodeFromString<HostSnapshotDto>(snapJson)
+        _uiState.update { state ->
+            val reduced = reduceHostSnapshot(state, snapshot)
+            if (enforceSetupRouting) {
+                val targetRoute = if (snapshot.setupPending) AppRoute.SETUP_KEYS else AppRoute.WALK
+                reduced.copy(route = targetRoute)
+            } else {
+                reduced
+            }
+        }
+        refreshCatalogBestEffort(gw, refreshLive = false, expectedGen = gen)
+        refreshDevicesBestEffort(gw, expectedGen = gen)
+    }
+
+    private fun createGatewayListener(generation: Long): GatewayEventListener =
+        object : GatewayEventListener {
+            override fun onConnectionStateChanged(state: GatewayConnectionState) {
+                if (gatewayGeneration.get() != generation) return
+                _uiState.update { current ->
+                    if (current.connectionState == GatewayConnectionState.REVOKED &&
+                        state == GatewayConnectionState.DISCONNECTED
+                    ) {
+                        current
+                    } else {
+                        reduceConnectionState(current, state)
+                    }
+                }
+                when (state) {
+                    GatewayConnectionState.CONNECTED -> startStatsPollingIfConnected()
+                    GatewayConnectionState.DISCONNECTED -> stopStatsPolling()
+                    GatewayConnectionState.REVOKED -> {
+                        stopStatsPolling()
+                        _isSheetOpen.value = false
+                    }
+                    GatewayConnectionState.CONNECTING,
+                    GatewayConnectionState.PAIRING,
+                    -> Unit
+                }
+            }
+
+            override fun onEventJson(eventName: String, dataJson: String) {
+                if (gatewayGeneration.get() != generation) return
+                val now = clockMs()
+                _uiState.update { reduceEventJson(it, eventName, dataJson, now) }
+                if (eventName == "devices.revoked" && _uiState.value.isRevoked) {
+                    stopStatsPolling()
+                    _isSheetOpen.value = false
+                }
+            }
+
+            override fun onError(message: String) {
+                if (gatewayGeneration.get() != generation) return
+                val clean = message.trim()
+                if (clean.isNotEmpty()) {
+                    _uiState.update { it.copy(lastError = clean) }
+                }
+            }
+        }
+
+    private fun startStatsPollingIfConnected() {
+        if (statsPollIntervalMs <= 0L || cleared.get()) return
+        if (statsPollJob.get()?.isActive == true) return
+        val gen = gatewayGeneration.get()
+        val newJob = viewModelScope.launch {
+            while (
+                isActive &&
+                gatewayGeneration.get() == gen &&
+                _uiState.value.connectionState == GatewayConnectionState.CONNECTED
+            ) {
+                val gw = gateway ?: break
+                try {
+                    val stats = withContext(ioDispatcher) { gw.audioStats() }
+                    if (gatewayGeneration.get() != gen) break
+                    _uiState.update { it.copy(audioStats = stats) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    // Non-fatal; retry on next poll tick.
+                }
+                delay(statsPollIntervalMs)
+            }
+        }
+        statsPollJob.getAndSet(newJob)?.cancel()
+        if (
+            cleared.get() ||
+            gatewayGeneration.get() != gen ||
+            _uiState.value.connectionState != GatewayConnectionState.CONNECTED
+        ) {
+            if (statsPollJob.compareAndSet(newJob, null)) {
+                newJob.cancel()
+            }
+        }
+    }
+
+    private fun stopStatsPolling() {
+        statsPollJob.getAndSet(null)?.cancel()
+    }
+
+    private fun sendVoiceAction(
+        action: GatewayVoiceAction,
+        optimisticPhase: VoicePhase,
+        optimisticMuted: Boolean,
+    ) {
+        val gen = gatewayGeneration.get()
+        val previousPhase = _uiState.value.voicePhase
+        val previousMuted = _uiState.value.muted
+
+        _uiState.update {
+            it.copy(
+                voicePhase = optimisticPhase,
+                muted = optimisticMuted,
+                lastError = null,
+            )
+        }
+
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = gateway
+            if (gw == null) {
+                _uiState.update {
+                    it.copy(
+                        voicePhase = previousPhase,
+                        muted = previousMuted,
+                        lastError = GatewayException.NotConnected().message,
+                    )
+                }
+                return@launch
+            }
+            try {
+                withContext(ioDispatcher) { gw.setVoiceStateJson(action) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        voicePhase = previousPhase,
+                        muted = previousMuted,
+                        lastError = e.message,
+                    )
+                }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        voicePhase = previousPhase,
+                        muted = previousMuted,
+                        lastError = e.message ?: "Voice action failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun applyConfigPatchAsync(patchJson: String) {
+        val gen = gatewayGeneration.get()
+        viewModelScope.launch {
+            if (gatewayGeneration.get() != gen) return@launch
+            val gw = requireConnectedGateway() ?: return@launch
+            _uiState.update { it.copy(isBusy = true, lastError = null) }
+            try {
+                val respJson = withContext(ioDispatcher) { gw.applyConfigJson(patchJson) }
+                if (gatewayGeneration.get() != gen) return@launch
+                applyConfigResponse(respJson)
+                _uiState.update { it.copy(isBusy = false) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: GatewayException) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lastError = e.message, isBusy = false) }
+            } catch (e: Exception) {
+                if (gatewayGeneration.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        lastError = e.message ?: "Failed to apply host configuration.",
+                        isBusy = false,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun applyConfigResponse(respJson: String) {
+        val root = runCatching { PaceJson.parseToJsonElement(respJson) as? JsonObject }.getOrNull()
+            ?: return
+        val resp = decodeJsonOrNull<ConfigApplyResponseDto>(respJson) ?: return
+        val hasActiveConfig = root.containsKey("active_config")
+        _uiState.update { state ->
+            val nextConfig = if (hasActiveConfig) resp.activeConfig else state.activeConfig
+            val nextMode = nextConfig.listening.mode.ifBlank { state.listeningMode }
+            val nextDownload = if (!resp.downloadJobId.isNullOrBlank() && state.assetDownload == null) {
+                AssetDownloadState(
+                    jobId = resp.downloadJobId,
+                    assetId = "",
+                    assetIndex = 0,
+                    assetCount = 1,
+                    stage = "queued",
+                    bytesDone = 0L,
+                    bytesTotal = null,
+                )
+            } else {
+                state.assetDownload
+            }
+            state.copy(
+                activeConfig = nextConfig,
+                listeningMode = nextMode,
+                assetDownload = nextDownload,
+            )
+        }
+    }
+
+    private fun updateKeyStatusFromSetResponse(
+        resolvedProvider: String,
+        resp: KeysSetResponseDto,
+    ) {
+        val nowSec = clockMs() / 1_000L
+        _uiState.update { state ->
+            val updated = state.keys.toMutableList()
+            val idx = updated.indexOfFirst { it.provider.equals(resolvedProvider, ignoreCase = true) }
+            val existing = if (idx >= 0) updated[idx] else null
+            val verified = resp.valid || resp.validationStatus.equals("verified", ignoreCase = true)
+            val entry = ApiKeyStatusDto(
+                provider = existing?.provider ?: resolvedProvider,
+                envKey = resp.envKey.ifBlank { existing?.envKey.orEmpty() },
+                configured = true,
+                source = existing?.source?.takeUnless { it == "none" } ?: "secrets_file",
+                maskedHint = resp.maskedHint.ifBlank { existing?.maskedHint },
+                validatedAtUnix = if (verified) nowSec else existing?.validatedAtUnix,
+            )
+            if (idx >= 0) {
+                updated[idx] = entry
+            } else {
+                updated.add(entry)
+            }
+            state.copy(keys = updated, lastError = null)
+        }
+    }
+
+    private suspend fun refreshCatalogBestEffort(
+        gw: PaceClientGateway,
+        refreshLive: Boolean,
+        expectedGen: Long = gatewayGeneration.get(),
+    ) {
+        try {
+            val catalogJson = withContext(ioDispatcher) { gw.getModelsCatalogJson(refreshLive) }
+            if (gatewayGeneration.get() != expectedGen) return
+            val catalog = PaceJson.decodeFromString<ModelsCatalogDto>(catalogJson)
+            _uiState.update { reduceModelsCatalog(it, catalog) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Best-effort secondary fetch; primary operation already succeeded.
+        }
+    }
+
+    private suspend fun refreshDevicesBestEffort(
+        gw: PaceClientGateway,
+        expectedGen: Long = gatewayGeneration.get(),
+    ) {
+        try {
+            val devicesJson = withContext(ioDispatcher) { gw.listDevicesJson() }
+            if (gatewayGeneration.get() != expectedGen) return
+            val devices = PaceJson.decodeFromString<DevicesListResponseDto>(devicesJson)
+            _uiState.update { it.copy(devices = devices.devices) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Best-effort secondary fetch.
+        }
+    }
+
+    private suspend fun refreshSnapshotPreservingRouteBestEffort(
+        gw: PaceClientGateway,
+        expectedGen: Long = gatewayGeneration.get(),
+    ) {
+        try {
+            val snapJson = withContext(ioDispatcher) { gw.getSnapshotJson() }
+            if (gatewayGeneration.get() != expectedGen) return
+            val snapshot = PaceJson.decodeFromString<HostSnapshotDto>(snapJson)
+            _uiState.update { state ->
+                val savedRoute = state.route
+                reduceHostSnapshot(state, snapshot).copy(route = savedRoute)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Best-effort secondary fetch.
+        }
+    }
+
+    private suspend fun handleSelfRevoked(
+        deviceId: String,
+        gw: PaceClientGateway,
+        expectedGen: Long,
+        errorMessage: String? = null,
+    ) {
+        connectionMutex.withLock {
+            if (gatewayGeneration.get() != expectedGen) return@withLock
+            stopStatsPolling()
+            gatewayGeneration.incrementAndGet()
+            val detached = detachGateway()
+            val target = detached ?: gw
+            withContext(ioDispatcher + NonCancellable) {
+                runCatching { target.disconnect() }
+                runCatching { target.close() }
+            }
+            _isSheetOpen.value = false
+            _uiState.update { state ->
+                state.copy(
+                    devices = state.devices.filterNot { it.deviceId == deviceId },
+                    connectionState = GatewayConnectionState.REVOKED,
+                    voicePhase = VoicePhase.REVOKED,
+                    lastError = errorMessage ?: state.lastError,
+                )
+            }
+        }
+    }
+
+    private fun requireConnectedGateway(): PaceClientGateway? {
+        val gw = gateway
+        if (gw == null) {
+            _uiState.update { it.copy(lastError = GatewayException.NotConnected().message) }
+        }
+        return gw
+    }
+
+    private fun setProviderFeedback(provider: String, message: String) {
+        _keyStatusFeedback.update { it + (provider to message) }
+    }
+
+    private fun clearProviderFeedback(provider: String) {
+        _keyStatusFeedback.update { it - provider }
+    }
+
+    private fun sanitizeMessageFromSecret(message: String, secret: String): String {
+        if (secret.isEmpty() || !message.contains(secret)) return message
+        return message.replace(secret, "[redacted]")
+    }
+
+    private inline fun <reified T> decodeJsonOrNull(raw: String): T? =
+        runCatching { PaceJson.decodeFromString<T>(raw) }.getOrNull()
+
+    private fun buildDebugWalkPreviewState(nowMs: Long): PaceUiState {
+        val tapeSamples = listOf(
+            -54f, -52f, -49f, -45f, -38f, -29f, -21f, -16f, -19f, -26f,
+            -35f, -44f, -48f, -42f, -31f, -22f, -14f, -11f, -17f, -25f,
+            -34f, -43f, -47f, -46f, -39f, -28f, -20f, -15f, -18f, -23f,
+            -30f, -40f, -46f, -41f, -33f, -24f, -17f, -13f, -16f, -21f,
+            -27f, -22f, -19f, -18f,
+        )
+        return PaceUiState(
+            route = AppRoute.WALK,
+            connectionState = GatewayConnectionState.CONNECTED,
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_preview_host_01",
+                deviceId = "dev_pixel9",
+                hostName = "pace",
+                pairedAtMs = nowMs - 86_400_000L,
+            ),
+            hostName = "pace",
+            hostVersion = "0.9.4",
+            hostArch = "x86_64",
+            hostCpuAvx2 = true,
+            onboardingComplete = true,
+            setupPending = false,
+            activeConfig = ActiveConfigDto(
+                speech = SpeechConfigDto(
+                    backend = "auto",
+                    stt = SttConfigDto(
+                        mode = "cloud",
+                        provider = "openrouter",
+                        model = "deepgram/nova-3",
+                        language = "en",
+                    ),
+                    tts = TtsConfigDto(
+                        mode = "local",
+                        provider = "phonon",
+                        model = null,
+                        voice = "Easton",
+                    ),
+                ),
+                listening = ListeningConfigDto(
+                    mode = "voiceprint-smart",
+                    ddsd = DdsdConfigDto(
+                        enabled = true,
+                        provider = "openrouter",
+                        model = "openai/gpt-oss-20b",
+                    ),
+                ),
+                coordinator = CoordinatorConfigDto(
+                    harness = "t3code",
+                    workspaceDir = "/workspace/work/pace",
+                    model = "openrouter/anthropic/claude-sonnet-4.5",
+                    title = "PACE Voice",
+                ),
+                audio = AudioConfigDto(hostDenoiser = "gtcrn"),
+            ),
+            keys = listOf(
+                ApiKeyStatusDto(
+                    provider = "openrouter",
+                    envKey = "OPENROUTER_API_KEY",
+                    configured = true,
+                    source = "secrets_file",
+                    maskedHint = "sk-or-••••4f2a",
+                    validatedAtUnix = (nowMs / 1_000L) - 3_600L,
+                ),
+                ApiKeyStatusDto(
+                    provider = "deepgram",
+                    envKey = "DEEPGRAM_API_KEY",
+                    configured = false,
+                    source = "none",
+                ),
+                ApiKeyStatusDto(
+                    provider = "openai",
+                    envKey = "OPENAI_API_KEY",
+                    configured = false,
+                    source = "none",
+                ),
+                ApiKeyStatusDto(
+                    provider = "anthropic",
+                    envKey = "ANTHROPIC_API_KEY",
+                    configured = false,
+                    source = "none",
+                ),
+            ),
+            voiceprint = VoiceprintSummaryDto(
+                enrolled = true,
+                profiles = listOf(
+                    VoiceprintProfileDto(
+                        name = "default",
+                        clipCount = 5,
+                        enrolledAtUnix = (nowMs / 1_000L) - 86_400L,
+                        tBase = 0.44f,
+                        tStrict = 0.62f,
+                    ),
+                ),
+            ),
+            assets = JsonObject(
+                mapOf(
+                    "silero_vad" to JsonPrimitive(true),
+                    "gtcrn" to JsonPrimitive(true),
+                    "phonon_31m" to JsonPrimitive(true),
+                ),
+            ),
+            harnesses = listOf(
+                HarnessStatusDto(id = "t3code", available = true, url = "http://127.0.0.1:3773"),
+                HarnessStatusDto(id = "claude", available = true, binary = "/usr/local/bin/claude"),
+            ),
+            catalog = ModelsCatalogDto(
+                liveRefreshed = true,
+                stt = listOf(
+                    SttModelEntryDto(
+                        id = "deepgram/nova-3",
+                        provider = "openrouter",
+                        mode = "cloud",
+                        label = "Deepgram Nova-3",
+                        languages = listOf("en", "en-IN"),
+                        requiresKey = "OPENROUTER_API_KEY",
+                        keyConfigured = true,
+                        badges = listOf("Cloud", "Fast"),
+                    ),
+                    SttModelEntryDto(
+                        id = "moonshine-v2-small",
+                        provider = "moonshine-v2-small",
+                        mode = "local",
+                        label = "Moonshine v2 Small",
+                        languages = listOf("en"),
+                        installed = true,
+                        keyConfigured = true,
+                        badges = listOf("Local"),
+                    ),
+                ),
+                tts = listOf(
+                    TtsModelEntryDto(
+                        id = "phonon",
+                        provider = "phonon",
+                        mode = "local",
+                        label = "Gradium Phonon 31M",
+                        voices = listOf("Easton", "Zoey"),
+                        installed = true,
+                        supportedOnHost = true,
+                        keyConfigured = true,
+                        badges = listOf("Local", "Recommended"),
+                    ),
+                    TtsModelEntryDto(
+                        id = "pocket",
+                        provider = "pocket",
+                        mode = "local",
+                        label = "Pocket TTS",
+                        voices = listOf("michael", "aria"),
+                        installed = true,
+                        supportedOnHost = true,
+                        keyConfigured = true,
+                        badges = listOf("Local"),
+                    ),
+                ),
+                ddsd = listOf(
+                    DdsdModelEntryDto(
+                        id = "openai/gpt-oss-20b",
+                        provider = "openrouter",
+                        label = "GPT-OSS 20B",
+                        requiresKey = "OPENROUTER_API_KEY",
+                        keyConfigured = true,
+                        badges = listOf("Recommended"),
+                    ),
+                ),
+                agent = listOf(
+                    AgentHarnessCatalogDto(
+                        id = "t3code",
+                        label = "T3 Code",
+                        available = true,
+                        badges = listOf("Coordinator"),
+                        models = listOf(
+                            AgentModelOptionDto(
+                                id = "openrouter/anthropic/claude-sonnet-4.5",
+                                label = "Sonnet 4.5",
+                                badges = listOf("Recommended"),
+                            ),
+                            AgentModelOptionDto(
+                                id = "google/gemini-2.5-pro",
+                                label = "Gemini 2.5 Pro",
+                                badges = listOf("Reasoning"),
+                            ),
+                            AgentModelOptionDto(
+                                id = "openai/gpt-4.1",
+                                label = "GPT-4.1",
+                                badges = listOf("Fast"),
+                            ),
+                            AgentModelOptionDto(
+                                id = "openrouter/anthropic/claude-haiku-4.5",
+                                label = "Haiku 4.5",
+                                badges = listOf("Low latency"),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            devices = listOf(
+                PairedDeviceDto(
+                    deviceId = "dev_pixel9",
+                    name = "Pixel 9 Pro",
+                    platform = "android",
+                    pairedAtUnix = (nowMs / 1_000L) - 86_400L,
+                    lastSeenUnix = nowMs / 1_000L,
+                    isCurrent = true,
+                ),
+                PairedDeviceDto(
+                    deviceId = "dev_pixel8",
+                    name = "Pixel 8",
+                    platform = "android",
+                    pairedAtUnix = (nowMs / 1_000L) - 432_000L,
+                    lastSeenUnix = (nowMs / 1_000L) - 14_400L,
+                    isCurrent = false,
+                ),
+            ),
+            workspaceBrowser = WorkspacesBrowseResponseDto(
+                cwd = "/workspace/work",
+                entries = listOf(
+                    WorkspaceEntryDto(name = "pace", path = "/workspace/work/pace", isGitRepo = true),
+                    WorkspaceEntryDto(name = "docs", path = "/workspace/work/docs", isGitRepo = true),
+                ),
+            ),
+            voicePhase = VoicePhase.LISTENING,
+            listeningMode = "voiceprint-smart",
+            effectiveListeningMode = "voiceprint-smart",
+            muted = false,
+            audioRoute = AudioRoute.BUDS,
+            clientNsActive = false,
+            acousticTape = AcousticTapeState(
+                samplesDb = tapeSamples,
+                gateDb = -24f,
+                currentDb = -18f,
+                peakActive = true,
+            ),
+            turns = listOf(
+                ConversationTurn(
+                    id = "user:1",
+                    role = TurnRole.USER,
+                    authorHandle = "@voice",
+                    text = "Check why jitter spiked on handoff",
+                    timestampMs = nowMs - 42_000L,
+                    isFinal = true,
+                ),
+                ConversationTurn(
+                    id = "assistant:1",
+                    role = TurnRole.ASSISTANT,
+                    authorHandle = "@sonnet-4.5",
+                    text = "Opus PLC was not resetting. Clamped floor to 40\u00A0ms.",
+                    timestampMs = nowMs - 28_000L,
+                    isFinal = true,
+                ),
+                ConversationTurn(
+                    id = "status:1",
+                    role = TurnRole.STATUS,
+                    authorHandle = "@pace",
+                    text = "18 tests passed",
+                    timestampMs = nowMs - 14_000L,
+                    isFinal = true,
+                    statusOk = true,
+                ),
+            ),
+            audioStats = GatewayAudioStats(
+                jitterMs = 4.2,
+                targetDelayMs = 40,
+                bufferedFrames = 2,
+                packetsReceived = 4_820L,
+                packetsLost = 3L,
+                uplinkFramesSent = 4_810L,
+                downlinkFramesReceived = 4_820L,
+                clientNsActive = false,
+                streamDelayMs = 40,
+                captureSampleRateHz = 48_000,
+            ),
+            rttMs = 26,
+        )
+    }
+
+    companion object {
+        fun factory(context: Context): ViewModelProvider.Factory {
+            val appContext = context.applicationContext
+            return object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    require(modelClass.isAssignableFrom(PaceViewModel::class.java)) {
+                        "Unsupported ViewModel class: ${modelClass.name}"
+                    }
+                    val vault = AndroidKeystoreVault(appContext)
+                    return PaceViewModel(
+                        vault = vault,
+                        gatewayFactory = { secretKeyHex, listener ->
+                            RealPaceClientGateway(
+                                secretKeyHex = secretKeyHex,
+                                initialListener = listener,
+                            )
+                        },
+                        secretKeyGenerator = RealPaceClientGateway::generateSecretKeyHex,
+                        deviceNameProvider = {
+                            Build.MODEL?.trim()?.takeIf { it.isNotEmpty() } ?: "Android"
+                        },
+                    ) as T
+                }
+            }
+        }
+    }
+}
