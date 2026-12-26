@@ -376,6 +376,7 @@ pub struct PairingTokenInfo {
 struct ActivePairingToken {
     token: String,
     manual_code: String,
+    manual_code_normalized: String,
     expires_at: Instant,
     failed_attempts: u32,
 }
@@ -426,9 +427,11 @@ impl PairingManager {
         }
         code_bytes.fill(0);
 
+        let manual_code_normalized = normalize_manual_code(&manual_code);
         self.active = Some(ActivePairingToken {
             token: token.clone(),
             manual_code: manual_code.clone(),
+            manual_code_normalized,
             expires_at: now + self.ttl,
             failed_attempts: 0,
         });
@@ -475,7 +478,13 @@ impl PairingManager {
             return Err(PairingError::TooManyAttempts);
         }
 
-        if ct_eq(active.token.as_bytes(), candidate_token.as_bytes()) {
+        let normalized_candidate = normalize_manual_code(candidate_token);
+        let token_matches = ct_eq(active.token.as_bytes(), candidate_token.as_bytes());
+        let manual_matches = ct_eq(
+            active.manual_code_normalized.as_bytes(),
+            normalized_candidate.as_bytes(),
+        );
+        if token_matches | manual_matches {
             self.active = None;
             return Ok(());
         }
@@ -635,6 +644,14 @@ pub fn render_terminal_qr(uri: &str) -> Result<String> {
 #[allow(deprecated)]
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
+fn normalize_manual_code(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 fn endpoint_matches(stored: &str, target: &EndpointId) -> bool {
@@ -930,6 +947,96 @@ mod tests {
         assert!(!mgr.has_active_token(t0));
         assert_eq!(
             mgr.verify_and_consume(&info3.token, t0),
+            Err(PairingError::NoActiveToken)
+        );
+    }
+
+    #[test]
+    fn pairing_manager_manual_code_normalization_lockout_and_replay() {
+        let mut mgr = PairingManager::with_limits(Duration::from_secs(300), 5);
+        let t0 = Instant::now();
+
+        // Exact manual code (with dash) succeeds and rejects replay of both manual code and token.
+        let info1 = mgr.issue_token(t0).unwrap();
+        assert_eq!(
+            mgr.verify_and_consume(&info1.manual_code, t0 + Duration::from_secs(5)),
+            Ok(())
+        );
+        assert_eq!(
+            mgr.verify_and_consume(&info1.manual_code, t0 + Duration::from_secs(6)),
+            Err(PairingError::NoActiveToken)
+        );
+        assert_eq!(
+            mgr.verify_and_consume(&info1.token, t0 + Duration::from_secs(6)),
+            Err(PairingError::NoActiveToken)
+        );
+
+        // Case-insensitive without dash succeeds and consumes token.
+        let info2 = mgr.issue_token(t0).unwrap();
+        let lower_no_dash = info2.manual_code.replace('-', "").to_ascii_lowercase();
+        assert_eq!(lower_no_dash.len(), 6);
+        assert_eq!(
+            mgr.verify_and_consume(&lower_no_dash, t0 + Duration::from_secs(10)),
+            Ok(())
+        );
+        assert_eq!(
+            mgr.verify_and_consume(&lower_no_dash, t0 + Duration::from_secs(11)),
+            Err(PairingError::NoActiveToken)
+        );
+
+        // Mixed case with surrounding/internal whitespace and extra dashes succeeds.
+        let info3 = mgr.issue_token(t0).unwrap();
+        let chars: Vec<char> = info3.manual_code.replace('-', "").chars().collect();
+        let messy = format!(
+            "  {}{}-{} {} - {}{}\t",
+            chars[0].to_ascii_lowercase(),
+            chars[1],
+            chars[2].to_ascii_lowercase(),
+            chars[3],
+            chars[4].to_ascii_lowercase(),
+            chars[5]
+        );
+        assert_eq!(
+            mgr.verify_and_consume(&messy, t0 + Duration::from_secs(20)),
+            Ok(())
+        );
+        assert_eq!(
+            mgr.verify_and_consume(&info3.manual_code, t0 + Duration::from_secs(21)),
+            Err(PairingError::NoActiveToken)
+        );
+
+        // Expired manual code fails with Expired.
+        let info4 = mgr.issue_token(t0).unwrap();
+        assert_eq!(
+            mgr.verify_and_consume(&info4.manual_code, t0 + Duration::from_secs(300)),
+            Err(PairingError::Expired)
+        );
+
+        // Wrong manual codes consume attempt budget and trigger 5-attempt lockout.
+        let info5 = mgr.issue_token(t0).unwrap();
+        let wrong_code = if info5.manual_code.starts_with('A') {
+            "BBBB-BB"
+        } else {
+            "AAAA-AA"
+        };
+        for _ in 0..4 {
+            assert_eq!(
+                mgr.verify_and_consume(wrong_code, t0 + Duration::from_secs(1)),
+                Err(PairingError::InvalidToken)
+            );
+        }
+        assert!(mgr.has_active_token(t0 + Duration::from_secs(1)));
+        assert_eq!(
+            mgr.verify_and_consume(wrong_code, t0 + Duration::from_secs(1)),
+            Err(PairingError::TooManyAttempts)
+        );
+        assert!(!mgr.has_active_token(t0 + Duration::from_secs(1)));
+        assert_eq!(
+            mgr.verify_and_consume(&info5.manual_code, t0 + Duration::from_secs(2)),
+            Err(PairingError::NoActiveToken)
+        );
+        assert_eq!(
+            mgr.verify_and_consume(&info5.token, t0 + Duration::from_secs(2)),
             Err(PairingError::NoActiveToken)
         );
     }

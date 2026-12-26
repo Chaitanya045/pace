@@ -56,11 +56,12 @@ use speech::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use transport::iroh_app::{
-    IrohAppServerConfig, IrohAppSessionChannels, run_app_selftest_with_dispatcher,
+    IrohAppServerConfig, IrohAppSessionChannels, run_app_selftest_with_dispatcher_and_lock,
     spawn_iroh_app_daemon,
 };
 use voice_loop::{
@@ -564,7 +565,10 @@ fn run_enroll(
     Ok(())
 }
 
-fn load_vad_with_optional_denoiser(cfg: &AppConfig, assets: &AssetPaths) -> Result<SileroVad> {
+fn load_vad_with_optional_denoiser(
+    cfg: &AppConfig,
+    assets: &AssetPaths,
+) -> Result<(SileroVad, bool)> {
     let vad_path = resolve_silero_vad_path(&assets.models_dir);
     let denoiser = if cfg.audio.host_denoiser == HostDenoiserMode::Gtcrn {
         let gtcrn_path = assets.models_dir.join("gtcrn_simple.onnx");
@@ -589,7 +593,9 @@ fn load_vad_with_optional_denoiser(cfg: &AppConfig, assets: &AssetPaths) -> Resu
     } else {
         None
     };
-    SileroVad::with_denoiser(&vad_path, denoiser)
+    let has_denoiser = denoiser.is_some();
+    let vad = SileroVad::with_denoiser(&vad_path, denoiser)?;
+    Ok((vad, has_denoiser))
 }
 
 async fn load_speaker_verifier_and_voiceprint(
@@ -762,11 +768,16 @@ async fn init_voice_pipeline(
     assets: &AssetPaths,
     secrets: &HashMap<String, String>,
     verbose: bool,
-) -> Result<(VoicePipelineDeps, Arc<dyn ConversationBackend>, String)> {
+) -> Result<(
+    VoicePipelineDeps,
+    Arc<dyn ConversationBackend>,
+    String,
+    bool,
+)> {
     let ort_lib = assets.lib_dir.join(ort_dylib_filename());
     let ort_dev = init_ort(&ort_lib, cfg.requested_device())
         .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
-    let vad = load_vad_with_optional_denoiser(cfg, assets)?;
+    let (vad, has_denoiser) = load_vad_with_optional_denoiser(cfg, assets)?;
     let turn = SmartTurnDetector::load(
         &assets.models_dir.join("smart-turn-v3.2-cpu.onnx"),
         cfg.speech.turn.probe_ms,
@@ -807,6 +818,7 @@ async fn init_voice_pipeline(
         fast_commit_ms: cfg.speech.turn.fast_commit_ms,
         walking_hold_ms: cfg.speech.turn.walking_hold_ms,
         hotwords_enabled: cfg.speech.stt.hotwords_enabled.unwrap_or(true),
+        host_denoiser: cfg.audio.host_denoiser,
         verbose,
         listening: cfg.listening.clone(),
         speaker_verifier,
@@ -816,12 +828,17 @@ async fn init_voice_pipeline(
         kws,
         ddsd,
     };
-    Ok((deps, backend, ort_dev.actual))
+    Ok((deps, backend, ort_dev.actual, has_denoiser))
 }
 
 struct InitialPipelineChannels {
     in_rx: mpsc::UnboundedReceiver<IngressAudio>,
     call_started_rx: mpsc::UnboundedReceiver<()>,
+}
+
+enum BootOutcome {
+    Booted(ActivePipelineHandle),
+    AlreadyRunning(ActivePipelineHandle),
 }
 
 struct PipelineSupervisor {
@@ -832,6 +849,7 @@ struct PipelineSupervisor {
     initial_channels: Mutex<Option<InitialPipelineChannels>>,
     active_handle: Arc<RwLock<Option<ActivePipelineHandle>>>,
     last_client_ns_active: Arc<std::sync::Mutex<Option<bool>>>,
+    denoiser_loaded: AtomicBool,
     pipeline_task: Mutex<Option<JoinHandle<()>>>,
     verbose: bool,
 }
@@ -856,23 +874,24 @@ impl PipelineSupervisor {
             })),
             active_handle: Arc::new(RwLock::new(None)),
             last_client_ns_active: Arc::new(std::sync::Mutex::new(None)),
+            denoiser_loaded: AtomicBool::new(false),
             pipeline_task: Mutex::new(None),
             verbose,
         })
     }
 
-    async fn boot_pipeline(
+    async fn boot_pipeline_or_existing(
         &self,
         cfg: &AppConfig,
         secrets: &HashMap<String, String>,
         assets: &AssetPaths,
-    ) -> Result<ActivePipelineHandle> {
+    ) -> Result<BootOutcome> {
         let _boot_guard = self.boot_lock.lock().await;
         if let Some(existing) = self.active_handle.read().await.clone() {
-            return Ok(existing);
+            return Ok(BootOutcome::AlreadyRunning(existing));
         }
 
-        let (deps, backend, _ort_actual) =
+        let (deps, backend, _ort_actual, has_denoiser) =
             init_voice_pipeline(cfg, assets, secrets, self.verbose).await?;
         if self.shutdown.is_cancelled() {
             let _ = backend.disconnect().await;
@@ -905,8 +924,93 @@ impl PipelineSupervisor {
         };
         *active_guard = Some(handle.clone());
         drop(active_guard);
+        self.denoiser_loaded.store(has_denoiser, Ordering::SeqCst);
         *self.pipeline_task.lock().await = Some(task);
-        Ok(handle)
+        Ok(BootOutcome::Booted(handle))
+    }
+
+    async fn reload_speech_on(
+        &self,
+        handle: &ActivePipelineHandle,
+        cfg: &AppConfig,
+        secrets: &HashMap<String, String>,
+        assets: &AssetPaths,
+    ) -> Result<()> {
+        let ort_lib = assets.lib_dir.join(ort_dylib_filename());
+        let ort_dev = init_ort(&ort_lib, cfg.requested_device())
+            .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
+        let (new_stt, new_tts) =
+            build_live_stt_and_tts(cfg, assets, secrets, &ort_dev.actual).await?;
+        let (new_sv, new_vp, _) = load_speaker_verifier_and_voiceprint(cfg, assets).await?;
+        let new_kws = load_optional_kws(cfg, assets, new_vp.is_some());
+        let new_ddsd = Arc::new(DdsdGate::new(
+            cfg.listening.ddsd.clone(),
+            resolve_secret("OPENROUTER_API_KEY", None, secrets),
+            None,
+        ));
+        let (new_vad, loaded_denoiser) = if cfg.audio.host_denoiser == HostDenoiserMode::Gtcrn
+            && !self.denoiser_loaded.load(Ordering::SeqCst)
+            && assets.models_dir.join("gtcrn_simple.onnx").is_file()
+        {
+            let (v, has_den) = load_vad_with_optional_denoiser(cfg, assets)?;
+            (Some(v), has_den)
+        } else {
+            (None, self.denoiser_loaded.load(Ordering::SeqCst))
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .control_tx
+            .send(PipelineControl::ReloadSpeech {
+                stt: Arc::new(Mutex::new(new_stt)),
+                tts: Arc::new(new_tts),
+                ddsd: new_ddsd,
+                kws: new_kws,
+                speaker_verifier: new_sv,
+                voiceprint: new_vp,
+                listening: cfg.listening.clone(),
+                ack_policy: cfg.ack_policy,
+                hotwords_enabled: cfg.speech.stt.hotwords_enabled.unwrap_or(true),
+                host_denoiser: cfg.audio.host_denoiser,
+                vad: new_vad,
+                reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("Voice pipeline control channel closed"))?;
+        reply_rx
+            .await
+            .context("Voice pipeline dropped ReloadSpeech reply")??;
+        self.denoiser_loaded
+            .store(loaded_denoiser, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn reload_backend_on(
+        &self,
+        handle: &ActivePipelineHandle,
+        cfg: &AppConfig,
+        secrets: &HashMap<String, String>,
+    ) -> Result<ActivePipelineHandle> {
+        let (new_backend, _session_label) =
+            build_conversation_backend(cfg, secrets, None, self.verbose).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .control_tx
+            .send(PipelineControl::ReloadBackend {
+                backend: new_backend.clone(),
+                approval_policy: cfg.approval_policy,
+                reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("Voice pipeline control channel closed"))?;
+        reply_rx
+            .await
+            .context("Voice pipeline dropped ReloadBackend reply")??;
+
+        let updated = ActivePipelineHandle {
+            control_tx: handle.control_tx.clone(),
+            backend: new_backend,
+        };
+        *self.active_handle.write().await = Some(updated.clone());
+        Ok(updated)
     }
 
     async fn shutdown(&self) {
@@ -931,44 +1035,16 @@ impl PipelineStarter for PipelineSupervisor {
         assets: &AssetPaths,
         current: Option<&ActivePipelineHandle>,
     ) -> Result<Option<ActivePipelineHandle>> {
-        let Some(handle) = current else {
-            let booted = self.boot_pipeline(cfg, secrets, assets).await?;
-            return Ok(Some(booted));
+        let handle = match current {
+            Some(h) => h.clone(),
+            None => match self.boot_pipeline_or_existing(cfg, secrets, assets).await? {
+                BootOutcome::Booted(booted) => return Ok(Some(booted)),
+                BootOutcome::AlreadyRunning(existing) => existing,
+            },
         };
 
-        let ort_lib = assets.lib_dir.join(ort_dylib_filename());
-        let ort_dev = init_ort(&ort_lib, cfg.requested_device())
-            .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
-        let (new_stt, new_tts) =
-            build_live_stt_and_tts(cfg, assets, secrets, &ort_dev.actual).await?;
-        let (new_sv, new_vp, _) = load_speaker_verifier_and_voiceprint(cfg, assets).await?;
-        let new_kws = load_optional_kws(cfg, assets, new_vp.is_some());
-        let new_ddsd = Arc::new(DdsdGate::new(
-            cfg.listening.ddsd.clone(),
-            resolve_secret("OPENROUTER_API_KEY", None, secrets),
-            None,
-        ));
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        handle
-            .control_tx
-            .send(PipelineControl::ReloadSpeech {
-                stt: Arc::new(Mutex::new(new_stt)),
-                tts: Arc::new(new_tts),
-                ddsd: new_ddsd,
-                kws: new_kws,
-                speaker_verifier: new_sv,
-                voiceprint: new_vp,
-                listening: cfg.listening.clone(),
-                ack_policy: cfg.ack_policy,
-                hotwords_enabled: cfg.speech.stt.hotwords_enabled.unwrap_or(true),
-                reply_tx,
-            })
-            .map_err(|_| anyhow::anyhow!("Voice pipeline control channel closed"))?;
-        reply_rx
-            .await
-            .context("Voice pipeline dropped ReloadSpeech reply")??;
-        Ok(Some(handle.clone()))
+        self.reload_speech_on(&handle, cfg, secrets, assets).await?;
+        Ok(Some(handle))
     }
 
     async fn start_or_reload_backend(
@@ -978,31 +1054,15 @@ impl PipelineStarter for PipelineSupervisor {
         assets: &AssetPaths,
         current: Option<&ActivePipelineHandle>,
     ) -> Result<Option<ActivePipelineHandle>> {
-        let Some(handle) = current else {
-            let booted = self.boot_pipeline(cfg, secrets, assets).await?;
-            return Ok(Some(booted));
+        let handle = match current {
+            Some(h) => h.clone(),
+            None => match self.boot_pipeline_or_existing(cfg, secrets, assets).await? {
+                BootOutcome::Booted(booted) => return Ok(Some(booted)),
+                BootOutcome::AlreadyRunning(existing) => existing,
+            },
         };
 
-        let (new_backend, _session_label) =
-            build_conversation_backend(cfg, secrets, None, self.verbose).await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        handle
-            .control_tx
-            .send(PipelineControl::ReloadBackend {
-                backend: new_backend.clone(),
-                approval_policy: cfg.approval_policy,
-                reply_tx,
-            })
-            .map_err(|_| anyhow::anyhow!("Voice pipeline control channel closed"))?;
-        reply_rx
-            .await
-            .context("Voice pipeline dropped ReloadBackend reply")??;
-
-        let updated = ActivePipelineHandle {
-            control_tx: handle.control_tx.clone(),
-            backend: new_backend,
-        };
-        *self.active_handle.write().await = Some(updated.clone());
+        let updated = self.reload_backend_on(&handle, cfg, secrets).await?;
         Ok(Some(updated))
     }
 }
@@ -1125,6 +1185,8 @@ async fn run_start(
         verbose,
     );
 
+    let devices_lock = Arc::new(Mutex::new(()));
+
     // ControlPlane and the Iroh endpoint start before ONNX model loading so QR pairing is immediate.
     let control_plane = ControlPlane::new(ControlPlaneInit {
         host_name: identity.host_name.clone(),
@@ -1132,6 +1194,7 @@ async fn run_start(
         config_path,
         secrets_path,
         devices_path: devices_path.clone(),
+        devices_lock: devices_lock.clone(),
         data_dir: data_dir.clone(),
         cfg: cfg.clone(),
         secrets: stored_secrets.clone(),
@@ -1218,6 +1281,7 @@ async fn run_start(
     let server_cfg = IrohAppServerConfig {
         identity,
         devices_path,
+        devices_lock,
         relay_url: cfg.app.relay_url.clone(),
         force_pair_mode,
         loopback_only: false,
@@ -1243,27 +1307,18 @@ async fn run_start(
         Ok(started) => {
             let missing_assets = missing_assets_for_config(&cfg, &data_dir);
             let boot_task = if missing_assets.is_empty() {
-                let boot_sup = supervisor.clone();
                 let boot_cp = control_plane.clone();
-                let boot_cfg = cfg.clone();
-                let boot_secrets = stored_secrets.clone();
-                let boot_assets = assets.clone();
                 let boot_shutdown = shutdown.clone();
                 Some(tokio::spawn(async move {
-                    match boot_sup
-                        .boot_pipeline(&boot_cfg, &boot_secrets, &boot_assets)
-                        .await
-                    {
-                        Ok(handle) => {
+                    match boot_cp.boot_initial_pipeline().await {
+                        Ok(Some((speech_mode, harness))) => {
                             if !boot_shutdown.is_cancelled() {
-                                boot_cp.set_pipeline_handle(handle).await;
                                 eprintln!(
-                                    "[pace] voice pipeline ready (speech={}, harness={})",
-                                    boot_cfg.effective_speech_mode(),
-                                    boot_cfg.coordinator.harness
+                                    "[pace] voice pipeline ready (speech={speech_mode}, harness={harness})"
                                 );
                             }
                         }
+                        Ok(None) => {}
                         Err(e) => {
                             if !boot_shutdown.is_cancelled() {
                                 eprintln!(
@@ -1401,7 +1456,9 @@ async fn run_app_selftest(as_json: bool) -> Result<()> {
         "pace-selftest".to_string(),
         "selftest-endpoint".to_string(),
     );
-    let res = run_app_selftest_with_dispatcher(cp, devices_path).await;
+    let res =
+        run_app_selftest_with_dispatcher_and_lock(cp.clone(), devices_path, cp.devices_lock())
+            .await;
     let _ = std::fs::remove_dir_all(&temp_dir);
     let report = res?;
 

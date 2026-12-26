@@ -96,6 +96,7 @@ pub struct ControlPlaneInit {
     pub config_path: PathBuf,
     pub secrets_path: PathBuf,
     pub devices_path: PathBuf,
+    pub devices_lock: Arc<tokio::sync::Mutex<()>>,
     pub data_dir: PathBuf,
     pub cfg: AppConfig,
     pub secrets: HashMap<String, String>,
@@ -145,9 +146,15 @@ pub struct ControlPlane {
     // std::sync locks enforce at compile time that guards are never held across `.await`.
     state: Arc<RwLock<ControlState>>,
     download_jobs: Arc<Mutex<HashMap<String, ActiveDownloadJob>>>,
+    // Shared with IrohApp daemon to serialize all devices.json load/mutate/save sequences.
+    // Leaf lock: NEVER held across network I/O or while holding/acquiring any other lock.
+    devices_lock: Arc<tokio::sync::Mutex<()>>,
+    // Serializes read-modify-write mutations to secrets.json, pace.json, voiceprint.json, and ControlState.
+    // Always released BEFORE awaiting reload_mutex, download_mutex, or network I/O.
+    mutation_mutex: tokio::sync::Mutex<()>,
     // Serializes `.part` HTTP Range downloads and manifest.lock read/write operations.
     download_mutex: Arc<tokio::sync::Mutex<()>>,
-    // Serializes pipeline reloads across direct config.apply and post-download reloads.
+    // Serializes pipeline boots and reloads across boot_initial_pipeline, config.apply, and post-download reloads.
     reload_mutex: Arc<tokio::sync::Mutex<()>>,
     // Monotonically incremented on every accepted config.apply to fence stale reloads.
     config_generation: Arc<AtomicU64>,
@@ -640,6 +647,8 @@ impl ControlPlane {
                 pipeline_handle: init.pipeline_handle,
             })),
             download_jobs: Arc::new(Mutex::new(HashMap::new())),
+            devices_lock: init.devices_lock,
+            mutation_mutex: tokio::sync::Mutex::new(()),
             download_mutex: Arc::new(tokio::sync::Mutex::new(())),
             reload_mutex: Arc::new(tokio::sync::Mutex::new(())),
             config_generation: Arc::new(AtomicU64::new(0)),
@@ -667,6 +676,7 @@ impl ControlPlane {
             config_path,
             secrets_path,
             devices_path,
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
             data_dir,
             cfg,
             secrets: HashMap::new(),
@@ -692,10 +702,57 @@ impl ControlPlane {
         let _ = self.event_tx.send(RpcEvent::new(event, data));
     }
 
+    pub fn devices_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.devices_lock)
+    }
+
+    #[cfg(test)]
     pub async fn set_pipeline_handle(&self, handle: ActivePipelineHandle) {
         if let Ok(mut guard) = self.state.write() {
             guard.pipeline_handle = Some(handle);
         }
+    }
+
+    /// Boots the voice pipeline using the latest `ControlState` under `reload_mutex`.
+    /// Returns `Ok(None)` if a pipeline is already running or required assets are missing.
+    pub async fn boot_initial_pipeline(&self) -> Result<Option<(String, String)>> {
+        let reload_guard = self.reload_mutex.lock().await;
+        let (cfg, stored_secrets, current_handle) = {
+            let guard = self
+                .state
+                .read()
+                .expect("control plane state lock poisoned");
+            (
+                guard.cfg.clone(),
+                guard.secrets.clone(),
+                guard.pipeline_handle.clone(),
+            )
+        };
+        if current_handle.is_some() {
+            return Ok(None);
+        }
+        if !missing_assets_for_config(&cfg, &self.data_dir).is_empty() {
+            return Ok(None);
+        }
+        let effective = effective_secrets_from(&stored_secrets);
+        apply_pipeline_reload_shared(
+            PipelineReloadArgs {
+                starter: &self.pipeline_starter,
+                state: &self.state,
+                assets_paths: &self.assets_paths,
+                cfg: &cfg,
+                secrets: &effective,
+                current: None,
+                speech_changed: false,
+                backend_changed: false,
+            },
+            &reload_guard,
+        )
+        .await?;
+        Ok(Some((
+            cfg.effective_speech_mode().to_string(),
+            cfg.coordinator.harness.clone(),
+        )))
     }
 
     fn snapshot_state(
@@ -871,9 +928,12 @@ impl ControlPlane {
     }
 
     async fn handle_devices_list(&self, caller_device_id: &str, req_id: String) -> RpcResponse {
-        let registry = match DeviceRegistry::load(&self.devices_path) {
-            Ok(r) => r,
-            Err(e) => return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string()),
+        let registry = {
+            let _guard = self.devices_lock.lock().await;
+            match DeviceRegistry::load(&self.devices_path) {
+                Ok(r) => r,
+                Err(e) => return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string()),
+            }
         };
         let devices: Vec<Value> = registry
             .active_devices()
@@ -903,19 +963,26 @@ impl ControlPlane {
             return RpcResponse::err(req_id, "INVALID_PARAMS", "Missing required 'device_id'");
         };
 
-        let mut registry = match DeviceRegistry::load(&self.devices_path) {
-            Ok(r) => r,
-            Err(e) => return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string()),
+        let revoked = {
+            let _guard = self.devices_lock.lock().await;
+            let mut registry = match DeviceRegistry::load(&self.devices_path) {
+                Ok(r) => r,
+                Err(e) => return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string()),
+            };
+            if !registry.revoke(&target_id) {
+                false
+            } else if let Err(e) = registry.save_0600(&self.devices_path) {
+                return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
+            } else {
+                true
+            }
         };
-        if !registry.revoke(&target_id) {
+        if !revoked {
             return RpcResponse::err(
                 req_id,
                 "NOT_FOUND",
                 format!("Active device '{target_id}' not found"),
             );
-        }
-        if let Err(e) = registry.save_0600(&self.devices_path) {
-            return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
         }
         let _ = self.revoke_tx.send(target_id.clone());
         self.publish_event("devices.revoked", json!({ "device_id": target_id }));
@@ -1040,23 +1107,27 @@ impl ControlPlane {
             "unverified_saved"
         };
 
-        let (cfg, mut updated_secrets, _, _) = self.snapshot_state();
-        updated_secrets.insert(spec.env_key.to_string(), api_key.clone());
-        if let Err(e) = write_secrets_0600(&self.secrets_path, &updated_secrets) {
-            return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
-        }
-
-        let validated_unix = (validation_status == "verified").then(now_unix_secs);
-        {
-            let mut guard = self
-                .state
-                .write()
-                .expect("control plane state lock poisoned");
-            guard.secrets = updated_secrets.clone();
-            if let Some(ts) = validated_unix {
-                guard.key_validated_at.insert(spec.env_key.to_string(), ts);
+        let (cfg, updated_secrets) = {
+            let _mut_guard = self.mutation_mutex.lock().await;
+            let (cfg, mut updated_secrets, _, _) = self.snapshot_state();
+            updated_secrets.insert(spec.env_key.to_string(), api_key.clone());
+            if let Err(e) = write_secrets_0600(&self.secrets_path, &updated_secrets) {
+                return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
             }
-        }
+
+            let validated_unix = (validation_status == "verified").then(now_unix_secs);
+            {
+                let mut guard = self
+                    .state
+                    .write()
+                    .expect("control plane state lock poisoned");
+                guard.secrets = updated_secrets.clone();
+                if let Some(ts) = validated_unix {
+                    guard.key_validated_at.insert(spec.env_key.to_string(), ts);
+                }
+            }
+            (cfg, updated_secrets)
+        };
 
         let masked_hint = mask_api_key(&api_key);
         let effective = effective_secrets_from(&updated_secrets);
@@ -1104,19 +1175,23 @@ impl ControlPlane {
             );
         };
 
-        let (cfg, mut updated_secrets, _, _) = self.snapshot_state();
-        let existed = updated_secrets.remove(spec.env_key).is_some();
-        if let Err(e) = write_secrets_0600(&self.secrets_path, &updated_secrets) {
-            return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
-        }
-        {
-            let mut guard = self
-                .state
-                .write()
-                .expect("control plane state lock poisoned");
-            guard.secrets = updated_secrets.clone();
-            guard.key_validated_at.remove(spec.env_key);
-        }
+        let (cfg, updated_secrets, existed) = {
+            let _mut_guard = self.mutation_mutex.lock().await;
+            let (cfg, mut updated_secrets, _, _) = self.snapshot_state();
+            let existed = updated_secrets.remove(spec.env_key).is_some();
+            if let Err(e) = write_secrets_0600(&self.secrets_path, &updated_secrets) {
+                return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
+            }
+            {
+                let mut guard = self
+                    .state
+                    .write()
+                    .expect("control plane state lock poisoned");
+                guard.secrets = updated_secrets.clone();
+                guard.key_validated_at.remove(spec.env_key);
+            }
+            (cfg, updated_secrets, existed)
+        };
 
         let effective = effective_secrets_from(&updated_secrets);
         let readiness = asset_readiness_snapshot(&self.data_dir);
@@ -1699,7 +1774,8 @@ impl ControlPlane {
             );
         };
 
-        let (mut candidate, stored_secrets, _, _) = self.snapshot_state();
+        let mut_guard = self.mutation_mutex.lock().await;
+        let (mut candidate, _, _, _) = self.snapshot_state();
         let mut speech_changed = false;
         let mut backend_changed = false;
 
@@ -1959,6 +2035,7 @@ impl ControlPlane {
                     backend_changed,
                 }),
             );
+            drop(mut_guard);
             return RpcResponse::ok(
                 req_id,
                 json!({
@@ -1969,7 +2046,9 @@ impl ControlPlane {
             );
         }
 
-        let effective = effective_secrets_from(&stored_secrets);
+        // Release mutation_mutex BEFORE awaiting reload_mutex to keep lock ordering acyclic.
+        drop(mut_guard);
+
         {
             let reload_guard = self.reload_mutex.lock().await;
             if self.config_generation.load(Ordering::SeqCst) != expected_gen {
@@ -1983,13 +2062,14 @@ impl ControlPlane {
                     }),
                 );
             }
-            let current_handle = {
+            let (stored_secrets, current_handle) = {
                 let guard = self
                     .state
                     .read()
                     .expect("control plane state lock poisoned");
-                guard.pipeline_handle.clone()
+                (guard.secrets.clone(), guard.pipeline_handle.clone())
             };
+            let effective = effective_secrets_from(&stored_secrets);
             if let Err(e) = apply_pipeline_reload_shared(
                 PipelineReloadArgs {
                     starter: &self.pipeline_starter,
@@ -2406,28 +2486,29 @@ impl ControlPlane {
             Err(e) => return RpcResponse::err(req_id, "INVALID_PARAMS", e.to_string()),
         };
 
-        let (_, _, _, handle) = self.snapshot_state();
-        let Some(handle) = handle else {
-            return RpcResponse::err(
-                req_id,
-                "SETUP_PENDING",
-                "Voice pipeline is not active yet; complete setup first",
-            );
-        };
-
-        if handle
-            .control_tx
-            .send(PipelineControl::SetMode(mode))
-            .is_err()
         {
-            return RpcResponse::err(
-                req_id,
-                "PIPELINE_UNAVAILABLE",
-                "Voice pipeline control channel is closed",
-            );
-        }
+            let _mut_guard = self.mutation_mutex.lock().await;
+            let (_, _, _, handle) = self.snapshot_state();
+            let Some(handle) = handle else {
+                return RpcResponse::err(
+                    req_id,
+                    "SETUP_PENDING",
+                    "Voice pipeline is not active yet; complete setup first",
+                );
+            };
 
-        {
+            if handle
+                .control_tx
+                .send(PipelineControl::SetMode(mode))
+                .is_err()
+            {
+                return RpcResponse::err(
+                    req_id,
+                    "PIPELINE_UNAVAILABLE",
+                    "Voice pipeline control channel is closed",
+                );
+            }
+
             let mut guard = self
                 .state
                 .write()
@@ -2526,31 +2607,48 @@ impl ControlPlane {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let (cfg, _, _, _) = self.snapshot_state();
-        let vp_path = cfg.effective_voiceprint_path();
-        let mut store = match VoiceprintStore::load(&vp_path) {
-            Ok(s) => s,
-            Err(e) => return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string()),
+        let (removed_count, enrolled, remaining_profiles) = {
+            let _mut_guard = self.mutation_mutex.lock().await;
+            let (cfg, _, _, handle) = self.snapshot_state();
+            let vp_path = cfg.effective_voiceprint_path();
+            let mut store = match VoiceprintStore::load(&vp_path) {
+                Ok(s) => s,
+                Err(e) => return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string()),
+            };
+
+            let removed_count = if let Some(name) = profile {
+                usize::from(store.profiles.remove(&name).is_some())
+            } else {
+                let n = store.profiles.len();
+                store.profiles.clear();
+                n
+            };
+
+            if let Err(e) = store.save_0600(&vp_path) {
+                return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
+            }
+
+            let next_voiceprint = store
+                .profiles
+                .get("default")
+                .or_else(|| store.profiles.values().next())
+                .cloned();
+            if let Some(h) = handle {
+                let _ = h
+                    .control_tx
+                    .send(PipelineControl::UpdateVoiceprint(next_voiceprint));
+            }
+
+            let enrolled = !store.profiles.is_empty();
+            let remaining_profiles: Vec<String> = store.profiles.keys().cloned().collect();
+            (removed_count, enrolled, remaining_profiles)
         };
 
-        let removed_count = if let Some(name) = profile {
-            usize::from(store.profiles.remove(&name).is_some())
-        } else {
-            let n = store.profiles.len();
-            store.profiles.clear();
-            n
-        };
-
-        if let Err(e) = store.save_0600(&vp_path) {
-            return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
-        }
-
-        let enrolled = !store.profiles.is_empty();
         self.publish_event(
             "voice.voiceprint.updated",
             json!({
                 "enrolled": enrolled,
-                "remaining_profiles": store.profiles.keys().collect::<Vec<_>>(),
+                "remaining_profiles": remaining_profiles,
             }),
         );
 
@@ -2867,6 +2965,7 @@ mod tests {
             config_path: dir.join("pace.json"),
             secrets_path: secrets_path.clone(),
             devices_path: dir.join("devices.json"),
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
             data_dir: dir.join("data"),
             cfg: AppConfig::default(),
             secrets: HashMap::new(),
@@ -3220,6 +3319,7 @@ mod tests {
             config_path: config_path.clone(),
             secrets_path: dir.join("secrets.json"),
             devices_path: dir.join("devices.json"),
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
             data_dir: data_dir.clone(),
             cfg: initial_cfg,
             secrets: HashMap::new(),
@@ -3544,6 +3644,7 @@ mod tests {
             config_path: dir.join("pace.json"),
             secrets_path: dir.join("secrets.json"),
             devices_path: dir.join("devices.json"),
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
             data_dir: data_dir.clone(),
             cfg: initial_cfg,
             secrets: HashMap::new(),
@@ -3740,6 +3841,7 @@ mod tests {
             config_path: dir.join("pace.json"),
             secrets_path: dir.join("secrets.json"),
             devices_path: dir.join("devices.json"),
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
             data_dir: data_dir.clone(),
             cfg: initial_cfg,
             secrets: HashMap::new(),
@@ -3812,6 +3914,324 @@ mod tests {
             "reload_mutex must serialize all pipeline reloads with zero overlap"
         );
         assert_eq!(starter.in_flight.load(Ordering::SeqCst), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_devices_revoke_and_touch_last_seen_never_unrevokes() {
+        let dir = temp_test_dir("revoke-touch-race");
+        let devices_path = dir.join("devices.json");
+        let cp = ControlPlane::for_selftest(&dir, "host".to_string(), "ep".to_string());
+        let shared_lock = cp.devices_lock();
+
+        for iter in 0..25usize {
+            let dev_identity = HostIdentity::generate(Some(format!("dev-{iter}"))).unwrap();
+            let remote_id = dev_identity.endpoint_id();
+            let dev_id = {
+                let _g = shared_lock.lock().await;
+                let mut reg = DeviceRegistry::load(&devices_path).unwrap();
+                let dev =
+                    reg.upsert_device(&remote_id, format!("Pixel {iter}"), DevicePlatform::Android);
+                reg.save_0600(&devices_path).unwrap();
+                dev.device_id
+            };
+
+            let revoke_cp = Arc::clone(&cp);
+            let revoke_id = dev_id.clone();
+            let revoke_task = tokio::spawn(async move {
+                revoke_cp
+                    .handle_request(
+                        "dev_caller",
+                        rpc("rev", "devices.revoke", json!({ "device_id": revoke_id })),
+                    )
+                    .await
+            });
+
+            let mut touch_tasks = Vec::new();
+            for _ in 0..4 {
+                let p = devices_path.clone();
+                let l = Arc::clone(&shared_lock);
+                touch_tasks.push(tokio::spawn(async move {
+                    for _ in 0..8 {
+                        let _ = crate::transport::iroh_app::touch_device_last_seen_locked(
+                            &p, &l, &remote_id,
+                        )
+                        .await;
+                        tokio::task::yield_now().await;
+                    }
+                }));
+            }
+
+            let rev_resp = revoke_task.await.unwrap();
+            assert!(
+                rev_resp.ok,
+                "revoke failed on iter {iter}: {:?}",
+                rev_resp.error
+            );
+            for t in touch_tasks {
+                t.await.unwrap();
+            }
+
+            let final_reg = {
+                let _g = shared_lock.lock().await;
+                DeviceRegistry::load(&devices_path).unwrap()
+            };
+            assert!(
+                final_reg.is_endpoint_active(&remote_id).is_none(),
+                "iter {iter}: revoked device must never be un-revoked by concurrent touch_last_seen"
+            );
+            assert!(
+                final_reg
+                    .devices
+                    .iter()
+                    .any(|d| d.device_id == dev_id && d.revoked_at_unix.is_some()),
+                "iter {iter}: expected revoked_at_unix to be persisted"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn boot_initial_pipeline_racing_with_config_apply_never_drops_config() {
+        struct RecordingConfigStarter {
+            delay: Duration,
+            handle: ActivePipelineHandle,
+            applied_speech_voices: Mutex<Vec<Option<String>>>,
+            applied_harnesses: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl PipelineStarter for RecordingConfigStarter {
+            async fn start_or_reload_speech(
+                &self,
+                cfg: &AppConfig,
+                _secrets: &HashMap<String, String>,
+                _assets: &AssetPaths,
+                _current: Option<&ActivePipelineHandle>,
+            ) -> Result<Option<ActivePipelineHandle>> {
+                tokio::time::sleep(self.delay).await;
+                self.applied_speech_voices
+                    .lock()
+                    .unwrap()
+                    .push(cfg.speech.tts.voice.clone());
+                Ok(Some(self.handle.clone()))
+            }
+
+            async fn start_or_reload_backend(
+                &self,
+                cfg: &AppConfig,
+                _secrets: &HashMap<String, String>,
+                _assets: &AssetPaths,
+                _current: Option<&ActivePipelineHandle>,
+            ) -> Result<Option<ActivePipelineHandle>> {
+                tokio::time::sleep(self.delay).await;
+                self.applied_harnesses
+                    .lock()
+                    .unwrap()
+                    .push(cfg.coordinator.harness.clone());
+                Ok(Some(self.handle.clone()))
+            }
+        }
+
+        let dir = temp_test_dir("boot-race");
+        let data_dir = dir.join("data");
+        populate_all_dummy_assets(&data_dir);
+
+        let backend = MockBackend::new();
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
+        let starter = Arc::new(RecordingConfigStarter {
+            delay: Duration::from_millis(50),
+            handle: ActivePipelineHandle {
+                control_tx,
+                backend,
+            },
+            applied_speech_voices: Mutex::new(Vec::new()),
+            applied_harnesses: Mutex::new(Vec::new()),
+        });
+
+        let mut initial_cfg = AppConfig::default();
+        initial_cfg.transport.mode = "app".to_string();
+        initial_cfg.speech.tts.voice = Some("michael".to_string());
+        initial_cfg.listening.speaker_verif.voiceprint_path = Some(dir.join("voiceprint.json"));
+
+        let cp = ControlPlane::new(ControlPlaneInit {
+            host_name: "desk-linux".to_string(),
+            host_endpoint_id: "ep_boot_race".to_string(),
+            config_path: dir.join("pace.json"),
+            secrets_path: dir.join("secrets.json"),
+            devices_path: dir.join("devices.json"),
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
+            data_dir: data_dir.clone(),
+            cfg: initial_cfg,
+            secrets: HashMap::new(),
+            assets_paths: AssetPaths::resolve(Some(&data_dir), None, None, None, None, None),
+            pipeline_handle: None,
+            pipeline_starter: starter.clone(),
+            validation_base_urls: HashMap::new(),
+        });
+
+        let boot_cp = Arc::clone(&cp);
+        let boot_task = tokio::spawn(async move { boot_cp.boot_initial_pipeline().await });
+
+        // Yield so boot_initial_pipeline enters its slow boot while config.apply arrives.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let apply_resp = cp
+            .handle_request(
+                "dev_1",
+                rpc(
+                    "cfg_race",
+                    "config.apply",
+                    json!({
+                        "tts": { "mode": "local", "provider": "pocket", "voice": "eve" },
+                        "coordinator": { "harness": "codex", "workspace_dir": dir.to_string_lossy() },
+                        "listening_mode": "wake-window"
+                    }),
+                ),
+            )
+            .await;
+        assert!(apply_resp.ok, "config.apply failed: {:?}", apply_resp.error);
+        let boot_res = boot_task.await.unwrap();
+        assert!(
+            boot_res.is_ok(),
+            "boot_initial_pipeline failed: {boot_res:?}"
+        );
+
+        // The last speech reload and backend reload MUST reflect the config.apply values.
+        let voices = starter.applied_speech_voices.lock().unwrap().clone();
+        let harnesses = starter.applied_harnesses.lock().unwrap().clone();
+        assert_eq!(
+            voices.last().cloned().flatten().as_deref(),
+            Some("eve"),
+            "expected final applied TTS voice 'eve', got {voices:?}"
+        );
+        assert_eq!(
+            harnesses.last().map(String::as_str),
+            Some("codex"),
+            "expected final applied harness 'codex', got {harnesses:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_enroll_reset_sends_live_update_voiceprint_clear() {
+        let dir = temp_test_dir("vp-reset");
+        let cp = ControlPlane::for_selftest(&dir, "host".to_string(), "ep".to_string());
+        let vp_path = dir.join("voiceprint.json");
+
+        let mut store = VoiceprintStore::default();
+        store.profiles.insert(
+            "default".to_string(),
+            crate::speech::speaker::VoiceprintProfile {
+                name: "default".to_string(),
+                model_sha256: "abc123".to_string(),
+                centroid: vec![1.0, 0.0],
+                loo_min: 0.7,
+                loo_mean: 0.8,
+                loo_max: 0.9,
+                t_base: 0.55,
+                t_strict: 0.65,
+                clip_count: 5,
+                enrolled_at_unix: 1_700_000_000,
+            },
+        );
+        store.save_0600(&vp_path).unwrap();
+
+        let backend = MockBackend::new();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        cp.set_pipeline_handle(ActivePipelineHandle {
+            control_tx,
+            backend,
+        })
+        .await;
+
+        let resp = cp
+            .handle_request("dev_1", rpc("vr1", "voice.enroll.reset", json!({})))
+            .await;
+        assert!(resp.ok, "unexpected error: {:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["enrolled"], false);
+
+        let ctrl = control_rx
+            .try_recv()
+            .expect("voice.enroll.reset must notify live pipeline");
+        assert!(
+            matches!(ctrl, PipelineControl::UpdateVoiceprint(None)),
+            "expected UpdateVoiceprint(None)"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_keys_and_config_mutations_preserve_all_updates() {
+        let dir = temp_test_dir("concurrent-rmw");
+        let data_dir = dir.join("data");
+        populate_all_dummy_assets(&data_dir);
+
+        let cp = ControlPlane::new(ControlPlaneInit {
+            host_name: "desk-linux".to_string(),
+            host_endpoint_id: "ep_rmw".to_string(),
+            config_path: dir.join("pace.json"),
+            secrets_path: dir.join("secrets.json"),
+            devices_path: dir.join("devices.json"),
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
+            data_dir: data_dir.clone(),
+            cfg: AppConfig::default(),
+            secrets: HashMap::new(),
+            assets_paths: AssetPaths::resolve(Some(&data_dir), None, None, None, None, None),
+            pipeline_handle: None,
+            pipeline_starter: Arc::new(NoopPipelineStarter),
+            validation_base_urls: HashMap::new(),
+        });
+
+        let k1 = cp.handle_request(
+            "dev_1",
+            rpc(
+                "k1",
+                "keys.set",
+                json!({ "provider": "inworld", "api_key": "inworld-key-1234567890", "validate": false }),
+            ),
+        );
+        let k2 = cp.handle_request(
+            "dev_2",
+            rpc(
+                "k2",
+                "keys.set",
+                json!({ "provider": "fish", "api_key": "fish-key-0987654321", "validate": false }),
+            ),
+        );
+        let c1 = cp.handle_request(
+            "dev_1",
+            rpc("c1", "config.apply", json!({ "ack_policy": "none" })),
+        );
+        let c2 = cp.handle_request(
+            "dev_2",
+            rpc("c2", "config.apply", json!({ "host_denoiser": "off" })),
+        );
+
+        let (rk1, rk2, rc1, rc2) = tokio::join!(k1, k2, c1, c2);
+        assert!(rk1.ok, "rk1={:?}", rk1.error);
+        assert!(rk2.ok, "rk2={:?}", rk2.error);
+        assert!(rc1.ok, "rc1={:?}", rc1.error);
+        assert!(rc2.ok, "rc2={:?}", rc2.error);
+
+        let stored_secrets: HashMap<String, String> =
+            serde_json::from_str(&fs::read_to_string(dir.join("secrets.json")).unwrap()).unwrap();
+        assert_eq!(
+            stored_secrets.get("INWORLD_API_KEY").map(String::as_str),
+            Some("inworld-key-1234567890")
+        );
+        assert_eq!(
+            stored_secrets.get("FISH_API_KEY").map(String::as_str),
+            Some("fish-key-0987654321")
+        );
+
+        let persisted_cfg: AppConfig =
+            serde_json::from_str(&fs::read_to_string(dir.join("pace.json")).unwrap()).unwrap();
+        assert_eq!(persisted_cfg.ack_policy, AckPolicy::None);
+        assert_eq!(persisted_cfg.audio.host_denoiser, HostDenoiserMode::Off);
 
         let _ = fs::remove_dir_all(&dir);
     }

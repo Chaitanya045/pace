@@ -1,5 +1,5 @@
 use crate::pairing::{
-    DevicePlatform, DeviceRegistry, HostIdentity, PairingManager, build_pairing_uri,
+    DevicePlatform, DeviceRegistry, HostIdentity, PairedDevice, PairingManager, build_pairing_uri,
     parse_pairing_uri, render_terminal_qr,
 };
 use crate::speech::{pcm_pipe::PipeMediaSource, vad::IngressAudio};
@@ -17,7 +17,7 @@ use opus2::{Application, Bitrate, Channels, Decoder, Encoder};
 use rubato::{FftFixedInOut, Resampler};
 use serde::Serialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -467,6 +467,7 @@ impl SilenceFeeder {
 pub struct IrohAppServerConfig {
     pub identity: HostIdentity,
     pub devices_path: PathBuf,
+    pub devices_lock: Arc<Mutex<()>>,
     pub relay_url: Option<String>,
     pub force_pair_mode: bool,
     pub loopback_only: bool,
@@ -491,8 +492,24 @@ struct ActiveDownlinkSlot {
     tx: mpsc::UnboundedSender<OutboundTurn>,
 }
 
+/// Shared helper for atomic load -> `touch_last_seen` -> `save_0600` under the shared `devices_lock`.
+pub(crate) async fn touch_device_last_seen_locked(
+    devices_path: &Path,
+    devices_lock: &Mutex<()>,
+    remote_id: &iroh::EndpointId,
+) -> Option<String> {
+    let _guard = devices_lock.lock().await;
+    let mut reg = DeviceRegistry::load(devices_path).ok()?;
+    let id = reg.is_endpoint_active(remote_id)?.device_id.clone();
+    reg.touch_last_seen(remote_id);
+    let _ = reg.save_0600(devices_path);
+    Some(id)
+}
+
 struct DaemonSharedState {
-    registry: Mutex<DeviceRegistry>,
+    // Shared with ControlPlane to serialize all devices.json load/mutate/save operations.
+    // Leaf lock: NEVER hold while awaiting network I/O or acquiring any other lock.
+    devices_lock: Arc<Mutex<()>>,
     pairing_mgr: Mutex<PairingManager>,
     devices_path: PathBuf,
     host_name: String,
@@ -507,18 +524,35 @@ struct DaemonSharedState {
 }
 
 impl DaemonSharedState {
-    async fn reload_registry_from_disk_locked(&self, reg: &mut DeviceRegistry) {
-        if self.devices_path.exists()
-            && let Ok(disk_reg) = DeviceRegistry::load(&self.devices_path)
-        {
-            *reg = disk_reg;
-        }
+    async fn is_endpoint_active(&self, remote_id: &iroh::EndpointId) -> bool {
+        let _guard = self.devices_lock.lock().await;
+        DeviceRegistry::load(&self.devices_path)
+            .map(|reg| reg.is_endpoint_active(remote_id).is_some())
+            .unwrap_or(false)
+    }
+
+    async fn upsert_and_persist(
+        &self,
+        remote_id: &iroh::EndpointId,
+        device_name: String,
+        platform: DevicePlatform,
+    ) -> Result<PairedDevice> {
+        let _guard = self.devices_lock.lock().await;
+        let mut reg = DeviceRegistry::load(&self.devices_path)?;
+        let dev = reg.upsert_device(remote_id, device_name, platform);
+        reg.save_0600(&self.devices_path)?;
+        Ok(dev)
+    }
+
+    async fn touch_active_and_persist(&self, remote_id: &iroh::EndpointId) -> Option<String> {
+        touch_device_last_seen_locked(&self.devices_path, &self.devices_lock, remote_id).await
     }
 
     async fn mark_revoked_and_persist(&self, device_id: &str) {
-        let mut reg = self.registry.lock().await;
-        self.reload_registry_from_disk_locked(&mut reg).await;
-        if reg.revoke(device_id) {
+        let _guard = self.devices_lock.lock().await;
+        if let Ok(mut reg) = DeviceRegistry::load(&self.devices_path)
+            && reg.revoke(device_id)
+        {
             let _ = reg.save_0600(&self.devices_path);
         }
     }
@@ -643,7 +677,10 @@ async fn prepare_iroh_app_daemon(
     let endpoint = bind_server_endpoint(&cfg).await?;
     let endpoint_addr = endpoint.addr();
 
-    let registry = DeviceRegistry::load(&cfg.devices_path)?;
+    let registry = {
+        let _guard = cfg.devices_lock.lock().await;
+        DeviceRegistry::load(&cfg.devices_path)?
+    };
     let mut pairing_mgr = PairingManager::new();
 
     let pairing_uri = if cfg.force_pair_mode || registry.active_devices().is_empty() {
@@ -675,7 +712,7 @@ async fn prepare_iroh_app_daemon(
     };
 
     let state = Arc::new(DaemonSharedState {
-        registry: Mutex::new(registry),
+        devices_lock: cfg.devices_lock,
         pairing_mgr: Mutex::new(pairing_mgr),
         devices_path: cfg.devices_path,
         host_name: cfg.identity.host_name,
@@ -756,8 +793,28 @@ async fn run_prepared_daemon(prepared: PreparedDaemon, shutdown: CancellationTok
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let mut reg = rev_state.registry.lock().await;
-                            rev_state.reload_registry_from_disk_locked(&mut reg).await;
+                            let active_ids: HashSet<String> = {
+                                let _guard = rev_state.devices_lock.lock().await;
+                                DeviceRegistry::load(&rev_state.devices_path)
+                                    .map(|reg| {
+                                        reg.active_devices()
+                                            .into_iter()
+                                            .map(|d| d.device_id.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let to_cancel: Vec<CancellationToken> = {
+                                let sessions = rev_state.active_sessions.lock().await;
+                                sessions
+                                    .iter()
+                                    .filter(|(id, _)| !active_ids.contains(*id))
+                                    .map(|(_, (_, c))| c.clone())
+                                    .collect()
+                            };
+                            for c in to_cancel {
+                                c.cancel();
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -847,11 +904,7 @@ async fn handle_incoming_connection(
     let remote_id = conn.remote_id();
 
     // Fail-closed check before accepting any streams or datagrams.
-    let is_paired = {
-        let mut reg = state.registry.lock().await;
-        state.reload_registry_from_disk_locked(&mut reg).await;
-        reg.is_endpoint_active(&remote_id).is_some()
-    };
+    let is_paired = state.is_endpoint_active(&remote_id).await;
     let has_active_token = {
         let mgr = state.pairing_mgr.lock().await;
         mgr.has_active_token(Instant::now())
@@ -895,7 +948,10 @@ async fn handle_incoming_connection(
     let mut events_rx = state.dispatcher.subscribe_events();
     let mut revocations_rx = state.dispatcher.subscribe_revocations();
 
-    let (device_id, initial_client_ns_active, ack_frame) = if !is_paired {
+    let should_pair = !is_paired
+        || (has_active_token && matches!(first_frame, ControlFrame::PairComplete { .. }));
+
+    let (device_id, initial_client_ns_active, ack_frame) = if should_pair {
         let ControlFrame::PairComplete {
             pair_token,
             device_name,
@@ -934,19 +990,9 @@ async fn handle_incoming_connection(
             return;
         }
 
-        let persist_res = {
-            let mut reg = state.registry.lock().await;
-            state.reload_registry_from_disk_locked(&mut reg).await;
-            let mut next_reg = reg.clone();
-            let dev = next_reg.upsert_device(&remote_id, device_name, platform);
-            match next_reg.save_0600(&state.devices_path) {
-                Ok(()) => {
-                    *reg = next_reg;
-                    Ok(dev)
-                }
-                Err(err) => Err(err),
-            }
-        };
+        let persist_res = state
+            .upsert_and_persist(&remote_id, device_name, platform)
+            .await;
         let device = match persist_res {
             Ok(dev) => dev,
             Err(err) => {
@@ -1007,21 +1053,7 @@ async fn handle_incoming_connection(
             return;
         }
 
-        let active_device_id = {
-            let mut reg = state.registry.lock().await;
-            state.reload_registry_from_disk_locked(&mut reg).await;
-            if let Some(dev) = reg.is_endpoint_active(&remote_id) {
-                let id = dev.device_id.clone();
-                let mut next_reg = reg.clone();
-                next_reg.touch_last_seen(&remote_id);
-                if next_reg.save_0600(&state.devices_path).is_ok() {
-                    *reg = next_reg;
-                }
-                Some(id)
-            } else {
-                None
-            }
-        };
+        let active_device_id = state.touch_active_and_persist(&remote_id).await;
         let Some(device_id) = active_device_id else {
             send_error_and_close(
                 &conn,
@@ -1183,11 +1215,7 @@ async fn handle_incoming_connection(
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let still_active = {
-                                let mut reg = rev_state.registry.lock().await;
-                                rev_state.reload_registry_from_disk_locked(&mut reg).await;
-                                reg.is_endpoint_active(&remote_id).is_some()
-                            };
+                            let still_active = rev_state.is_endpoint_active(&remote_id).await;
                             if !still_active {
                                 rev_conn.close(VarInt::from_u32(CLOSE_CODE_REVOKED), b"revoked");
                                 rev_cancel.cancel();
@@ -1596,6 +1624,16 @@ pub async fn run_app_selftest_with_dispatcher(
     dispatcher: Arc<dyn ControlDispatcher>,
     devices_path: PathBuf,
 ) -> Result<AppSelftestReport> {
+    run_app_selftest_with_dispatcher_and_lock(dispatcher, devices_path, Arc::new(Mutex::new(())))
+        .await
+}
+
+/// Runs the deterministic 6-check loopback selftest sharing `devices_lock` with the caller's dispatcher.
+pub async fn run_app_selftest_with_dispatcher_and_lock(
+    dispatcher: Arc<dyn ControlDispatcher>,
+    devices_path: PathBuf,
+    devices_lock: Arc<Mutex<()>>,
+) -> Result<AppSelftestReport> {
     if devices_path.exists() {
         let _ = std::fs::remove_file(&devices_path);
     }
@@ -1611,6 +1649,7 @@ pub async fn run_app_selftest_with_dispatcher(
         IrohAppServerConfig {
             identity: host_identity,
             devices_path: devices_path.clone(),
+            devices_lock,
             relay_url: None,
             force_pair_mode: true,
             loopback_only: true,
@@ -2289,6 +2328,219 @@ mod tests {
         assert!(report.revoked_device_rejected, "report={report:?}");
         assert!(report.roundtrip_ms > 0.0, "report={report:?}");
 
+        if let Some(parent) = devices_path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn already_paired_endpoint_can_repair_while_token_active() {
+        let devices_path = unique_temp_path("devices-repair.json");
+        let client_identity = HostIdentity::generate(Some("pixel-client".to_string())).unwrap();
+        let mut initial_reg = DeviceRegistry::default();
+        let initial_dev = initial_reg.upsert_device(
+            &client_identity.endpoint_id(),
+            "Old Pixel".to_string(),
+            DevicePlatform::Android,
+        );
+        initial_reg.save_0600(&devices_path).unwrap();
+
+        let host_identity = HostIdentity::generate(Some("pace-repair-host".to_string())).unwrap();
+        let devices_lock = Arc::new(Mutex::new(()));
+        let dispatcher = Arc::new(MockControlDispatcher::new(devices_path.clone()));
+        let (in_tx, _in_rx) = mpsc::unbounded_channel::<IngressAudio>();
+        let (_turn_tx, turn_rx) = mpsc::unbounded_channel::<OutboundTurn>();
+        let (call_started_tx, _call_started_rx) = mpsc::unbounded_channel::<()>();
+        let (control_tx, _control_rx) = mpsc::unbounded_channel::<PipelineControl>();
+        let shutdown = CancellationToken::new();
+
+        let started = spawn_iroh_app_daemon(
+            IrohAppServerConfig {
+                identity: host_identity,
+                devices_path: devices_path.clone(),
+                devices_lock,
+                relay_url: None,
+                force_pair_mode: true,
+                loopback_only: true,
+                print_qr: false,
+            },
+            dispatcher,
+            IrohAppSessionChannels {
+                in_tx,
+                turn_rx,
+                call_started_tx,
+                control_tx,
+            },
+            shutdown.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let server_addr = started.endpoint_addr;
+        let parsed_uri = parse_pairing_uri(
+            started
+                .pairing_uri
+                .as_deref()
+                .expect("force_pair_mode must issue pairing URI"),
+        )
+        .unwrap();
+
+        // 1. Already-paired endpoint sending a WRONG token must still be rejected with PAIR_FAILED.
+        {
+            let ep = Endpoint::builder(presets::Minimal)
+                .secret_key(client_identity.secret_key.clone())
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let conn = ep
+                .connect(server_addr.clone(), PACE_APP_ALPN)
+                .await
+                .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_control_frame(
+                &mut send,
+                &ControlFrame::PairComplete {
+                    pair_token: "wrong-token-9999".to_string(),
+                    device_name: "Bad Rename".to_string(),
+                    platform: DevicePlatform::Android,
+                },
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(reply, Some(ControlFrame::Error { ref code, .. }) if code == "PAIR_FAILED"),
+                "expected PAIR_FAILED, got {reply:?}"
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            ep.close().await;
+        }
+
+        // 2. Already-paired endpoint sending the VALID token succeeds with PairOk and updates name.
+        {
+            let ep = Endpoint::builder(presets::Minimal)
+                .secret_key(client_identity.secret_key.clone())
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let conn = ep
+                .connect(server_addr.clone(), PACE_APP_ALPN)
+                .await
+                .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_control_frame(
+                &mut send,
+                &ControlFrame::PairComplete {
+                    pair_token: parsed_uri.token.clone(),
+                    device_name: "Renamed Pixel".to_string(),
+                    platform: DevicePlatform::Android,
+                },
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    reply,
+                    Some(ControlFrame::PairOk { ref device_id, .. }) if *device_id == initial_dev.device_id
+                ),
+                "expected PairOk for re-pairing, got {reply:?}"
+            );
+            conn.close(VarInt::from_u32(0), b"done");
+            ep.close().await;
+        }
+
+        let updated_reg = DeviceRegistry::load(&devices_path).unwrap();
+        let active = updated_reg.active_devices();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].device_id, initial_dev.device_id);
+        assert_eq!(active[0].name, "Renamed Pixel");
+
+        // 3. After token consumption, sending PairComplete again must fail with EXPECTED_AUTH_HELLO.
+        {
+            let ep = Endpoint::builder(presets::Minimal)
+                .secret_key(client_identity.secret_key.clone())
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let conn = ep
+                .connect(server_addr.clone(), PACE_APP_ALPN)
+                .await
+                .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_control_frame(
+                &mut send,
+                &ControlFrame::PairComplete {
+                    pair_token: parsed_uri.token.clone(),
+                    device_name: "Replay Rename".to_string(),
+                    platform: DevicePlatform::Android,
+                },
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    reply,
+                    Some(ControlFrame::Error { ref code, .. }) if code == "EXPECTED_AUTH_HELLO"
+                ),
+                "expected EXPECTED_AUTH_HELLO after token consumed, got {reply:?}"
+            );
+            ep.close().await;
+        }
+
+        // 4. Normal AuthHello reconnect continues to work cleanly.
+        {
+            let ep = Endpoint::builder(presets::Minimal)
+                .secret_key(client_identity.secret_key.clone())
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let conn = ep
+                .connect(server_addr.clone(), PACE_APP_ALPN)
+                .await
+                .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_control_frame(
+                &mut send,
+                &ControlFrame::AuthHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_ns_active: false,
+                },
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    reply,
+                    Some(ControlFrame::AuthOk { ref device_id, .. }) if *device_id == initial_dev.device_id
+                ),
+                "expected AuthOk after re-pairing, got {reply:?}"
+            );
+            conn.close(VarInt::from_u32(0), b"done");
+            ep.close().await;
+        }
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), started.join_handle).await;
         if let Some(parent) = devices_path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }

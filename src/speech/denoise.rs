@@ -194,10 +194,6 @@ impl GtcrnDenoiser {
                 enh_slice.len()
             );
         }
-        let mut spec_out = [0.0f32; GTCRN_N_BINS * 2];
-        for (dst, &src) in spec_out.iter_mut().zip(enh_slice.iter()) {
-            *dst = if src.is_finite() { src } else { 0.0 };
-        }
 
         let (_, conv_out) = outputs["conv_cache_out"]
             .try_extract_tensor::<f32>()
@@ -209,7 +205,6 @@ impl GtcrnDenoiser {
                 conv_out.len()
             );
         }
-        self.conv_cache.copy_from_slice(conv_out);
 
         let (_, tra_out) = outputs["tra_cache_out"]
             .try_extract_tensor::<f32>()
@@ -221,7 +216,6 @@ impl GtcrnDenoiser {
                 tra_out.len()
             );
         }
-        self.tra_cache.copy_from_slice(tra_out);
 
         let (_, inter_out) = outputs["inter_cache_out"]
             .try_extract_tensor::<f32>()
@@ -233,7 +227,12 @@ impl GtcrnDenoiser {
                 inter_out.len()
             );
         }
-        self.inter_cache.copy_from_slice(inter_out);
+
+        let mut spec_out = [0.0f32; GTCRN_N_BINS * 2];
+        copy_sanitized_f32(&mut spec_out, enh_slice);
+        copy_sanitized_f32(&mut self.conv_cache, conv_out);
+        copy_sanitized_f32(&mut self.tra_cache, tra_out);
+        copy_sanitized_f32(&mut self.inter_cache, inter_out);
 
         let mut out = self.stft.synthesis_hop(&spec_out);
         for s in &mut out {
@@ -244,6 +243,13 @@ impl GtcrnDenoiser {
             };
         }
         Ok(out)
+    }
+}
+
+fn copy_sanitized_f32(dst: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = if s.is_finite() { s } else { 0.0 };
     }
 }
 
@@ -277,6 +283,15 @@ fn validate_gtcrn_io(session: &Session, model_path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn copy_sanitized_f32_replaces_non_finite_values_with_zero() {
+        let mut cache = [f32::NAN; 6];
+        let src = [0.25, f32::NAN, -0.5, f32::INFINITY, f32::NEG_INFINITY, 1.0];
+        copy_sanitized_f32(&mut cache, &src);
+        assert_eq!(cache, [0.25, 0.0, -0.5, 0.0, 0.0, 1.0]);
+        assert!(cache.iter().all(|v| v.is_finite()));
+    }
 
     #[test]
     fn stft_cola_identity_roundtrip_and_exact_delay() {

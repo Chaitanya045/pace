@@ -538,23 +538,13 @@ impl SileroVad {
                 self.raw_delay_buf
                     .push_back((hpf, is_zero, is_synthetic_silence));
             }
-            while self.denoise_in_buf.len() >= GTCRN_HOP {
-                let mut in_256 = [0.0f32; GTCRN_HOP];
-                for slot in &mut in_256 {
-                    *slot = self.denoise_in_buf.pop_front().unwrap_or(0.0);
-                }
-                let out_256 = self
-                    .denoiser
-                    .as_mut()
-                    .expect("denoiser_active checked")
-                    .process_hop_256(&in_256)?;
-                for denoised in out_256 {
-                    let (raw_hpf, raw_is_zero, is_synth) =
-                        self.raw_delay_buf.pop_front().unwrap_or((0.0, true, true));
-                    self.fifo
-                        .push_back((raw_hpf, denoised, raw_is_zero, is_synth));
-                }
-            }
+            let denoiser = self.denoiser.as_mut().expect("denoiser_active checked");
+            pump_denoiser_hops(
+                &mut self.denoise_in_buf,
+                &mut self.raw_delay_buf,
+                &mut self.fifo,
+                |in_256| denoiser.process_hop_256(in_256),
+            )?;
         } else {
             for &s in samples {
                 let is_zero = s == 0;
@@ -659,6 +649,32 @@ impl SileroVad {
 
         Ok(steps)
     }
+}
+
+fn pump_denoiser_hops<F>(
+    denoise_in_buf: &mut VecDeque<f32>,
+    raw_delay_buf: &mut VecDeque<(f32, bool, bool)>,
+    fifo: &mut VecDeque<(f32, f32, bool, bool)>,
+    mut process_hop: F,
+) -> Result<()>
+where
+    F: FnMut(&[f32; GTCRN_HOP]) -> Result<[f32; GTCRN_HOP]>,
+{
+    while denoise_in_buf.len() >= GTCRN_HOP {
+        // Pop both buffers in lockstep before invoking `process_hop` so a denoiser
+        // error cannot leave `raw_delay_buf` skewed ahead of `denoise_in_buf`.
+        let mut in_256 = [0.0f32; GTCRN_HOP];
+        let mut raw_256 = [(0.0f32, true, true); GTCRN_HOP];
+        for i in 0..GTCRN_HOP {
+            in_256[i] = denoise_in_buf.pop_front().unwrap_or(0.0);
+            raw_256[i] = raw_delay_buf.pop_front().unwrap_or((0.0, true, true));
+        }
+        let out_256 = process_hop(&in_256)?;
+        for ((raw_hpf, raw_is_zero, is_synth), denoised) in raw_256.into_iter().zip(out_256) {
+            fifo.push_back((raw_hpf, denoised, raw_is_zero, is_synth));
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1083,6 +1099,67 @@ mod tests {
         assert!(
             resumed_steps[0].is_dtx_zero,
             "re-enabling denoiser must re-seed 256-sample pre-roll guard"
+        );
+    }
+
+    #[test]
+    fn pump_denoiser_hops_keeps_delay_line_aligned_across_errors() {
+        let mut stft = crate::speech::denoise::StftColaProcessor::new();
+        let mut denoise_in_buf: VecDeque<f32> = VecDeque::new();
+        let mut raw_delay_buf: VecDeque<(f32, bool, bool)> = VecDeque::new();
+        let mut fifo: VecDeque<(f32, f32, bool, bool)> = VecDeque::new();
+
+        for _ in 0..GTCRN_HOP {
+            raw_delay_buf.push_back((0.0, true, true));
+        }
+
+        let total = GTCRN_HOP * 6;
+        let signal: Vec<f32> = (0..total)
+            .map(|n| 0.3 * (2.0 * PI * 370.0 * n as f32 / SAMPLE_RATE_HZ).sin())
+            .collect();
+
+        let mut hop_idx = 0usize;
+        for chunk in signal.chunks(GTCRN_HOP) {
+            for &x in chunk {
+                denoise_in_buf.push_back(x);
+                raw_delay_buf.push_back((x, false, false));
+            }
+            let res = pump_denoiser_hops(
+                &mut denoise_in_buf,
+                &mut raw_delay_buf,
+                &mut fifo,
+                |in_256| {
+                    let current = hop_idx;
+                    hop_idx += 1;
+                    let spec = stft.analysis_hop(in_256);
+                    if current == 1 {
+                        anyhow::bail!("simulated transient ORT inference failure");
+                    }
+                    Ok(stft.synthesis_hop(&spec))
+                },
+            );
+            if hop_idx == 2 {
+                assert!(res.is_err());
+            } else {
+                assert!(res.is_ok());
+            }
+            // Delay invariant holds unconditionally on both Ok and Err.
+            assert_eq!(raw_delay_buf.len(), denoise_in_buf.len() + GTCRN_HOP);
+        }
+
+        // After the transient hop-1 failure and hop-2 overlap transition, hops 3..5 must
+        // match Tap A == Tap B to 0-sample skew (< 1e-4).
+        let samples: Vec<_> = fifo.into_iter().collect();
+        // Hop 0 (pre-roll), hop 2 (transition), hops 3, 4, 5 -> 5 hops emitted.
+        assert_eq!(samples.len(), GTCRN_HOP * 5);
+        let mut max_diff = 0.0f32;
+        for &(raw, den, _, is_synth) in &samples[GTCRN_HOP * 2..] {
+            assert!(!is_synth);
+            max_diff = max_diff.max((raw - den).abs());
+        }
+        assert!(
+            max_diff < 1e-4,
+            "Tap A and Tap B must stay aligned after denoiser error, got max_diff={max_diff}"
         );
     }
 }

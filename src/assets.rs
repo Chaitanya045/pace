@@ -123,11 +123,28 @@ pub fn write_bytes_0600(path: &Path, body: &[u8]) -> Result<()> {
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("file"));
-    tmp_name.push(".part");
+    tmp_name.push(format!(".{}.part", uuid::Uuid::new_v4().simple()));
     let tmp = path.with_file_name(tmp_name);
+
+    struct TempCleanup<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+
+    let mut cleanup = TempCleanup {
+        path: &tmp,
+        armed: false,
+    };
     {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -136,6 +153,7 @@ pub fn write_bytes_0600(path: &Path, body: &[u8]) -> Result<()> {
         let mut f = opts
             .open(&tmp)
             .with_context(|| format!("Failed to create 0600 file {}", tmp.display()))?;
+        cleanup.armed = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -143,9 +161,11 @@ pub fn write_bytes_0600(path: &Path, body: &[u8]) -> Result<()> {
         }
         f.write_all(body)?;
         f.flush()?;
+        f.sync_all()?;
     }
     fs::rename(&tmp, path)
         .with_context(|| format!("Failed to move {} to {}", tmp.display(), path.display()))?;
+    cleanup.armed = false;
     Ok(())
 }
 
@@ -1307,6 +1327,83 @@ mod tests {
         write_secrets_0600(&path, &map).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_bytes_0600_concurrent_writes_leave_intact_content_and_no_temp_files() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!("pace-wconc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("devices.json");
+
+        let workers = 8usize;
+        let iters = 16usize;
+        let barrier = Barrier::new(workers);
+        let mut valid_payloads = HashSet::with_capacity(workers * iters);
+        for w in 0..workers {
+            for i in 0..iters {
+                valid_payloads.insert(format!(
+                    r#"{{"worker":{w},"iter":{i},"pad":"{}"}}"#,
+                    "a".repeat(256)
+                ));
+            }
+        }
+
+        std::thread::scope(|s| {
+            for w in 0..workers {
+                let target_ref = &target;
+                let barrier_ref = &barrier;
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    for i in 0..iters {
+                        let body =
+                            format!(r#"{{"worker":{w},"iter":{i},"pad":"{}"}}"#, "a".repeat(256));
+                        write_bytes_0600(target_ref, body.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+
+        let final_body = fs::read_to_string(&target).unwrap();
+        assert!(
+            valid_payloads.contains(&final_body),
+            "final file content was corrupted or truncated: {final_body}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Verify zero leftover `.part` temp files after concurrent writes.
+        let leftover_parts: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            leftover_parts.is_empty(),
+            "unexpected leftover .part temp files: {leftover_parts:?}"
+        );
+
+        // Verify rename failure also cleans up its unique `.part` temp file.
+        let existing_dir = dir.join("cannot-replace-dir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        assert!(write_bytes_0600(&existing_dir, b"secret").is_err());
+        let leftover_after_err: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "temp file leaked after rename failure: {leftover_after_err:?}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
