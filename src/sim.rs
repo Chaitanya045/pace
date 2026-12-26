@@ -23,7 +23,7 @@ use crate::speech::{
     turn::SmartTurnDetector,
     vad::{IngressAudio, OnsetHysteresis, SileroVad},
 };
-use crate::transport::{SimPcmTransport, discord_dave::DiscordDaveTransport, sip_rtp};
+use crate::transport::SimPcmTransport;
 use crate::voice_loop::{ApprovalGateOutcome, evaluate_approval_gate};
 use anyhow::{Context, Result};
 use reqwest::Client;
@@ -1068,19 +1068,6 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         && s6_prompt_injection_and_always_ban_blocked
         && s6_no_substring_false_drops;
 
-    let sip_ready = match sip_rtp::run_loopback_selftest().await {
-        Ok(rep) => {
-            rep.registered
-                && rep.invite_200_ok
-                && rep.unauth_challenge_401
-                && rep.no_g722_advertised
-        }
-        Err(e) => {
-            errors.push(format!("sip_loopback_selftest: {e}"));
-            false
-        }
-    };
-
     let self_rss_mb = crate::speech::read_process_peak_rss_mb(std::process::id());
     let tts_child_rss_mb = tts.child_peak_rss_mb().await;
     let tts_restart_count = tts.restart_count().await;
@@ -1113,6 +1100,37 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         .unwrap_or(0.0);
     let scenario_cloud_sum: f64 = results.values().map(|m| m.cloud_cost_usd).sum();
 
+    let app_selftest_dir = std::env::temp_dir().join(format!(
+        "pace-sim-app-selftest-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::create_dir_all(&app_selftest_dir);
+    let app_cp = crate::control_plane::ControlPlane::for_selftest(
+        &app_selftest_dir,
+        "pace-sim-selftest".to_string(),
+        "sim-selftest-endpoint".to_string(),
+    );
+    let app_selftest_res = crate::transport::iroh_app::run_app_selftest_with_dispatcher(
+        app_cp,
+        app_selftest_dir.join("devices.json"),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&app_selftest_dir);
+    let app_transport_ready = match app_selftest_res {
+        Ok(r) => {
+            r.unauthorized_rejected
+                && r.qr_pairing_ok
+                && r.token_replay_rejected
+                && r.paired_reconnect_and_rpc_ok
+                && r.opus_datagram_roundtrip_ok
+                && r.revoked_device_rejected
+        }
+        Err(e) => {
+            errors.push(format!("app_selftest failed: {e}"));
+            false
+        }
+    };
+
     let all_checks_ok = s1_launched_worktree
         && s2_no_premature_cutoff
         && s3_disambiguated_no_uuid
@@ -1122,11 +1140,11 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         && s4b_approved_exact_fifo
         && s5_batched_three_and_barged_in
         && s6_intentional_voice_ok
+        && app_transport_ready
         && !spoke_reasoning
         && protocol_violations.is_empty()
         && orphan_coordinator_threads == 0
         && restart_idempotent
-        && sip_ready
         && errors.is_empty();
 
     let out_json = json!({
@@ -1149,8 +1167,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
         "simulated_cloud": cfg.is_simulated_cloud(),
         "transport_ready": {
             "sim": true,
-            "sip": sip_ready,
-            "discord_dave": DiscordDaveTransport::is_ready()
+            "app_iroh": app_transport_ready
         },
         "resources": {
             "self_peak_rss_mb": round2(self_rss_mb),
@@ -1176,10 +1193,10 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
             "s4b_approved_exact_fifo": s4b_approved_exact_fifo,
             "s5_batched_three_and_barged_in": s5_batched_three_and_barged_in,
             "s6_intentional_voice_ok": s6_intentional_voice_ok,
+            "app_transport_ready": app_transport_ready,
             "spoke_reasoning_false": !spoke_reasoning,
             "zero_protocol_violations": protocol_violations.is_empty(),
-            "zero_orphan_coordinators": orphan_coordinator_threads == 0 && restart_idempotent,
-            "sip_ready": sip_ready
+            "zero_orphan_coordinators": orphan_coordinator_threads == 0 && restart_idempotent
         },
         "intentional_voice_checks": {
             "fifo_32ms_spike_rejected": s6_fifo_32ms_spike_rejected,
@@ -1212,7 +1229,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
 
     if !all_checks_ok {
         anyhow::bail!(
-            "PACE sim check failure (s1={s1_launched_worktree}, s2={s2_no_premature_cutoff}, s3={s3_disambiguated_no_uuid}, hydrated={hydrated_approval_ok}, notify_only={notify_only_refused_voice}, s4a={s4a_rejected_filler}, s4b={s4b_approved_exact_fifo}, s5={s5_batched_three_and_barged_in}, s6={s6_intentional_voice_ok}, spoke_reasoning={spoke_reasoning}, violations={}, orphans={orphan_coordinator_threads}, restart_idempotent={restart_idempotent}, sip={sip_ready}, errors={})",
+            "PACE sim check failure (s1={s1_launched_worktree}, s2={s2_no_premature_cutoff}, s3={s3_disambiguated_no_uuid}, hydrated={hydrated_approval_ok}, notify_only={notify_only_refused_voice}, s4a={s4a_rejected_filler}, s4b={s4b_approved_exact_fifo}, s5={s5_batched_three_and_barged_in}, s6={s6_intentional_voice_ok}, app_transport={app_transport_ready}, spoke_reasoning={spoke_reasoning}, violations={}, orphans={orphan_coordinator_threads}, restart_idempotent={restart_idempotent}, errors={})",
             protocol_violations.len(),
             errors.len()
         );

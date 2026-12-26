@@ -1,65 +1,83 @@
 # PACE
 
-PACE (Pocket Agent Control Engine) is a single-binary Rust voice bridge for coding agents. Keep your phone locked in a pocket with Bluetooth earbuds over Discord Voice DAVE E2EE or SIP/RTP over Tailscale to talk to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or any custom CLI coding agent in the workspace directory you choose.
+PACE (Pocket Agent Control Engine) is a single-binary Rust voice bridge for coding agents. Keep your Android phone locked in a pocket with Bluetooth earbuds over a direct, encrypted Iroh QUIC connection to talk to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or any custom CLI coding agent in the workspace directory you choose.
 
 PACE runs zero custom LLM brain. Your chosen coding agent handles all reasoning and tools, guided by a portable `pace-voice` Agent Skill (`skills/pace-voice/SKILL.md`) that PACE installs globally without modifying `AGENTS.md` in any workspace.
 
 ## Highlights
 
-- Multi-harness `ConversationBackend` support: `t3code` (T3 Code v2 `@effect/rpc` WebSocket coordinator thread), `opencode` (`opencode run --format json`), `claude` (`claude -p --output-format stream-json`), `codex` (`codex exec --json`), and `custom-cli`.
-- Portable `pace-voice` Agent Skill (`skills/pace-voice/SKILL.md`) installed automatically by `pace setup` or on demand with `pace install-skill` into `~/.agents/skills/pace-voice/SKILL.md` and existing harness skill directories, primed once on turn 1 of a new session.
-- User-chosen workspace directory (`coordinator.workspace_dir` or `--workspace`) on your machine with zero dummy projects and zero `AGENTS.md` edits.
-- Six speech presets covering local ONNX and Pocket TTS, local Phonon 31M Q8, hybrid OpenRouter STT (`deepgram/nova-3` or `openai/whisper-large-v3-turbo`), hybrid Deepgram STT, featherweight cloud speech, and T3 `audio.cpp`.
-- 4-stage intentional-voice cascade (`voiceprint-smart`, `wake-window`, `open-filtered`): hardened Silero VAD v6 + 80 Hz HPF + SFM/pitch/siren gating, local 3D-Speaker CAM++ voiceprint verification, streaming `backchannel-fp32` nod suppression, local streaming Zipformer2 KWS (`Hey PACE` / `Okay PACE`), and pre-dispatch DDSD fast-path + OpenRouter ZDR micro-gate.
-- Two-mode `ApprovalPolicy` for T3 Code (`notify-only` default, opt-in `voice-strict`) with `orchestration.getThreadProjection` command hydration, strict `VerifiedOwner` voiceprint enforcement when enrolled, and automatic `notify-only` downgrade for commands over 160 characters.
-- Configurable `AckPolicy` (`earcon` default warm 90 ms chime, plus opt-in `none` and `reflex-ack`), paired with immediate pre-tool clause flushing so agent progress sentences speak before slow tools finish.
+- **QR-first Android app onboarding over Iroh QUIC (`pace/app/1`)**: Run bare `pace` on your workstation to print a terminal QR code and manual pairing code immediately — even before ONNX models are downloaded. Scan from the PACE Android app to authenticate via Ed25519 endpoint identity, configure API keys, browse host workspaces, download verified speech assets with live progress, and hot-reload speech or agent backends without restarting the daemon.
+- **Dual-tap GTCRN neural host denoising (`gtcrn_simple.onnx`)**: Streaming 16 kHz STFT/ISTFT GTCRN denoising runs on the host with an exact 256-sample delay line so Tap A (raw 80 Hz HPF audio) preserves adaptive noise-floor tracking and CAM++ speaker verification while Tap B (denoised audio) feeds Silero VAD v6 and spectral harmonicity analysis. Automatically bypassed when the Android app signals hardware/client noise suppression is active.
+- **Live API key validation, dynamic model catalog, and hot-reload**: Validate provider keys (`OpenRouter`, `Deepgram`, `OpenAI`, `Anthropic`, `Groq`, `Mistral`, `Inworld`, `Fish`, `OpenCode Go`) from the Android app, refresh live STT/TTS/DDSD/agent model catalogs, save keys atomically with Unix `0600` permissions, and hot-reload speech engines or coding-agent backends live via `config.apply`.
+- **Multi-harness `ConversationBackend` support**: `t3code` (T3 Code v2 `@effect/rpc` WebSocket coordinator thread), `opencode` (`opencode run --format json`), `claude` (`claude -p --output-format stream-json`), `codex` (`codex exec --json`), and `custom-cli`.
+- **Portable `pace-voice` Agent Skill**: `skills/pace-voice/SKILL.md` is installed automatically by `pace setup` or on demand with `pace install-skill` into `~/.agents/skills/pace-voice/SKILL.md` and existing harness skill directories, primed once on turn 1 of a new session.
+- **User-chosen workspace directory**: Pick any directory on your machine (`coordinator.workspace_dir`, `--workspace`, or `workspaces.browse` from the Android app) with zero dummy projects and zero `AGENTS.md` edits.
+- **Six speech presets**: Local ONNX + Pocket TTS, local Phonon 31M Q8, hybrid OpenRouter STT (`deepgram/nova-3` or `openai/whisper-large-v3-turbo`), hybrid Deepgram STT, featherweight cloud speech, and T3 `audio.cpp`.
+- **4-stage intentional-voice cascade** (`voiceprint-smart`, `wake-window`, `open-filtered`): hardened Silero VAD v6 + 80 Hz HPF + GTCRN dual-tap denoiser + SFM/pitch/siren gating, local 3D-Speaker CAM++ voiceprint verification, streaming `backchannel-fp32` nod suppression, local streaming Zipformer2 KWS (`Hey PACE` / `Okay PACE`), and pre-dispatch DDSD fast-path + OpenRouter ZDR micro-gate.
+- **Two-mode `ApprovalPolicy` for T3 Code** (`notify-only` default, opt-in `voice-strict`): `orchestration.getThreadProjection` command hydration, strict `VerifiedOwner` voiceprint enforcement when enrolled, interactive Approve Once / Decline actions in the PACE Android app, and automatic `notify-only` downgrade for commands over 160 characters.
+- **Configurable `AckPolicy`** (`earcon` default warm 90 ms chime, plus opt-in `none` and `reflex-ack`), paired with immediate pre-tool clause flushing so agent progress sentences speak before slow tools finish.
 
 ## Quickstart
 
-Install PACE on Linux `x86_64`, Linux `aarch64`, or macOS Apple Silicon.
+Install PACE on Linux (`x86_64`, `aarch64`) or macOS (`aarch64`).
 
 ```sh
 cargo binstall pace-voice
-# Or build from source with Discord Voice DAVE enabled (requires cmake and a C compiler, or libopus-dev):
-cargo build --release --features discord-dave-bundled-opus
+# Or build from source (requires cmake and libopus-dev, or use --features bundled-opus):
+cargo build --release
 ```
 
-Run the 5-step interactive setup wizard. It configures Discord Voice or SIP over Tailscale, chooses local or cloud speech (including OpenRouter), selects your coding agent harness and workspace directory, installs the global `pace-voice` skill, downloads SHA-256-verified speech assets into `~/.local/share/pace`, and runs local smoke checks.
+Start the PACE daemon on your workstation. On a fresh machine with no paired Android devices, `pace` starts in QR pairing mode immediately (without blocking on ONNX model downloads):
+
+```sh
+MALLOC_ARENA_MAX=2 pace
+```
+
+Scan the printed QR code in the PACE Android app to pair your phone, enter any optional API keys, pick your coding-agent harness and workspace directory, and trigger SHA-256-verified asset downloads from your phone.
+
+To pair an additional Android device later, run:
+
+```sh
+pace pair
+```
+
+If you prefer terminal-driven setup before starting the daemon, run the 5-step interactive setup wizard:
 
 ```sh
 pace setup
 ```
 
-If you choose T3 Code, issue a scoped orchestration token and register your chosen workspace directory if `pace setup` could not invoke the `t3` CLI.
+If you choose T3 Code, issue a scoped orchestration token and register your chosen workspace directory if `pace setup` could not invoke the `t3` CLI:
 
 ```sh
 export PACE_T3_TOKEN="$(t3 auth session issue --scope orchestration:read --scope orchestration:operate --ttl 30d --label pace-voice --token-only)"
 t3 project add /path/to/your/workspace
 ```
 
-Start PACE and join your Discord voice channel, or call over Tailscale with Linphone in SIP mode.
-
-```sh
-MALLOC_ARENA_MAX=2 pace start --config ~/.config/pace/pace.json
-```
-
 ## Architecture
 
 ```text
-Phone in pocket (Bluetooth earbuds)
-  |  Discord Voice DAVE E2EE (48 kHz Opus + Krisp)   OR   Linphone SIP/RTP over Tailscale
+Android phone in pocket (Bluetooth earbuds)
+  |  PACE Android app over Iroh QUIC (ALPN: pace/app/1, Ed25519 mTLS)
+  |  - Reliable BiStream: length-prefixed JSON control plane & live events
+  |  - Unreliable QUIC Datagrams: 20 ms VoIP Opus (16/24/48 kHz uplink, 24 kHz downlink)
   v
 PACE single binary (Rust)
-  - Stage 1: Hardened Silero VAD v6 (strict 512-sample FIFO, 80 Hz HPF, DTX-aware adaptive floor, SFM/pitch/siren, 5-of-7 onset) + 2-tier Smart Turn v3.2
-  - Stage 2: Local 3D-Speaker CAM++ voiceprint verification (raw HPF voiced PCM) + streaming backchannel-fp32 + adaptive Duck-and-Verify barge-in
-  - Stage 3/4: Local Zipformer2 KWS (wake-window) + pre-dispatch DDSD fast-path & OpenRouter ZDR micro-gate (runs before playback cancel or coordinator dispatch)
+  - ControlPlane (boots before ONNX): QR pairing, 0600 device registry & API keys,
+    key validation, live model catalog, workspace browser, resumable asset downloader, hot-reload
+  - Stage 1: Hardened Silero VAD v6 (strict 512-sample FIFO, 80 Hz HPF, dual-tap GTCRN denoiser,
+    DTX-aware adaptive floor on raw Tap A, SFM/pitch/siren, 5-of-7 onset) + 2-tier Smart Turn v3.2
+  - Stage 2: Local 3D-Speaker CAM++ voiceprint verification (raw HPF voiced PCM)
+    + streaming backchannel-fp32 + adaptive Duck-and-Verify barge-in
+  - Stage 3/4: Local Zipformer2 KWS (wake-window) + pre-dispatch DDSD fast-path
+    & OpenRouter ZDR micro-gate (runs before playback cancel or coordinator dispatch)
   - CancelAwarePcmPipe (<25 ms cutoff) + SmartClauseChunker
   - STT: Local (Moonshine v2 Small, Parakeet TDT v2, Cohere Nano, Moonshine Tiny, T3 audio.cpp)
          OR Cloud (OpenRouter Deepgram Nova-3 / Whisper, Deepgram Nova-3, Groq, OpenCode Go, Mistral, OpenAI)
   - TTS: Local (Kyutai Pocket 100M wer_rl, Phonon 31M Q8, T3 audio.cpp)
          OR Cloud (Inworld TTS-2 Flash WS, Deepgram Aura-2 WS, OpenRouter, Fish, OpenAI)
   - Host safety: getThreadProjection approval hydration, 160-char voice cap, VerifiedOwner voiceprint gate,
-                 negation-first classifier, acceptAlways and acceptForSession ban, owner allowlist
+                 negation-first classifier, acceptAlways and acceptForSession ban, paired-device allowlist
   - AckPolicy (earcon default, none, reflex-ack) + portable pace-voice skill priming
   v
 Coding agent harness (in your chosen workspace directory)
@@ -72,7 +90,7 @@ Coding agent harness (in your chosen workspace directory)
 
 ## Speech presets
 
-Choose a preset in `pace setup` or `pace init --preset <name>`.
+Choose a preset in the PACE Android app, `pace setup`, or `pace init --preset <name>`.
 
 | Preset | Alias | STT | TTS | Speech keys | Notes |
 |---|---|---|---|---|---|
@@ -87,7 +105,7 @@ Starter examples for all 6 presets live in `configs/`.
 
 ## Coding agent harnesses and the `pace-voice` skill
 
-Set `coordinator.harness` in config (or pass `--harness <name> --workspace <dir> [--model <slug>]`) to pick any supported harness:
+Set `coordinator.harness` in config (or pass `--harness <name> --workspace <dir> [--model <slug>]`, or switch live from the PACE Android app) to pick any supported harness:
 
 - `t3code` (default): Connects over `@effect/rpc` WebSocket to one persistent coordinator thread. Resolves binding via `--thread-id`, `coordinator-state.json`, active `PACE Voice` title lookup (matching `coordinator.workspace_dir` or `coordinator.project_id` when set), or a fresh `orchestration.launchThread` call. Fails loudly with an actionable `t3 project add` hint if `workspace_dir` is not yet registered in T3 Code.
 - `opencode`: Spawns `opencode run --format json --dir <workspace>` and resumes the saved `session_id` across turns (works with OpenRouter, OpenCode Go, or local Ollama models).
@@ -105,7 +123,7 @@ PACE filters bystanders, ambient noise, backchannel nods (`mm-hmm`, `right`), an
 - `wake-window` (recommended for 100% local offline): Runs local streaming Zipformer2 KWS (`Hey PACE`, `Okay PACE`, `Stop listening`) while in standby and opens a 20 s active conversation window (30 s for pending approvals) after each reply finishes.
 - `open-filtered`: Keeps the mic open through Stage-1 acoustic DSP, backchannel suppression, and pre-dispatch DDSD filtering without requiring a wake word.
 
-Enroll your voiceprint offline from 2–5 short 16 kHz PCM16 WAV clips or live inside Discord voice:
+Enroll your voiceprint offline from 2–5 short 16 kHz PCM16 WAV clips, or live inside the PACE Android app:
 
 ```sh
 pace enroll --from-wavs clip1.wav clip2.wav clip3.wav clip4.wav clip5.wav
@@ -113,7 +131,18 @@ pace enroll --test probe.wav
 pace enroll --reset
 ```
 
-In Discord voice, owner-allowlisted slash commands control listening live: `/enroll [profile]`, `/mode <voiceprint-smart|wake-window|open-filtered>`, `/listen`, and `/standby` (plus `/join`, `/leave`, `/status`).
+## Device pairing and management
+
+Every paired Android device is authenticated by its Iroh Ed25519 endpoint identity and recorded in `~/.config/pace/devices.json` (`0600`). Unpaired endpoints are rejected at the QUIC handshake boundary unless an unexpired single-use pairing token is active.
+
+```sh
+pace                                   # Start daemon (auto-prints QR when 0 devices are paired)
+pace pair                              # Start daemon with a fresh QR code to pair another device
+pace devices list [--json]             # List paired and revoked devices
+pace devices revoke <device_id>        # Immediately revoke a device
+pace devices revoke-all                # Revoke all paired devices
+pace app-selftest                      # Run loopback Iroh QUIC + Opus + RPC self-test
+```
 
 ## Approval and acknowledgment policies
 
@@ -121,8 +150,8 @@ In Discord voice, owner-allowlisted slash commands control listening live: `/enr
 
 For `t3code`, shell events omit command details on pending runtime requests. PACE calls `orchestration.getThreadProjection` to hydrate the exact `requestId` prompt before announcing anything aloud.
 
-- `notify-only` (default): PACE speaks the hydrated command aloud, posts Discord `Approve Once` and `Decline` buttons in the companion channel, and refuses spoken approval locally without sending a wire decision. CLI harnesses always run in `notify-only` mode and manage command approvals themselves.
-- `voice-strict` (opt-in for `t3code` via `--approval-policy voice-strict` or config): Allows spoken `approve once` (sends `decision: "accept"`) or `decline` (sends `decision: "decline"`) for the exact FIFO `requestId`. Any command longer than 160 characters or missing a hydrated prompt automatically downgrades to `notify-only`.
+- `notify-only` (default): PACE speaks the hydrated command aloud, delivers an interactive `Approve Once` / `Decline` approval card to the PACE Android app, and refuses spoken approval locally without sending a wire decision. CLI harnesses always run in `notify-only` mode and manage command approvals themselves.
+- `voice-strict` (opt-in for `t3code` via `--approval-policy voice-strict`, config, or the Android app): Allows spoken `approve once` (sends `decision: "accept"`) or `decline` (sends `decision: "decline"`) for the exact FIFO `requestId`. Any command longer than 160 characters or missing a hydrated prompt automatically downgrades to `notify-only`.
 
 The host-side classifier intercepts approval utterances before the coordinator sees them, rejects filler (`yeah`, `okay`, `uh-huh`) and mixed filler (`yeah approve once`), bans `acceptAlways`, `accept_always`, `acceptForSession`, and `accept_for_session` at both classifier and wire boundaries, and gives negation strict precedence over `approve once`.
 
@@ -136,33 +165,39 @@ The host-side classifier intercepts approval utterances before the coordinator s
 
 - Spoken output strips raw internal IDs (`thr-`, `proj-`, `req-`) and UUIDs.
 - Stream parsers drop `plan`, `reasoning`, `thinking`, and `proposed_plan` items so internal chain-of-thought is never spoken aloud.
-- Discord Voice maps each SSRC to a Discord user ID and drops audio packets, slash commands, and button clicks from anyone outside `discord.allowed_user_ids`.
-- Secret files are written atomically with Unix `0600` permissions (`mode & 0o077 == 0`). Environment variables override `secrets_file`, which overrides inline config fields.
+- Iroh QUIC connections authenticate every peer against `devices.json` (`0600`) by cryptographic Ed25519 `EndpointId`. Single-use pairing tokens expire after 5 minutes and lock out after 5 failed attempts; revoking a device closes its live session immediately.
+- Host identity (`identity.json`), paired devices (`devices.json`), voiceprints (`voiceprint.json`), and secrets (`secrets.json`) are written atomically with Unix `0600` permissions (`mode & 0o077 == 0`) and refused on read if permissions are broader. Environment variables override `secrets_file`, which overrides inline config fields.
 - Deepgram STT requests always send `mip_opt_out=true`.
 - CLI harnesses only receive explicit provider env keys when unset in the parent environment, and barge-in kills the active child immediately.
 
 ## Useful commands
 
 ```sh
-pace setup [--non-interactive] [--transport discord|sip] [--preset <name>] [--harness <name>] [--workspace <dir>] [--model <slug>] [--listening-mode voiceprint-smart|wake-window|open-filtered] [--skip-download]
+pace                                   # Default: `pace start` (auto-QR on first run)
+pace pair [--config <file>] [--verbose]
+pace devices list [--json] [--config <file>]
+pace devices revoke <device_id> [--config <file>]
+pace devices revoke-all [--config <file>]
+pace app-selftest [--json=true|false]
+pace setup [--non-interactive] [--transport app] [--preset <name>] [--harness <name>] [--workspace <dir>] [--model <slug>] [--listening-mode voiceprint-smart|wake-window|open-filtered] [--skip-download]
 pace enroll [--profile <name>] [--from-wavs <wav>...] [--test <wav>] [--reset]
 pace install-skill [--harness <name>] [--dir <path>]
 pace init --preset <name> --path pace.json [--force]
-pace doctor --config ~/.config/pace/pace.json --json
-pace sip-selftest
-pace start --config ~/.config/pace/pace.json [--transport discord|sip] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none] [--listening-mode voiceprint-smart|wake-window|open-filtered]
+pace doctor [--config ~/.config/pace/pace.json] --json
+pace start [--config ~/.config/pace/pace.json] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict] [--ack-policy earcon|reflex-ack|none] [--listening-mode voiceprint-smart|wake-window|open-filtered]
 pace repl [--config ~/.config/pace/pace.json] [--sim-port 18770] [--harness <name>] [--workspace <dir>] [--model <slug>] [--thread-id <id>] [--project <id-or-title>] [--approval-policy notify-only|voice-strict]
 pace sim --sim-port 18770 [--config <file>] [--speech-mode local|cloud] [--speech-backend t3] [--listening-mode <mode>] [--out <file>]
 ```
 
 ## Runtime assets (not in git)
 
-`pace setup` downloads assets into `${XDG_DATA_HOME:-~/.local/share}/pace/`. Override locations with `--assets-dir`, `--models-dir`, `--bin-dir`, `--lib-dir`, or `PACE_*_DIR` environment variables.
+Assets are downloaded on demand by `pace setup` or from the PACE Android app into `${XDG_DATA_HOME:-~/.local/share}/pace/`. Override locations with `--assets-dir`, `--models-dir`, `--bin-dir`, `--lib-dir`, or `PACE_*_DIR` environment variables.
 
 - `lib/libonnxruntime.so` (or `.dylib` on macOS, ONNX Runtime v1.24.1)
 - `bin/pocket-tts` (Kyutai Pocket TTS v4.0.1)
 - `models/pocket-tts/english_2026-10_wer_rl.yaml` and `models/pocket-tts/voices/{michael,eve}.safetensors`
 - `models/silero_vad_16k_op15.onnx` (Silero VAD v6.3, MIT; falls back to legacy `silero_vad.onnx`)
+- `models/gtcrn_simple.onnx` (GTCRN streaming 16 kHz neural speech denoiser, `k2-fsa/sherpa-onnx`, MIT / Apache-2.0)
 - `models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx` (3D-Speaker CAM++ speaker verification, Apache-2.0)
 - `models/backchannel-fp32.onnx` (Pipecat streaming backchannel detector, BSD-2-Clause)
 - `models/kws-zh-en-3m/` (Zipformer2 zh-en-3M streaming KWS `chunk-8`, Apache-2.0, downloaded for `wake-window` / `voiceprint-smart`)
@@ -178,16 +213,16 @@ See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for license terms, includ
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --no-default-features --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked --no-default-features
+cargo build --locked --release
+./target/release/pace app-selftest
 ```
 
 The offline T3 Code v2 and speech simulator lives in `tests/harness/` (`sim_server.py`, `scenarios.json`, `t3-sim`). Repository agents can run the full verification checklist via [.cursor/skills/verify-pace/SKILL.md](./.cursor/skills/verify-pace/SKILL.md).
 
 ## Releases and verification
 
-Pushing a semver tag matching `Cargo.toml` (for example `git tag v0.0.6 && git push origin v0.0.6`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite, builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries, smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
+Pushing a semver tag matching `Cargo.toml` (for example `git tag v0.0.6 && git push origin v0.0.6`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite (including `pace app-selftest`), builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries, smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
 
 Verify downloaded release archives before extracting:
 

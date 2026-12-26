@@ -2,6 +2,7 @@ pub mod backchannel;
 pub mod chunker;
 pub mod cloud;
 pub mod ddsd;
+pub mod denoise;
 pub mod kws;
 pub mod moonshine_v2;
 pub mod normalizer;

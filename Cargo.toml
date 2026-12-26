@@ -6,7 +6,7 @@ license = "MIT"
 description = "PACE (Pocket Agent Control Engine): hands-free walking voice coordinator for coding agents with local and cloud speech"
 repository = "https://github.com/Chaitanya045/pace"
 readme = "README.md"
-keywords = ["voice", "coding-agent", "sip", "onnx", "tts"]
+keywords = ["voice", "coding-agent", "iroh", "onnx", "tts"]
 categories = ["command-line-utilities", "multimedia::audio"]
 exclude = [".cursor/**", ".github/**", "tests/**", "dist-workspace.toml"]
 
@@ -20,20 +20,14 @@ bin-dir = "pace-{ target }/{ bin }{ binary-ext }"
 pkg-fmt = "txz"
 
 [features]
-default = ["discord-dave"]
-discord-dave = [
-    "dep:serenity",
-    "dep:songbird",
-    "dep:opus2",
-    "dep:rubato",
-    "dep:symphonia",
-]
-discord-dave-bundled-opus = ["discord-dave", "opus2/bundled", "opus2/static"]
+default = []
+bundled-opus = ["opus2/bundled", "opus2/static"]
 
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
+bytes = "1"
 bzip2-rs = "0.1.2"
 clap = { version = "4.5", features = ["derive"] }
 cliclack = "0.5.8"
@@ -41,37 +35,20 @@ directories = "6.0"
 flate2 = "1.0"
 futures-util = "0.3"
 indicatif = "0.18"
-md-5 = "0.10"
-opus2 = { version = "0.4.0", optional = true }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
+opus2 = "0.4.0"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-21"] }
+qrcode = { version = "0.15", default-features = false }
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
-rubato = { version = "0.16", optional = true }
+ring = "0.17"
+rubato = "0.16"
 rustfft = "6.2"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tar = "0.4"
-serenity = { version = "0.12.5", optional = true, default-features = false, features = [
-    "client",
-    "gateway",
-    "http",
-    "model",
-    "builder",
-    "cache",
-    "voice",
-    "rustls_backend",
-] }
-songbird = { version = "0.6.1", optional = true, default-features = false, features = [
-    "driver",
-    "gateway",
-    "serenity",
-    "receive",
-    "rustls",
-    "tungstenite",
-] }
-symphonia = { version = "0.5", default-features = false, features = ["pcm"], optional = true }
 tokio = { version = "1.42", features = ["full"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"

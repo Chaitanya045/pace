@@ -1,5 +1,5 @@
-pub mod discord_dave;
-pub mod sip_rtp;
+pub mod iroh_app;
+pub mod protocol;
 
 use crate::audio::WavAudio;
 use anyhow::Result;

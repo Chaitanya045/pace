@@ -32,12 +32,6 @@
   },
   "approval_policy": "notify-only",
   "ack_policy": "earcon",
-  "transport": { "mode": "discord" },
-  "discord": {
-    "bot_token_env": "DISCORD_BOT_TOKEN",
-    "allowed_user_ids": [],
-    "auto_join": true,
-    "auto_leave_when_empty": true
-  },
+  "transport": { "mode": "app" },
   "coalesce_ms": 2500
 }

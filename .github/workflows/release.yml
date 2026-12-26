@@ -48,16 +48,16 @@ jobs:
           echo "Verified tag $TAG matches Cargo.toml version $PKG_VER."
       - name: Check formatting
         run: cargo fmt --check
-      - name: Clippy (default features with discord-dave)
+      - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Clippy (no default features)
-        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
-      - name: Test (default features)
+      - name: Test
         run: cargo test --locked
-      - name: Test (no default features)
-        run: cargo test --locked --no-default-features
       - name: Package crate (no-verify)
         run: cargo package --locked --no-verify
+      - name: Build release
+        run: cargo build --locked --release
+      - name: Run app transport selftest
+        run: ./target/release/pace app-selftest
       - name: Check for hardcoded personal paths
         shell: bash
         run: |
@@ -93,15 +93,15 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build bundled release binary
-        run: cargo build --locked --release --features discord-dave-bundled-opus --target ${{ matrix.target }}
+        run: cargo build --locked --release --features bundled-opus --target ${{ matrix.target }}
       - name: Smoke test native release binary
         shell: bash
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release/pace"
           "$BIN" --version
-          "$BIN" sip-selftest
           "$BIN" doctor --json >/dev/null
+          "$BIN" app-selftest >/dev/null
       - name: Verify macOS ad-hoc signature
         if: runner.os == 'macOS'
         run: codesign --verify --verbose "target/${{ matrix.target }}/release/pace"

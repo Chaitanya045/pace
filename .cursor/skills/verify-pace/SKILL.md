@@ -1,11 +1,11 @@
 ---
 name: verify-pace
-description: "Verify PACE v0.0.6 (pace-voice / pace CLI) end to end: launch the isolated T3 Code v2 simulator, run read-only doctor checks, drive setup, enroll, install-skill, init, Discord Voice DAVE guards, SIP loopback, multi-harness backend checks, coordinator thread binding, approval hydration and policies, intentional-voice gating (S6), and local/hybrid/cloud/T3 audio.cpp speech modes, capture proof artifacts, and tear down cleanly. Use when modifying PACE CLI, setup, skills, assets, speech pipelines, intentional-voice gating, enrollment, approval rules, coordinator or CLI harness backends, Discord voice, or SIP transport."
+description: "Verify PACE v0.0.6 (pace-voice / pace CLI) end to end: launch the isolated T3 Code v2 simulator, run read-only doctor checks, drive setup, enroll, install-skill, init, QR-first Iroh Android app transport (`app-selftest`, `pair`, `devices`), multi-harness backend checks, coordinator thread binding, approval hydration and policies, intentional-voice gating (S6) with dual-tap GTCRN denoising, and local/hybrid/cloud/T3 audio.cpp speech modes, capture proof artifacts, and tear down cleanly. Use when modifying PACE CLI, setup, skills, assets, speech pipelines, intentional-voice gating, enrollment, approval rules, coordinator or CLI harness backends, pairing, control plane, or Iroh app transport."
 ---
 
 # Verify PACE
 
-PACE is a single-binary Rust CLI and voice bridge (`pace`, built from crate `pace-voice` v0.0.6) that connects hands-free audio over Discord Voice DAVE E2EE (`songbird 0.6.1`, `davey`, and `serenity 0.12.5`, enabled by default) or embedded RFC 3261 SIP/RTP to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or a custom CLI coding agent, guided by the portable `pace-voice` Agent Skill and a four-stage intentional-voice gating pipeline. Primary user surfaces are `pace setup`, `pace enroll`, `pace install-skill`, `pace init`, `pace doctor`, `pace start`, `pace repl`, `pace sim`, and `pace sip-selftest`.
+PACE is a single-binary Rust CLI and voice bridge (`pace`, built from crate `pace-voice` v0.0.6) that connects hands-free audio from the PACE Android app over Iroh 1.7 QUIC (`pace/app/1`) to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or a custom CLI coding agent, guided by the portable `pace-voice` Agent Skill, dual-tap GTCRN host noise suppression, and a four-stage intentional-voice gating pipeline. Primary user surfaces are `pace` (defaults to `start`), `pace setup`, `pace pair`, `pace devices`, `pace enroll`, `pace install-skill`, `pace init`, `pace doctor`, `pace start`, `pace repl`, `pace sim`, and `pace app-selftest`.
 
 ## Launch
 
@@ -19,16 +19,16 @@ External runtime assets are not stored in git. Export `SIM_PYTHON` when system `
 
 - `SIM_PYTHON` pointing at a Python interpreter with `aiohttp` installed for `tests/harness/sim_server.py`.
 - `PACE_ASSETS_DIR` pointing at a root containing `models/`, `bin/`, and `lib/` (or override individually with `PACE_MODELS_DIR`, `PACE_BIN_DIR`, and `PACE_LIB_DIR`).
-- `PACE_MODELS_DIR` containing `silero_vad_16k_op15.onnx` (or legacy `silero_vad.onnx`), `smart-turn-v3.2-cpu.onnx`, `3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx`, `backchannel-fp32.onnx`, `kws-zh-en-3m/`, `hf-pocket-tts/`, `pocket-tts/english_2026-10_wer_rl.yaml`, and at least one local STT folder (`moonshine-v2-small/`, `parakeet-tdt-0.6b-v2-int8/`, `cohere-transcribe-2.0-nano-int8/`, or `moonshine-tiny-en-int8/`).
+- `PACE_MODELS_DIR` containing `silero_vad_16k_op15.onnx` (or legacy `silero_vad.onnx`), `smart-turn-v3.2-cpu.onnx`, `3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx`, `backchannel-fp32.onnx`, `gtcrn_simple.onnx`, `kws-zh-en-3m/`, `hf-pocket-tts/`, `pocket-tts/english_2026-10_wer_rl.yaml`, and at least one local STT folder (`moonshine-v2-small/`, `parakeet-tdt-0.6b-v2-int8/`, `cohere-transcribe-2.0-nano-int8/`, or `moonshine-tiny-en-int8/`).
 - `PACE_BIN_DIR` pointing at `pocket-tts` (and optional `ptts` for Phonon 31M).
 - `PACE_LIB_DIR` pointing at `libonnxruntime.so` (Linux), `libonnxruntime.dylib` (macOS), or `onnxruntime.dll` (Windows).
-- `PACE_FIXTURES_DIR` pointing at the 6 PCM16 WAV fixtures (`s1_multi_intent.wav` through `s5_barge_in.wav`).
+- `PACE_FIXTURES_DIR` pointing at the PCM16 WAV fixtures (`s1_multi_intent.wav` through `s5_barge_in.wav`).
 
 Run each verification with a unique `--run-id` and `--port`. Do not drive a simulator started by another run or point verification mutations at live T3 Code `:3773`. In shells that reap background processes when a command exits, run `launch`, `doctor`, drives, and `cleanup` inside one command session with `trap ... EXIT`.
 
 ## Doctor
 
-Run the read-only health check first whenever starting a run or investigating a failure. It confirms the recorded simulator PID is alive, `/sim/state` answers, the release binary reports `0.0.6`, and `pace doctor --json` validates config, `listening` state, coordinator settings, secrets, and asset paths without modifying state or printing secret values. By default `control-pace.sh doctor` probes `http://127.0.0.1:<sim_port>` instead of live `:3773`.
+Run the read-only health check first whenever starting a run or investigating a failure. It confirms the recorded simulator PID is alive, `/sim/state` answers, the release binary reports `0.0.6`, and `pace doctor --json` validates config, `audio.host_denoiser`, `listening` state, coordinator settings, secrets, asset paths (including `gtcrn_simple_onnx`), and Iroh transport metadata without modifying state or printing secret values. By default `control-pace.sh doctor` probes `http://127.0.0.1:<sim_port>` instead of live `:3773`.
 
 ```sh
 .cursor/skills/verify-pace/scripts/control-pace.sh doctor --run-id dev1 --assets-dir "$PACE_ASSETS_DIR"
@@ -48,11 +48,12 @@ Read [features/README.md](./features/README.md) first, then follow the matching 
 - Do not bypass the CLI by calling internal setters or mutating simulator JSON directly outside `sim-reset` (`/sim/reset`) and `/sim/trigger`.
 
 ```sh
-.cursor/skills/verify-pace/scripts/control-pace.sh cli -- sip-selftest
+.cursor/skills/verify-pace/scripts/control-pace.sh cli -- app-selftest
+XDG_CONFIG_HOME=/tmp/pace-verify-proof/xdg-app .cursor/skills/verify-pace/scripts/control-pace.sh cli -- devices list --json
 HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- install-skill --harness opencode --dir /tmp/pace-verify-proof/home/extra-skills
-HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- setup --non-interactive --transport discord --preset hybrid-openrouter --harness opencode --workspace /tmp/pace-verify-proof/ws --listening-mode voiceprint-smart --skip-download --config /tmp/pace-verify-proof/setup-discord.json --assets-dir /tmp/pace-verify-proof/assets
+HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- setup --non-interactive --transport app --preset hybrid-openrouter --harness opencode --workspace /tmp/pace-verify-proof/ws --listening-mode voiceprint-smart --skip-download --config /tmp/pace-verify-proof/setup-app.json --assets-dir /tmp/pace-verify-proof/assets
 XDG_CONFIG_HOME=/tmp/pace-verify-proof/xdg .cursor/skills/verify-pace/scripts/control-pace.sh cli -- enroll --from-wavs <clip1.wav> <clip2.wav> <clip3.wav> <clip4.wav> <clip5.wav> --assets-dir "$PACE_ASSETS_DIR"
-HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --config /tmp/pace-verify-proof/setup-discord.json --t3-url http://127.0.0.1:1 --json
+HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- doctor --config /tmp/pace-verify-proof/setup-app.json --t3-url http://127.0.0.1:1 --json
 printf '/status\nFirst turn\nquit\n' | HOME=/tmp/pace-verify-proof/home .cursor/skills/verify-pace/scripts/control-pace.sh cli -- repl --config /tmp/pace-verify-proof/custom-cli.json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --speech-mode local --out /tmp/pace-verify-proof/sim-local.json
 .cursor/skills/verify-pace/scripts/control-pace.sh cli -- sim --sim-port 18790 --config configs/hybrid-openrouter.example.json --out /tmp/pace-verify-proof/sim-hybrid-openrouter.json
@@ -65,10 +66,10 @@ printf '/status\nFirst turn\nquit\n' | HOME=/tmp/pace-verify-proof/home .cursor/
 
 Store proof artifacts under `--proof-dir` (`/tmp/pace-verify-proof` by default).
 
-- Capture both the command output (stdout, stderr, exit code) and the resulting second-view state (`sim-state` JSON, generated config or `0600` `secrets.json` mode, or `pace sim` output JSON).
-- For coordinator binding, approval hydration, and thread mutations, inspect `/sim/state` (`coordinator_threads_created`, `orphan_coordinator_threads`, `hydrated_projections`, `launched_threads`, `commands_log`, `runtime_responses`, `protocol_violations`, `ack_counts`) alongside the spoken `reply_text`, and confirm all 13 `checks.*` booleans and `intentional_voice_checks` (`S6`) in `pace sim` outputs.
+- Capture both the command output (stdout, stderr, exit code) and the resulting second-view state (`sim-state` JSON, generated config or `0600` `secrets.json` / `identity.json` mode, or `pace sim` output JSON).
+- For coordinator binding, approval hydration, and thread mutations, inspect `/sim/state` (`coordinator_threads_created`, `orphan_coordinator_threads`, `hydrated_projections`, `launched_threads`, `commands_log`, `runtime_responses`, `protocol_violations`, `ack_counts`) alongside the spoken `reply_text`, and confirm all `checks.*` booleans (including `app_transport_ready`) and `intentional_voice_checks` (`S6`) in `pace sim` outputs.
 - For cloud speech runs in `pace sim`, verify `simulated_cloud` is `true` so mock endpoints are never mistaken for live provider calls.
-- Label any gap where a local stand-in substituted for a live phone or Linphone CallKit call, live Discord Voice DAVE session (bot token, guild, mobile client), external asset downloads (GitHub Releases and HuggingFace), live cloud speech API key, or live T3 Code `:3773`.
+- Label any gap where a local stand-in substituted for a live Android phone (cellular/Wi-Fi handoff, Bluetooth HFP/LE Audio, locked-screen walking), external asset downloads (GitHub Releases and HuggingFace), live cloud speech or provider API keys, missing `PACE_FIXTURES_DIR` WAVs, or live T3 Code `:3773`.
 
 ## Cleanup
 

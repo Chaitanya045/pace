@@ -27,15 +27,6 @@
   },
   "approval_policy": "notify-only",
   "ack_policy": "earcon",
-  "transport": { "mode": "sip" },
-  "sip": {
-    "bind_addr": "127.0.0.1:5060",
-    "advertise_ip": "127.0.0.1",
-    "username": "pace",
-    "realm": "pace.local",
-    "password_env": "PACE_SIP_PASSWORD",
-    "allowed_cidrs": ["100.64.0.0/10", "127.0.0.1/32"],
-    "allowed_callers": ["pace"]
-  },
+  "transport": { "mode": "app" },
   "coalesce_ms": 2500
 }

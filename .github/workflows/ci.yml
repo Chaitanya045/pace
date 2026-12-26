@@ -25,20 +25,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --check
-      - name: Clippy (default features with discord-dave)
+      - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Clippy (no default features)
-        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
-      - name: Test (default features)
+      - name: Test
         run: cargo test --locked
-      - name: Test (no default features)
-        run: cargo test --locked --no-default-features
       - name: Package crate (no-verify)
         run: cargo package --locked --no-verify
       - name: Build release
         run: cargo build --locked --release
-      - name: SIP loopback self-test
-        run: ./target/release/pace sip-selftest
+      - name: Run app transport selftest
+        run: ./target/release/pace app-selftest
       - name: Check for hardcoded personal paths
         shell: bash
         run: |
@@ -56,5 +52,5 @@ jobs:
         run: brew install opus pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test (default features)
+      - name: Test
         run: cargo test --locked

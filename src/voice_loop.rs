@@ -3,7 +3,7 @@ use crate::backend::{
     AckPolicy, ApprovalPolicy, ConversationBackend, ConversationEvent, HydratedApproval,
     TurnOptions,
 };
-use crate::config::{ListeningConfig, ListeningMode};
+use crate::config::{HostDenoiserMode, ListeningConfig, ListeningMode};
 use crate::registry::{
     ApprovalDecision, RecentNotices, classify_approval_utterance, format_thread_label,
     sanitize_spoken,
@@ -34,12 +34,13 @@ use crate::speech::{
     },
 };
 use anyhow::{Result, anyhow};
+use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 const EARCON_SILENCE_DELAY_MS: u64 = 350;
@@ -131,18 +132,95 @@ impl LiveTts {
     }
 }
 
-#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", content = "data")]
+pub enum PipelineUiEvent {
+    VoiceState {
+        listening_state: String,
+        mode: String,
+        effective_mode: String,
+        muted: bool,
+        window_remaining_ms: Option<u64>,
+    },
+    Transcript {
+        role: String,
+        turn_id: u64,
+        text: String,
+        is_final: bool,
+        stt_ms: Option<f64>,
+        ttfa_ms: Option<f64>,
+        ddsd_decision: Option<String>,
+    },
+    EnrollProgress {
+        status: String,
+        clip_index: usize,
+        target_clips: usize,
+        voiced_ms: Option<usize>,
+        loo_mean: Option<f32>,
+        t_base: Option<f32>,
+        t_strict: Option<f32>,
+        message: String,
+    },
+    ApprovalPending {
+        request_id: String,
+        thread_id: String,
+        thread_title: String,
+        project_title: String,
+        command: String,
+        voice_eligible: bool,
+    },
+    ApprovalCleared {
+        request_id: String,
+        resolution: String,
+    },
+    Notice {
+        title: String,
+        body: String,
+    },
+}
+
+fn emit_ui(tx: &Option<broadcast::Sender<PipelineUiEvent>>, ev: PipelineUiEvent) {
+    if let Some(tx) = tx {
+        let _ = tx.send(ev);
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
 pub enum PipelineControl {
     SetMode(ListeningMode),
     OpenActiveWindow,
     EnterStandby,
+    SetMuted(bool),
+    BargeInStop,
+    CancelEnrollment,
+    SetClientNsActive(bool),
+    UpdateVoiceprint(Option<VoiceprintProfile>),
     StartEnrollment {
         profile: String,
         reply_tx: tokio::sync::oneshot::Sender<Result<String>>,
     },
+    ReloadSpeech {
+        stt: Arc<Mutex<LiveStt>>,
+        tts: Arc<LiveTts>,
+        ddsd: Arc<DdsdGate>,
+        kws: Option<Zipformer2Kws>,
+        speaker_verifier: Option<Arc<Mutex<SpeakerVerifier>>>,
+        voiceprint: Option<VoiceprintProfile>,
+        listening: ListeningConfig,
+        ack_policy: AckPolicy,
+        hotwords_enabled: bool,
+        host_denoiser: HostDenoiserMode,
+        vad: Option<SileroVad>,
+        reply_tx: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    ReloadBackend {
+        backend: Arc<dyn ConversationBackend>,
+        approval_policy: ApprovalPolicy,
+        reply_tx: tokio::sync::oneshot::Sender<Result<()>>,
+    },
 }
 
-#[cfg_attr(not(feature = "discord-dave"), allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum CompanionNotice {
     Status {
@@ -157,7 +235,6 @@ pub enum CompanionNotice {
     },
 }
 
-#[cfg_attr(not(feature = "discord-dave"), allow(dead_code))]
 pub struct OutboundTurn {
     pub sample_rate: u32,
     pub pipe_reader: PipeMediaSource,
@@ -166,6 +243,7 @@ pub struct OutboundTurn {
     pub cancel: CancellationToken,
     pub volume_rx: watch::Receiver<f32>,
     pub telemetry: Arc<PlaybackTelemetry>,
+    #[allow(dead_code)]
     pub companion_note_rx: tokio::sync::oneshot::Receiver<Option<CompanionNotice>>,
 }
 
@@ -202,6 +280,7 @@ pub struct VoicePipelineDeps {
     pub fast_commit_ms: usize,
     pub walking_hold_ms: usize,
     pub hotwords_enabled: bool,
+    pub host_denoiser: HostDenoiserMode,
     pub verbose: bool,
     pub listening: ListeningConfig,
     pub speaker_verifier: Option<Arc<Mutex<SpeakerVerifier>>>,
@@ -222,6 +301,7 @@ struct DialogState {
     mode: ListeningMode,
     effective_mode: ListeningMode,
     window: WakeWindowStateMachine,
+    muted: bool,
     last_bot_utterance: Option<String>,
     last_bot_reply_at: Option<Instant>,
     voiceprint: Option<VoiceprintProfile>,
@@ -251,6 +331,7 @@ impl DialogState {
             mode,
             effective_mode,
             window,
+            muted: false,
             last_bot_utterance: None,
             last_bot_reply_at: None,
             voiceprint,
@@ -264,6 +345,22 @@ impl DialogState {
         }
     }
 
+    fn update_window_durations(&mut self, listening: &ListeningConfig, now: Instant) {
+        let prev_state = self.window.state();
+        let was_tts = self.window.is_tts_playing();
+        let mut next_window = WakeWindowStateMachine::with_durations(
+            Duration::from_millis(listening.active_window_ms),
+            Duration::from_millis(listening.approval_window_ms),
+            ECHO_TAIL_GUARD,
+        );
+        if was_tts {
+            next_window.on_tts_started();
+        } else if let WakeWindowState::Active { is_approval, .. } = prev_state {
+            next_window.open_active(now, is_approval);
+        }
+        self.window = next_window;
+    }
+
     fn recompute_effective_mode(&mut self, has_kws: bool, verbose: bool) {
         self.effective_mode = resolve_effective_mode(self.mode, self.voiceprint.is_some(), has_kws);
         if self.mode == ListeningMode::VoiceprintSmart
@@ -272,7 +369,7 @@ impl DialogState {
         {
             self.warned_unenrolled = true;
             eprintln!(
-                "[pace] voiceprint-smart requested without an enrolled voiceprint; degrading to {} until enrolled (run `/enroll` or `pace enroll`)",
+                "[pace] voiceprint-smart requested without an enrolled voiceprint; degrading to {} until enrolled (enroll in the PACE Android app or run `pace enroll`)",
                 self.effective_mode
             );
         } else if verbose {
@@ -304,12 +401,15 @@ enum EvalOutcome {
     Approved {
         eval_cancel: CancellationToken,
         transcript: String,
+        stt_ms: f64,
         sv_verdict: SpeakerVerdict,
         was_barge_in: bool,
         pending_approval: Option<HydratedApproval>,
     },
     PauseListening {
         eval_cancel: CancellationToken,
+        transcript: Option<String>,
+        stt_ms: Option<f64>,
     },
     SpeakDidntCatch {
         eval_cancel: CancellationToken,
@@ -318,7 +418,241 @@ enum EvalOutcome {
         eval_cancel: CancellationToken,
         had_active_window: bool,
         notify_standby: bool,
+        transcript: Option<String>,
+        stt_ms: Option<f64>,
+        ddsd_decision: Option<&'static str>,
     },
+}
+
+fn compute_denoiser_bypass(host_denoiser: HostDenoiserMode, client_ns_active: bool) -> bool {
+    client_ns_active || host_denoiser == HostDenoiserMode::Off
+}
+
+trait PipelineVad: Send {
+    fn process_ingress(&mut self, ingress: &IngressAudio) -> Result<Vec<VadStep512>>;
+    fn reset(&mut self);
+    fn noise_floor_rms(&self) -> f32;
+    fn set_denoiser_bypass(&mut self, bypass: bool);
+    fn replace_vad(&mut self, new_vad: SileroVad) {
+        let _ = new_vad;
+    }
+}
+
+impl PipelineVad for SileroVad {
+    fn process_ingress(&mut self, ingress: &IngressAudio) -> Result<Vec<VadStep512>> {
+        SileroVad::process_ingress(self, ingress)
+    }
+
+    fn reset(&mut self) {
+        SileroVad::reset(self);
+    }
+
+    fn noise_floor_rms(&self) -> f32 {
+        SileroVad::noise_floor_rms(self)
+    }
+
+    fn set_denoiser_bypass(&mut self, bypass: bool) {
+        SileroVad::set_denoiser_bypass(self, bypass);
+    }
+
+    fn replace_vad(&mut self, new_vad: SileroVad) {
+        *self = new_vad;
+    }
+}
+
+trait PipelineTurnDetector: Send {
+    fn min_fast_commit_samples(&self) -> usize;
+    fn confident_eot_prob(&self) -> f32;
+    fn probe_slice<'a>(&self, captured: &'a [i16], last_speech_end: usize) -> &'a [i16];
+    fn predict_complete(&mut self, pcm16: &[i16]) -> Result<(f32, f64)>;
+}
+
+impl PipelineTurnDetector for SmartTurnDetector {
+    fn min_fast_commit_samples(&self) -> usize {
+        self.min_fast_commit_samples
+    }
+
+    fn confident_eot_prob(&self) -> f32 {
+        self.confident_eot_prob
+    }
+
+    fn probe_slice<'a>(&self, captured: &'a [i16], last_speech_end: usize) -> &'a [i16] {
+        SmartTurnDetector::probe_slice(self, captured, last_speech_end)
+    }
+
+    fn predict_complete(&mut self, pcm16: &[i16]) -> Result<(f32, f64)> {
+        SmartTurnDetector::predict_complete(self, pcm16)
+    }
+}
+
+struct CaptureState {
+    pre_roll_steps: VecDeque<VadStep512>,
+    kws_pre_roll: VecDeque<Vec<i16>>,
+    kws_hangover_steps: usize,
+    speech_steps: Vec<VadStep512>,
+    captured: Vec<i16>,
+    onset: OnsetHysteresis,
+    speech_started: bool,
+    in_speech: bool,
+    silence_ms: usize,
+    last_speech_end: usize,
+    probe1_done: bool,
+    rechecked: bool,
+    commit_target_ms: usize,
+    was_barge_in: bool,
+    wake_hit_this_turn: bool,
+    speech_onset_at: Option<Instant>,
+}
+
+impl CaptureState {
+    fn new(walking_hold_ms: usize) -> Self {
+        Self {
+            pre_roll_steps: VecDeque::with_capacity(16),
+            kws_pre_roll: VecDeque::with_capacity(12),
+            kws_hangover_steps: 0,
+            speech_steps: Vec::new(),
+            captured: Vec::new(),
+            onset: OnsetHysteresis::new(),
+            speech_started: false,
+            in_speech: false,
+            silence_ms: 0,
+            last_speech_end: 0,
+            probe1_done: false,
+            rechecked: false,
+            commit_target_ms: walking_hold_ms,
+            was_barge_in: false,
+            wake_hit_this_turn: false,
+            speech_onset_at: None,
+        }
+    }
+
+    fn reset(&mut self, walking_hold_ms: usize) {
+        self.pre_roll_steps.clear();
+        self.kws_pre_roll.clear();
+        self.kws_hangover_steps = 0;
+        self.speech_steps.clear();
+        self.captured.clear();
+        self.onset.reset();
+        self.speech_started = false;
+        self.in_speech = false;
+        self.silence_ms = 0;
+        self.last_speech_end = 0;
+        self.probe1_done = false;
+        self.rechecked = false;
+        self.commit_target_ms = walking_hold_ms;
+        self.was_barge_in = false;
+        self.wake_hit_this_turn = false;
+        self.speech_onset_at = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VoiceStateKey {
+    listening_state: &'static str,
+    mode: ListeningMode,
+    effective_mode: ListeningMode,
+    muted: bool,
+}
+
+#[derive(Default)]
+struct VoiceStateTracker {
+    last: Option<VoiceStateKey>,
+}
+
+impl VoiceStateTracker {
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_emit(
+        &mut self,
+        tx: &Option<broadcast::Sender<PipelineUiEvent>>,
+        dialog: &DialogState,
+        active_playback: &Option<ActivePlayback>,
+        active_eval_worker: &Option<CancellationToken>,
+        speech_started: bool,
+        now: Instant,
+        force: bool,
+    ) {
+        let listening_state = if dialog.muted {
+            "muted"
+        } else if dialog.enrollment.is_some() {
+            "enrolling"
+        } else if !dialog.barge_in_muted && is_bot_audio_actively_speaking(active_playback) {
+            "speaking"
+        } else if !dialog.barge_in_muted
+            && (is_bot_reply_active(active_playback) || active_eval_worker.is_some())
+        {
+            "thinking"
+        } else if speech_started {
+            "listening"
+        } else if active_eval_worker.is_some() {
+            "thinking"
+        } else {
+            match dialog.window.state() {
+                WakeWindowState::Active { .. } => "active",
+                WakeWindowState::SoftMuted { .. } => "soft_muted",
+                WakeWindowState::Standby => "standby",
+            }
+        };
+
+        let key = VoiceStateKey {
+            listening_state,
+            mode: dialog.mode,
+            effective_mode: dialog.effective_mode,
+            muted: dialog.muted,
+        };
+
+        if !force && self.last.as_ref() == Some(&key) {
+            return;
+        }
+        self.last = Some(key);
+
+        let window_remaining_ms = match dialog.window.state() {
+            WakeWindowState::Active { expires_at, .. } => {
+                Some(expires_at.saturating_duration_since(now).as_millis() as u64)
+            }
+            WakeWindowState::SoftMuted { until } => {
+                Some(until.saturating_duration_since(now).as_millis() as u64)
+            }
+            WakeWindowState::Standby => None,
+        };
+
+        emit_ui(
+            tx,
+            PipelineUiEvent::VoiceState {
+                listening_state: listening_state.to_string(),
+                mode: dialog.mode.to_string(),
+                effective_mode: dialog.effective_mode.to_string(),
+                muted: dialog.muted,
+                window_remaining_ms,
+            },
+        );
+    }
+}
+
+fn cancel_enrollment(
+    dialog: &mut DialogState,
+    ui_event_tx: &Option<broadcast::Sender<PipelineUiEvent>>,
+) {
+    let clip_index = if let Some(enr) = dialog.enrollment.take() {
+        if let Some(tx) = enr.reply_tx {
+            let _ = tx.send(Err(anyhow!("Enrollment cancelled")));
+        }
+        enr.clips.len()
+    } else {
+        0
+    };
+    emit_ui(
+        ui_event_tx,
+        PipelineUiEvent::EnrollProgress {
+            status: "cancelled".to_string(),
+            clip_index,
+            target_clips: ENROLLMENT_CLIP_TARGET,
+            voiced_ms: None,
+            loo_mean: None,
+            t_base: None,
+            t_strict: None,
+            message: "Voice enrollment cancelled.".to_string(),
+        },
+    );
 }
 
 fn elapsed_since_bot_reply_at(
@@ -514,7 +848,7 @@ pub fn evaluate_approval_gate_for_speaker(
         };
         return ApprovalGateOutcome::NotifyOnlyIntercept {
             spoken: sanitize_spoken(&format!(
-                "{reason_note} Please review and approve {target} on Discord or T3."
+                "{reason_note} Please review and approve {target} in the PACE app or T3."
             )),
         };
     }
@@ -555,7 +889,7 @@ pub fn format_approval_announcement(appr: &HydratedApproval, policy: ApprovalPol
         ))
     } else {
         sanitize_spoken(&format!(
-            "Approval needed for {target}: {spoken_cmd}. Review and approve on Discord or T3."
+            "Approval needed for {target}: {spoken_cmd}. Review and approve in the PACE app or T3."
         ))
     }
 }
@@ -751,7 +1085,35 @@ fn speak_static_async(
     active_playback: &mut Option<ActivePlayback>,
     dialog: &mut DialogState,
     backchannel: &mut Option<BackchannelDetector>,
+    ui_event_tx: &Option<broadcast::Sender<PipelineUiEvent>>,
 ) {
+    if let Some(CompanionNotice::Status {
+        ref title,
+        ref body,
+    }) = notice
+    {
+        emit_ui(
+            ui_event_tx,
+            PipelineUiEvent::Notice {
+                title: title.clone(),
+                body: body.clone(),
+            },
+        );
+    }
+    if !text.trim().is_empty() {
+        emit_ui(
+            ui_event_tx,
+            PipelineUiEvent::Transcript {
+                role: "status".to_string(),
+                turn_id: 0,
+                text: text.clone(),
+                is_final: true,
+                stt_ms: None,
+                ttfa_ms: None,
+                ddsd_decision: None,
+            },
+        );
+    }
     let sr = tts.sample_rate();
     let profile = tts.normalization_profile();
     let (active, note_tx) =
@@ -828,18 +1190,41 @@ fn tick_window_and_chime(
 /// Stage 2: Local CAM++ Speaker Verification on raw 80 Hz HPF voiced PCM + streaming backchannel-fp32
 /// Stage 3/4: Pre-dispatch DDSD fast-path + OpenRouter ZDR micro-gate (strictly BEFORE playback cancel)
 /// Dispatch: Approval safety gate -> ConversationBackend -> SmartClauseChunker -> TTS -> CancelAwarePcmPipe.
+#[allow(dead_code)]
 pub async fn run_voice_pipeline(
     deps: VoicePipelineDeps,
     shutdown: CancellationToken,
-    mut in_rx: mpsc::UnboundedReceiver<IngressAudio>,
-    mut call_started_rx: mpsc::UnboundedReceiver<()>,
-    mut control_rx: mpsc::UnboundedReceiver<PipelineControl>,
+    in_rx: mpsc::UnboundedReceiver<IngressAudio>,
+    call_started_rx: mpsc::UnboundedReceiver<()>,
+    control_rx: mpsc::UnboundedReceiver<PipelineControl>,
     out_tx: mpsc::UnboundedSender<OutboundTurn>,
+) {
+    run_voice_pipeline_with_events(
+        deps,
+        shutdown,
+        in_rx,
+        call_started_rx,
+        control_rx,
+        out_tx,
+        None,
+    )
+    .await;
+}
+
+/// Same as `run_voice_pipeline`, with an optional broadcast channel for structured `PipelineUiEvent`s.
+pub async fn run_voice_pipeline_with_events(
+    deps: VoicePipelineDeps,
+    shutdown: CancellationToken,
+    in_rx: mpsc::UnboundedReceiver<IngressAudio>,
+    call_started_rx: mpsc::UnboundedReceiver<()>,
+    control_rx: mpsc::UnboundedReceiver<PipelineControl>,
+    out_tx: mpsc::UnboundedSender<OutboundTurn>,
+    ui_event_tx: Option<broadcast::Sender<PipelineUiEvent>>,
 ) {
     let VoicePipelineDeps {
         backend,
-        mut vad,
-        mut turn,
+        vad,
+        turn,
         stt,
         tts,
         approval_policy,
@@ -848,18 +1233,81 @@ pub async fn run_voice_pipeline(
         fast_commit_ms,
         walking_hold_ms,
         hotwords_enabled,
+        host_denoiser,
         verbose,
         listening,
         speaker_verifier,
         voiceprint,
         voiceprint_path,
-        mut backchannel,
-        mut kws,
+        backchannel,
+        kws,
         ddsd,
     } = deps;
 
-    let min_fast_samples = turn.min_fast_commit_samples;
-    let confident_eot = turn.confident_eot_prob;
+    run_voice_pipeline_inner(
+        backend,
+        vad,
+        turn,
+        stt,
+        tts,
+        approval_policy,
+        ack_policy,
+        probe_ms,
+        fast_commit_ms,
+        walking_hold_ms,
+        hotwords_enabled,
+        host_denoiser,
+        verbose,
+        listening,
+        speaker_verifier,
+        voiceprint,
+        voiceprint_path,
+        backchannel,
+        kws,
+        ddsd,
+        shutdown,
+        in_rx,
+        call_started_rx,
+        control_rx,
+        out_tx,
+        ui_event_tx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
+    mut backend: Arc<dyn ConversationBackend>,
+    mut vad: V,
+    mut turn: T,
+    mut stt: Arc<Mutex<LiveStt>>,
+    mut tts: Arc<LiveTts>,
+    mut approval_policy: ApprovalPolicy,
+    mut ack_policy: AckPolicy,
+    probe_ms: usize,
+    fast_commit_ms: usize,
+    walking_hold_ms: usize,
+    mut hotwords_enabled: bool,
+    mut host_denoiser: HostDenoiserMode,
+    verbose: bool,
+    mut listening: ListeningConfig,
+    mut speaker_verifier: Option<Arc<Mutex<SpeakerVerifier>>>,
+    voiceprint: Option<VoiceprintProfile>,
+    voiceprint_path: PathBuf,
+    mut backchannel: Option<BackchannelDetector>,
+    mut kws: Option<Zipformer2Kws>,
+    mut ddsd: Arc<DdsdGate>,
+    shutdown: CancellationToken,
+    mut in_rx: mpsc::UnboundedReceiver<IngressAudio>,
+    mut call_started_rx: mpsc::UnboundedReceiver<()>,
+    mut control_rx: mpsc::UnboundedReceiver<PipelineControl>,
+    out_tx: mpsc::UnboundedSender<OutboundTurn>,
+    ui_event_tx: Option<broadcast::Sender<PipelineUiEvent>>,
+) {
+    let min_fast_samples = turn.min_fast_commit_samples();
+    let confident_eot = turn.confident_eot_prob();
+    let mut client_ns_active = false;
+    vad.set_denoiser_bypass(compute_denoiser_bypass(host_denoiser, client_ns_active));
 
     let mut dialog = DialogState::new(&listening, voiceprint, kws.is_some());
     dialog.recompute_effective_mode(kws.is_some(), verbose);
@@ -869,6 +1317,19 @@ pub async fn run_voice_pipeline(
     let mut pending_approvals: VecDeque<HydratedApproval> =
         VecDeque::from(backend.pending_approvals().await);
     let mut seen_approvals: HashSet<String> = HashSet::new();
+    for appr in &pending_approvals {
+        emit_ui(
+            &ui_event_tx,
+            PipelineUiEvent::ApprovalPending {
+                request_id: appr.request_id.clone(),
+                thread_id: appr.thread_id.clone(),
+                thread_title: appr.thread_title.clone(),
+                project_title: appr.project_title.clone(),
+                command: appr.prompt.clone(),
+                voice_eligible: appr.voice_eligible,
+            },
+        );
+    }
     let mut recent_notices = RecentNotices::new();
     let mut pending_proactive: VecDeque<QueuedProactive> = VecDeque::new();
 
@@ -876,32 +1337,28 @@ pub async fn run_voice_pipeline(
     let (enroll_done_tx, mut enroll_done_rx) = mpsc::unbounded_channel::<EnrollmentFinished>();
     let (bot_reply_tx, mut bot_reply_rx) = mpsc::unbounded_channel::<String>();
 
-    let mut pre_roll_steps: VecDeque<VadStep512> = VecDeque::with_capacity(16);
-    let mut kws_pre_roll: VecDeque<Vec<i16>> = VecDeque::with_capacity(12);
-    let mut kws_hangover_steps: usize = 0;
-    let mut speech_steps: Vec<VadStep512> = Vec::new();
-    let mut captured: Vec<i16> = Vec::new();
-    let mut onset = OnsetHysteresis::new();
-    let mut speech_started = false;
-    let mut in_speech = false;
-    let mut silence_ms = 0usize;
-    let mut last_speech_end = 0usize;
-    let mut probe1_done = false;
-    let mut rechecked = false;
-    let mut commit_target_ms = walking_hold_ms;
-    let mut was_barge_in = false;
-    let mut wake_hit_this_turn = false;
-    let mut speech_onset_at: Option<Instant> = None;
+    let mut capture = CaptureState::new(walking_hold_ms);
 
     let mut active_playback: Option<ActivePlayback> = None;
     let mut active_eval_worker: Option<CancellationToken> = None;
     let mut active_reply_worker: Option<CancellationToken> = None;
     let mut turn_seq: u64 = 0;
     let mut duck_guard = DuckAndVerifyGuard::default();
+    let mut voice_state = VoiceStateTracker::default();
     let mut proactive_tick = tokio::time::interval(Duration::from_millis(250));
     let mut idle_reap_tick = tokio::time::interval(Duration::from_secs(60));
     let mut control_closed = false;
     let mut call_started_closed = false;
+
+    voice_state.maybe_emit(
+        &ui_event_tx,
+        &dialog,
+        &active_playback,
+        &active_eval_worker,
+        capture.speech_started,
+        Instant::now(),
+        true,
+    );
 
     loop {
         tokio::select! {
@@ -934,15 +1391,34 @@ pub async fn run_voice_pipeline(
                         if m == ListeningMode::WakeWindow && kws.is_none() {
                             eprintln!("[pace] wake-window mode active without local Zipformer2 KWS weights; falling back to text wake-prefix detection");
                         }
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
+                        );
                     }
                     PipelineControl::OpenActiveWindow => {
-                        dialog.window.open_active(Instant::now(), false);
+                        let now = Instant::now();
+                        dialog.window.open_active(now, false);
                         play_earcon_if_idle(
                             wake_earcon_pcm16_le(tts.sample_rate()),
                             tts.sample_rate(),
                             &shutdown,
                             &out_tx,
                             &mut active_playback,
+                        );
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            now,
+                            true,
                         );
                     }
                     PipelineControl::EnterStandby => {
@@ -962,23 +1438,188 @@ pub async fn run_voice_pipeline(
                             &out_tx,
                             &mut active_playback,
                         );
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
+                        );
+                    }
+                    PipelineControl::SetMuted(muted) => {
+                        let now = Instant::now();
+                        let was_muted = dialog.muted;
+                        dialog.muted = muted;
+                        let mut opened_window = false;
+                        if muted {
+                            if let Some(prev_eval) = active_eval_worker.take() {
+                                prev_eval.cancel();
+                            }
+                            restore_barge_in_mute_if_active(&mut dialog, &active_playback, verbose);
+                            capture.reset(walking_hold_ms);
+                            let _ = dialog.window.on_user_speech_ended(now);
+                            duck_guard.reset();
+                            dialog.last_bc_verdict = None;
+                            dialog.floor_take_streak = 0;
+                            vad.reset();
+                            if let Some(k) = kws.as_mut() {
+                                k.reset();
+                            }
+                            if let Some(bc) = backchannel.as_mut() {
+                                bc.reset();
+                            }
+                        } else if was_muted && listening.unmute_opens_window {
+                            dialog.window.open_active(now, false);
+                            opened_window = true;
+                            play_earcon_if_idle(
+                                wake_earcon_pcm16_le(tts.sample_rate()),
+                                tts.sample_rate(),
+                                &shutdown,
+                                &out_tx,
+                                &mut active_playback,
+                            );
+                        }
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            now,
+                            opened_window,
+                        );
+                    }
+                    PipelineControl::BargeInStop => {
+                        let now = Instant::now();
+                        if let Some(prev_eval) = active_eval_worker.take() {
+                            prev_eval.cancel();
+                        }
+                        if let Some(prev_reply) = active_reply_worker.take() {
+                            prev_reply.cancel();
+                        }
+                        if let Some(p) = active_playback.take() {
+                            p.hard_stop();
+                        }
+                        backend.suppress_active_output().await;
+                        sync_window_playback_finished(&mut dialog, &active_playback);
+                        capture.reset(walking_hold_ms);
+                        let _ = dialog.window.on_user_speech_ended(now);
+                        duck_guard.reset();
+                        dialog.last_bc_verdict = None;
+                        dialog.floor_take_streak = 0;
+                        dialog.barge_in_muted = false;
+                        vad.reset();
+                        if let Some(k) = kws.as_mut() {
+                            k.reset();
+                        }
+                        if let Some(bc) = backchannel.as_mut() {
+                            bc.reset();
+                        }
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            now,
+                            false,
+                        );
+                    }
+                    PipelineControl::CancelEnrollment => {
+                        cancel_enrollment(&mut dialog, &ui_event_tx);
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
+                        );
+                    }
+                    PipelineControl::SetClientNsActive(active) => {
+                        client_ns_active = active;
+                        vad.set_denoiser_bypass(compute_denoiser_bypass(
+                            host_denoiser,
+                            client_ns_active,
+                        ));
+                    }
+                    PipelineControl::UpdateVoiceprint(new_vp) => {
+                        let now = Instant::now();
+                        if new_vp.is_none() && dialog.enrollment.is_some() {
+                            cancel_enrollment(&mut dialog, &ui_event_tx);
+                        }
+                        let validated_vp = match (new_vp, &speaker_verifier) {
+                            (Some(vp), Some(sv_arc)) => {
+                                let expected_sha = sv_arc.lock().await.model_sha256().to_string();
+                                if vp.model_sha256.eq_ignore_ascii_case(&expected_sha) {
+                                    Some(vp)
+                                } else {
+                                    None
+                                }
+                            }
+                            (vp, _) => vp,
+                        };
+                        dialog.voiceprint = validated_vp;
+                        dialog.warned_unenrolled = false;
+                        dialog.recompute_effective_mode(kws.is_some(), verbose);
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            now,
+                            true,
+                        );
                     }
                     PipelineControl::StartEnrollment { profile, reply_tx } => {
                         if speaker_verifier.is_none() {
-                            let _ = reply_tx.send(Err(anyhow!(
-                                "Speaker verifier (CAM++) model is not loaded; run `pace setup` first"
-                            )));
+                            let msg = "Speaker verifier (CAM++) model is not loaded; run `pace setup` first";
+                            emit_ui(
+                                &ui_event_tx,
+                                PipelineUiEvent::EnrollProgress {
+                                    status: "failed".to_string(),
+                                    clip_index: 0,
+                                    target_clips: ENROLLMENT_CLIP_TARGET,
+                                    voiced_ms: None,
+                                    loo_mean: None,
+                                    t_base: None,
+                                    t_strict: None,
+                                    message: msg.to_string(),
+                                },
+                            );
+                            let _ = reply_tx.send(Err(anyhow!("{msg}")));
                         } else {
                             if let Some(prev_eval) = active_eval_worker.take() {
                                 prev_eval.cancel();
+                            }
+                            if dialog.enrollment.is_some() {
+                                cancel_enrollment(&mut dialog, &ui_event_tx);
                             }
                             dialog.enrollment = Some(LiveEnrollmentState {
                                 profile,
                                 clips: Vec::with_capacity(ENROLLMENT_CLIP_TARGET),
                                 reply_tx: Some(reply_tx),
                             });
+                            let prompt = "Voice enrollment started. Say a full sentence when ready. Clip 1 of 5.";
+                            emit_ui(
+                                &ui_event_tx,
+                                PipelineUiEvent::EnrollProgress {
+                                    status: "prompt".to_string(),
+                                    clip_index: 0,
+                                    target_clips: ENROLLMENT_CLIP_TARGET,
+                                    voiced_ms: None,
+                                    loo_mean: None,
+                                    t_base: None,
+                                    t_strict: None,
+                                    message: prompt.to_string(),
+                                },
+                            );
                             speak_static_async(
-                                "Voice enrollment started. Say a full sentence when ready. Clip 1 of 5.".to_string(),
+                                prompt.to_string(),
                                 None,
                                 false,
                                 tts.clone(),
@@ -987,8 +1628,134 @@ pub async fn run_voice_pipeline(
                                 &mut active_playback,
                                 &mut dialog,
                                 &mut backchannel,
+                                &ui_event_tx,
+                            );
+                            voice_state.maybe_emit(
+                                &ui_event_tx,
+                                &dialog,
+                                &active_playback,
+                                &active_eval_worker,
+                                capture.speech_started,
+                                Instant::now(),
+                                false,
                             );
                         }
+                    }
+                    PipelineControl::ReloadSpeech {
+                        stt: new_stt,
+                        tts: new_tts,
+                        ddsd: new_ddsd,
+                        kws: new_kws,
+                        speaker_verifier: new_sv,
+                        voiceprint: new_vp,
+                        listening: new_listening,
+                        ack_policy: new_ack_policy,
+                        hotwords_enabled: new_hotwords_enabled,
+                        host_denoiser: new_host_denoiser,
+                        vad: new_vad,
+                        reply_tx,
+                    } => {
+                        let now = Instant::now();
+                        if let Some(prev_eval) = active_eval_worker.take() {
+                            prev_eval.cancel();
+                        }
+                        restore_barge_in_mute_if_active(&mut dialog, &active_playback, verbose);
+                        if let Some(replacement_vad) = new_vad {
+                            vad.replace_vad(replacement_vad);
+                        }
+                        host_denoiser = new_host_denoiser;
+                        vad.set_denoiser_bypass(compute_denoiser_bypass(
+                            host_denoiser,
+                            client_ns_active,
+                        ));
+                        stt = new_stt;
+                        tts = new_tts;
+                        ddsd = new_ddsd;
+                        kws = new_kws;
+                        speaker_verifier = new_sv;
+                        listening = new_listening;
+                        ack_policy = new_ack_policy;
+                        hotwords_enabled = new_hotwords_enabled;
+                        dialog.mode = listening.mode;
+                        dialog.voiceprint = new_vp;
+                        dialog.warned_unenrolled = false;
+                        dialog.update_window_durations(&listening, now);
+                        dialog.recompute_effective_mode(kws.is_some(), verbose);
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            now,
+                            true,
+                        );
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    PipelineControl::ReloadBackend {
+                        backend: new_backend,
+                        approval_policy: new_approval_policy,
+                        reply_tx,
+                    } => {
+                        let now = Instant::now();
+                        if let Some(prev_eval) = active_eval_worker.take() {
+                            prev_eval.cancel();
+                        }
+                        if let Some(prev_reply) = active_reply_worker.take() {
+                            prev_reply.cancel();
+                        }
+                        if let Some(p) = active_playback.take() {
+                            p.hard_stop();
+                        }
+                        sync_window_playback_finished(&mut dialog, &active_playback);
+                        dialog.barge_in_muted = false;
+                        dialog.floor_take_streak = 0;
+                        dialog.last_bc_verdict = None;
+                        pending_proactive.clear();
+                        recent_notices = RecentNotices::new();
+                        for old_appr in pending_approvals.drain(..) {
+                            emit_ui(
+                                &ui_event_tx,
+                                PipelineUiEvent::ApprovalCleared {
+                                    request_id: old_appr.request_id,
+                                    resolution: "backend_reloaded".to_string(),
+                                },
+                            );
+                        }
+                        let old_backend = std::mem::replace(&mut backend, new_backend);
+                        approval_policy = new_approval_policy;
+                        backend_ev_rx = backend.subscribe_events();
+                        hotwords = backend.initial_vocabulary().await;
+                        pending_approvals = VecDeque::from(backend.pending_approvals().await);
+                        seen_approvals.clear();
+                        for appr in &pending_approvals {
+                            if seen_approvals.insert(appr.request_id.clone()) {
+                                emit_ui(
+                                    &ui_event_tx,
+                                    PipelineUiEvent::ApprovalPending {
+                                        request_id: appr.request_id.clone(),
+                                        thread_id: appr.thread_id.clone(),
+                                        thread_title: appr.thread_title.clone(),
+                                        project_title: appr.project_title.clone(),
+                                        command: appr.prompt.clone(),
+                                        voice_eligible: appr.voice_eligible,
+                                    },
+                                );
+                            }
+                        }
+                        tokio::spawn(async move {
+                            let _ = old_backend.disconnect().await;
+                        });
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            now,
+                            true,
+                        );
+                        let _ = reply_tx.send(Ok(()));
                     }
                 }
             }
@@ -1004,6 +1771,20 @@ pub async fn run_voice_pipeline(
                             vp.t_strict,
                             voiceprint_path.display()
                         );
+                        let msg = "Voice enrollment complete. Voiceprint-smart mode is active.";
+                        emit_ui(
+                            &ui_event_tx,
+                            PipelineUiEvent::EnrollProgress {
+                                status: "completed".to_string(),
+                                clip_index: vp.clip_count,
+                                target_clips: ENROLLMENT_CLIP_TARGET,
+                                voiced_ms: None,
+                                loo_mean: Some(vp.loo_mean),
+                                t_base: Some(vp.t_base),
+                                t_strict: Some(vp.t_strict),
+                                message: msg.to_string(),
+                            },
+                        );
                         dialog.voiceprint = Some(vp);
                         dialog.mode = ListeningMode::VoiceprintSmart;
                         dialog.warned_unenrolled = false;
@@ -1012,7 +1793,7 @@ pub async fn run_voice_pipeline(
                             let _ = tx.send(Ok(summary));
                         }
                         speak_static_async(
-                            "Voice enrollment complete. Voiceprint-smart mode is active.".to_string(),
+                            msg.to_string(),
                             None,
                             false,
                             tts.clone(),
@@ -1021,12 +1802,36 @@ pub async fn run_voice_pipeline(
                             &mut active_playback,
                             &mut dialog,
                             &mut backchannel,
+                            &ui_event_tx,
+                        );
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
                         );
                     }
                     Err(e) => {
                         if verbose {
                             eprintln!("[pace] voice enrollment failed: {e}");
                         }
+                        let err_msg = format!("Voice enrollment failed: {e}");
+                        emit_ui(
+                            &ui_event_tx,
+                            PipelineUiEvent::EnrollProgress {
+                                status: "failed".to_string(),
+                                clip_index: 0,
+                                target_clips: ENROLLMENT_CLIP_TARGET,
+                                voiced_ms: None,
+                                loo_mean: None,
+                                t_base: None,
+                                t_strict: None,
+                                message: err_msg,
+                            },
+                        );
                         if let Some(tx) = done.reply_tx {
                             let _ = tx.send(Err(e));
                         }
@@ -1040,6 +1845,16 @@ pub async fn run_voice_pipeline(
                             &mut active_playback,
                             &mut dialog,
                             &mut backchannel,
+                            &ui_event_tx,
+                        );
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
                         );
                     }
                 }
@@ -1050,11 +1865,29 @@ pub async fn run_voice_pipeline(
             }
             Some(outcome) = eval_rx.recv() => {
                 match outcome {
-                    EvalOutcome::PauseListening { eval_cancel } => {
+                    EvalOutcome::PauseListening {
+                        eval_cancel,
+                        transcript,
+                        stt_ms,
+                    } => {
                         if eval_cancel.is_cancelled() {
                             continue;
                         }
                         active_eval_worker = None;
+                        if let Some(text) = transcript {
+                            emit_ui(
+                                &ui_event_tx,
+                                PipelineUiEvent::Transcript {
+                                    role: "user".to_string(),
+                                    turn_id: 0,
+                                    text,
+                                    is_final: true,
+                                    stt_ms,
+                                    ttfa_ms: None,
+                                    ddsd_decision: Some("pause_listening".to_string()),
+                                },
+                            );
+                        }
                         if dialog.barge_in_muted {
                             dialog.barge_in_muted = false;
                             if let Some(p) = active_playback.take() {
@@ -1076,6 +1909,15 @@ pub async fn run_voice_pipeline(
                             &out_tx,
                             &mut active_playback,
                         );
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
+                        );
                     }
                     EvalOutcome::SpeakDidntCatch { eval_cancel } => {
                         if eval_cancel.is_cancelled() {
@@ -1096,17 +1938,44 @@ pub async fn run_voice_pipeline(
                             &mut active_playback,
                             &mut dialog,
                             &mut backchannel,
+                            &ui_event_tx,
+                        );
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
                         );
                     }
                     EvalOutcome::Ignored {
                         eval_cancel,
                         had_active_window,
                         notify_standby,
+                        transcript,
+                        stt_ms,
+                        ddsd_decision,
                     } => {
                         if eval_cancel.is_cancelled() {
                             continue;
                         }
                         active_eval_worker = None;
+                        if let Some(text) = transcript {
+                            emit_ui(
+                                &ui_event_tx,
+                                PipelineUiEvent::Transcript {
+                                    role: "user".to_string(),
+                                    turn_id: 0,
+                                    text,
+                                    is_final: true,
+                                    stt_ms,
+                                    ttfa_ms: None,
+                                    ddsd_decision: ddsd_decision.map(str::to_string),
+                                },
+                            );
+                        }
                         restore_barge_in_mute_if_active(&mut dialog, &active_playback, verbose);
                         if notify_standby
                             && had_active_window
@@ -1122,10 +1991,20 @@ pub async fn run_voice_pipeline(
                                 &mut active_playback,
                             );
                         }
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
+                        );
                     }
                     EvalOutcome::Approved {
                         eval_cancel,
                         transcript,
+                        stt_ms,
                         sv_verdict,
                         was_barge_in: turn_barge_in,
                         pending_approval,
@@ -1154,12 +2033,35 @@ pub async fn run_voice_pipeline(
                                         &active_playback,
                                         verbose,
                                     );
+                                    voice_state.maybe_emit(
+                                        &ui_event_tx,
+                                        &dialog,
+                                        &active_playback,
+                                        &active_eval_worker,
+                                        capture.speech_started,
+                                        Instant::now(),
+                                        false,
+                                    );
                                     continue;
                                 }
                                 None
                             }
                             other => other,
                         };
+                        let seq = turn_seq;
+                        turn_seq = turn_seq.wrapping_add(1);
+                        emit_ui(
+                            &ui_event_tx,
+                            PipelineUiEvent::Transcript {
+                                role: "user".to_string(),
+                                turn_id: seq,
+                                text: transcript.clone(),
+                                is_final: true,
+                                stt_ms: Some(stt_ms),
+                                ttfa_ms: None,
+                                ddsd_decision: Some("accept".to_string()),
+                            },
+                        );
                         let interrupted_reply =
                             dialog.barge_in_muted || is_bot_reply_active(&active_playback);
                         dialog.barge_in_muted = false;
@@ -1187,15 +2089,23 @@ pub async fn run_voice_pipeline(
                         if let Some(bc) = backchannel.as_mut() {
                             bc.reset();
                         }
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            Instant::now(),
+                            false,
+                        );
 
                         let tts_c = tts.clone();
                         let backend_c = backend.clone();
                         let notices_c = recent_notices.take_unacked();
                         let has_voiceprint =
                             speaker_verifier.is_some() && dialog.voiceprint.is_some();
-                        let seq = turn_seq;
-                        turn_seq = turn_seq.wrapping_add(1);
                         let reply_tx = bot_reply_tx.clone();
+                        let ui_tx_c = ui_event_tx.clone();
                         let effective_barge_in = turn_barge_in || interrupted_reply;
                         tokio::spawn(async move {
                             run_approved_turn_worker(
@@ -1214,6 +2124,7 @@ pub async fn run_voice_pipeline(
                                 pipe_writer,
                                 note_tx,
                                 reply_tx,
+                                ui_tx_c,
                                 worker_cancel,
                             )
                             .await;
@@ -1226,23 +2137,8 @@ pub async fn run_voice_pipeline(
                     call_started_closed = true;
                     continue;
                 };
-                pre_roll_steps.clear();
-                kws_pre_roll.clear();
-                kws_hangover_steps = 0;
-                speech_steps.clear();
-                captured.clear();
-                onset.reset();
-                speech_started = false;
+                capture.reset(walking_hold_ms);
                 let _ = dialog.window.on_user_speech_ended(Instant::now());
-                in_speech = false;
-                silence_ms = 0;
-                last_speech_end = 0;
-                probe1_done = false;
-                rechecked = false;
-                commit_target_ms = walking_hold_ms;
-                was_barge_in = false;
-                wake_hit_this_turn = false;
-                speech_onset_at = None;
                 seen_approvals.clear();
                 pending_proactive.clear();
                 duck_guard.reset();
@@ -1277,6 +2173,16 @@ pub async fn run_voice_pipeline(
                     &mut active_playback,
                     &mut dialog,
                     &mut backchannel,
+                    &ui_event_tx,
+                );
+                voice_state.maybe_emit(
+                    &ui_event_tx,
+                    &dialog,
+                    &active_playback,
+                    &active_eval_worker,
+                    capture.speech_started,
+                    Instant::now(),
+                    false,
                 );
             }
             ev_res = backend_ev_rx.recv() => {
@@ -1289,16 +2195,28 @@ pub async fn run_voice_pipeline(
                             pending_approvals.push_back(appr.clone());
                         }
                         if seen_approvals.insert(appr.request_id.clone()) {
+                            emit_ui(
+                                &ui_event_tx,
+                                PipelineUiEvent::ApprovalPending {
+                                    request_id: appr.request_id.clone(),
+                                    thread_id: appr.thread_id.clone(),
+                                    thread_title: appr.thread_title.clone(),
+                                    project_title: appr.project_title.clone(),
+                                    command: appr.prompt.clone(),
+                                    voice_eligible: appr.voice_eligible,
+                                },
+                            );
                             let spoken = format_approval_announcement(&appr, approval_policy);
                             recent_notices.record(spoken.clone());
-                            dialog.window.open_active(Instant::now(), true);
+                            let now = Instant::now();
+                            dialog.window.open_active(now, true);
                             let notice = CompanionNotice::Approval {
                                 request_id: appr.request_id,
                                 thread_title: appr.thread_title,
                                 project_title: appr.project_title,
                                 command: appr.prompt,
                             };
-                            if !speech_started
+                            if !capture.speech_started
                                 && !is_any_playing(&active_playback)
                                 && active_eval_worker.is_none()
                             {
@@ -1312,6 +2230,7 @@ pub async fn run_voice_pipeline(
                                     &mut active_playback,
                                     &mut dialog,
                                     &mut backchannel,
+                                    &ui_event_tx,
                                 );
                             } else {
                                 pending_proactive.push_back(QueuedProactive {
@@ -1320,19 +2239,37 @@ pub async fn run_voice_pipeline(
                                     is_approval: true,
                                 });
                             }
+                            voice_state.maybe_emit(
+                                &ui_event_tx,
+                                &dialog,
+                                &active_playback,
+                                &active_eval_worker,
+                                capture.speech_started,
+                                now,
+                                false,
+                            );
                         }
                     }
                     Ok(ConversationEvent::ApprovalCleared { request_id }) => {
                         pending_approvals.retain(|a| a.request_id != request_id);
+                        seen_approvals.remove(&request_id);
+                        emit_ui(
+                            &ui_event_tx,
+                            PipelineUiEvent::ApprovalCleared {
+                                request_id,
+                                resolution: "cleared".to_string(),
+                            },
+                        );
                     }
                     Ok(ConversationEvent::ProactiveBurst { summary, .. }) => {
                         recent_notices.record(summary.clone());
-                        dialog.window.open_active(Instant::now(), false);
+                        let now = Instant::now();
+                        dialog.window.open_active(now, false);
                         let notice = CompanionNotice::Status {
                             title: "Thread updates".to_string(),
                             body: summary.clone(),
                         };
-                        if !speech_started
+                        if !capture.speech_started
                             && !is_any_playing(&active_playback)
                             && active_eval_worker.is_none()
                         {
@@ -1349,6 +2286,7 @@ pub async fn run_voice_pipeline(
                                 &mut active_playback,
                                 &mut dialog,
                                 &mut backchannel,
+                                &ui_event_tx,
                             );
                         } else {
                             pending_proactive.push_back(QueuedProactive {
@@ -1357,22 +2295,32 @@ pub async fn run_voice_pipeline(
                                 is_approval: false,
                             });
                         }
+                        voice_state.maybe_emit(
+                            &ui_event_tx,
+                            &dialog,
+                            &active_playback,
+                            &active_eval_worker,
+                            capture.speech_started,
+                            now,
+                            false,
+                        );
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             _ = proactive_tick.tick() => {
+                let now = Instant::now();
                 sync_window_playback_finished(&mut dialog, &active_playback);
                 tick_window_and_chime(
                     &mut dialog,
-                    Instant::now(),
+                    now,
                     &tts,
                     &shutdown,
                     &out_tx,
                     &mut active_playback,
                 );
-                if !speech_started
+                if !capture.speech_started
                     && !is_any_playing(&active_playback)
                     && active_eval_worker.is_none()
                     && let Some(item) = pending_proactive.pop_front()
@@ -1390,11 +2338,24 @@ pub async fn run_voice_pipeline(
                         &mut active_playback,
                         &mut dialog,
                         &mut backchannel,
+                        &ui_event_tx,
                     );
                 }
+                voice_state.maybe_emit(
+                    &ui_event_tx,
+                    &dialog,
+                    &active_playback,
+                    &active_eval_worker,
+                    capture.speech_started,
+                    now,
+                    false,
+                );
             }
             chunk = in_rx.recv() => {
                 let Some(ingress) = chunk else { break };
+                if dialog.muted {
+                    continue;
+                }
                 let Ok(steps) = vad.process_ingress(&ingress) else {
                     continue;
                 };
@@ -1410,7 +2371,7 @@ pub async fn run_voice_pipeline(
                         &mut active_playback,
                     );
 
-                    let playing_now = !speech_started
+                    let playing_now = !capture.speech_started
                         && !dialog.barge_in_muted
                         && is_bot_audio_actively_speaking(&active_playback);
                     if playing_now {
@@ -1421,9 +2382,9 @@ pub async fn run_voice_pipeline(
                         {
                             dialog.active_playback_started_at = Some(now);
                         }
-                        pre_roll_steps.push_back(step.clone());
-                        if pre_roll_steps.len() > 14 {
-                            pre_roll_steps.pop_front();
+                        capture.pre_roll_steps.push_back(step.clone());
+                        if capture.pre_roll_steps.len() > 14 {
+                            capture.pre_roll_steps.pop_front();
                         }
 
                         if !step.is_dtx_zero && step.peak_bin_conc <= SIREN_PEAK_BIN_CONC_MAX {
@@ -1433,7 +2394,7 @@ pub async fn run_voice_pipeline(
                                     .map(|t| t.elapsed().as_secs_f32())
                                     .unwrap_or(0.0);
                                 if let Ok(Some(v)) = bc_det.push_samples(
-                                    &step.hpf_pcm16,
+                                    &step.denoised_pcm16,
                                     true,
                                     bot_onset_sec,
                                     bot_onset_sec,
@@ -1478,6 +2439,15 @@ pub async fn run_voice_pipeline(
                                 if verbose {
                                     eprintln!("[pace] barge-in duck ({volume_pct}%)");
                                 }
+                                voice_state.maybe_emit(
+                                    &ui_event_tx,
+                                    &dialog,
+                                    &active_playback,
+                                    &active_eval_worker,
+                                    capture.speech_started,
+                                    now,
+                                    false,
+                                );
                                 continue;
                             }
                             BargeInAction::ResumeFullVolume => {
@@ -1488,6 +2458,15 @@ pub async fn run_voice_pipeline(
                                 if verbose {
                                     eprintln!("[pace] barge-in false alarm; restored 100% volume");
                                 }
+                                voice_state.maybe_emit(
+                                    &ui_event_tx,
+                                    &dialog,
+                                    &active_playback,
+                                    &active_eval_worker,
+                                    capture.speech_started,
+                                    now,
+                                    false,
+                                );
                                 continue;
                             }
                             BargeInAction::HardStop => {
@@ -1509,30 +2488,48 @@ pub async fn run_voice_pipeline(
                                     bc_det.reset();
                                 }
                                 dialog.window.open_active(now, dialog.active_playback_is_approval);
-                                onset.reset();
-                                speech_started = true;
-                                speech_onset_at = Some(now);
+                                capture.onset.reset();
+                                capture.speech_started = true;
+                                capture.speech_onset_at = Some(now);
                                 let _ = dialog.window.on_user_speech_started(now);
-                                in_speech = true;
-                                was_barge_in = true;
-                                wake_hit_this_turn = false;
-                                captured.clear();
-                                speech_steps.clear();
-                                for pr in pre_roll_steps.drain(..) {
-                                    captured.extend_from_slice(&pr.hpf_pcm16);
-                                    speech_steps.push(pr);
+                                capture.in_speech = true;
+                                capture.was_barge_in = true;
+                                capture.wake_hit_this_turn = false;
+                                capture.captured.clear();
+                                capture.speech_steps.clear();
+                                for pr in capture.pre_roll_steps.drain(..) {
+                                    capture.captured.extend_from_slice(&pr.denoised_pcm16);
+                                    capture.speech_steps.push(pr);
                                 }
-                                last_speech_end = captured.len();
-                                silence_ms = 0;
-                                probe1_done = false;
-                                rechecked = false;
-                                commit_target_ms = walking_hold_ms;
+                                capture.last_speech_end = capture.captured.len();
+                                capture.silence_ms = 0;
+                                capture.probe1_done = false;
+                                capture.rechecked = false;
+                                capture.commit_target_ms = walking_hold_ms;
                                 if verbose {
                                     eprintln!("[pace] barge-in muted playback; verifying interrupting turn");
                                 }
+                                voice_state.maybe_emit(
+                                    &ui_event_tx,
+                                    &dialog,
+                                    &active_playback,
+                                    &active_eval_worker,
+                                    capture.speech_started,
+                                    now,
+                                    false,
+                                );
                                 continue;
                             }
                             BargeInAction::None => {
+                                voice_state.maybe_emit(
+                                    &ui_event_tx,
+                                    &dialog,
+                                    &active_playback,
+                                    &active_eval_worker,
+                                    capture.speech_started,
+                                    now,
+                                    false,
+                                );
                                 continue;
                             }
                         }
@@ -1562,27 +2559,28 @@ pub async fn run_voice_pipeline(
                         let vad_gate = !step.is_dtx_zero && step.prob >= 0.35;
                         let mut wake_hit = None;
                         if vad_gate {
-                            if kws_hangover_steps == 0 {
-                                for pre in kws_pre_roll.drain(..) {
+                            if capture.kws_hangover_steps == 0 {
+                                for pre in capture.kws_pre_roll.drain(..) {
                                     if let Ok(Some(hit)) = kws_engine.accept_samples(&pre) {
                                         wake_hit = Some(hit);
                                         break;
                                     }
                                 }
                             }
-                            kws_hangover_steps = 11; // 11 * 32 ms = 352 ms hangover
+                            capture.kws_hangover_steps = 11; // 11 * 32 ms = 352 ms hangover
                         }
-                        if wake_hit.is_none() && kws_hangover_steps > 0 {
-                            if let Ok(Some(hit)) = kws_engine.accept_samples(&step.hpf_pcm16) {
+                        if wake_hit.is_none() && capture.kws_hangover_steps > 0 {
+                            if let Ok(Some(hit)) = kws_engine.accept_samples(&step.denoised_pcm16) {
                                 wake_hit = Some(hit);
                             }
                             if !vad_gate {
-                                kws_hangover_steps = kws_hangover_steps.saturating_sub(1);
+                                capture.kws_hangover_steps =
+                                    capture.kws_hangover_steps.saturating_sub(1);
                             }
                         } else if !vad_gate {
-                            kws_pre_roll.push_back(step.hpf_pcm16.clone());
-                            if kws_pre_roll.len() > 10 {
-                                kws_pre_roll.pop_front();
+                            capture.kws_pre_roll.push_back(step.denoised_pcm16.clone());
+                            if capture.kws_pre_roll.len() > 10 {
+                                capture.kws_pre_roll.pop_front();
                             }
                         }
 
@@ -1605,8 +2603,8 @@ pub async fn run_voice_pipeline(
                                 );
                             } else {
                                 dialog.window.open_active(Instant::now(), false);
-                                wake_hit_this_turn = true;
-                                if dialog.window.should_play_wake_earcon(in_speech) {
+                                capture.wake_hit_this_turn = true;
+                                if dialog.window.should_play_wake_earcon(capture.in_speech) {
                                     play_earcon_if_idle(
                                         wake_earcon_pcm16_le(tts.sample_rate()),
                                         tts.sample_rate(),
@@ -1616,97 +2614,111 @@ pub async fn run_voice_pipeline(
                                     );
                                 }
                             }
+                            voice_state.maybe_emit(
+                                &ui_event_tx,
+                                &dialog,
+                                &active_playback,
+                                &active_eval_worker,
+                                capture.speech_started,
+                                now,
+                                true,
+                            );
                         }
                     }
 
                     let is_speech = !step.is_dtx_zero
-                        && if in_speech {
+                        && if capture.in_speech {
                             step.prob >= 0.30
                         } else {
                             step.prob >= 0.45
                         };
 
-                    if !speech_started {
+                    if !capture.speech_started {
                         // Preserve ~320 ms idle pre-roll (10 x 32 ms steps).
-                        pre_roll_steps.push_back(step.clone());
-                        if pre_roll_steps.len() > 10 {
-                            pre_roll_steps.pop_front();
+                        capture.pre_roll_steps.push_back(step.clone());
+                        if capture.pre_roll_steps.len() > 10 {
+                            capture.pre_roll_steps.pop_front();
                         }
-                        if onset.push_step(&step) {
-                            onset.reset();
+                        if capture.onset.push_step(&step) {
+                            capture.onset.reset();
                             if verbose {
                                 eprintln!(
                                     "[pace] VAD 5-of-7 onset (prob={:.2}, snr={:.1} dB)",
                                     step.prob, step.snr_db
                                 );
                             }
-                            speech_started = true;
-                            speech_onset_at = Some(now);
+                            capture.speech_started = true;
+                            capture.speech_onset_at = Some(now);
                             let _ = dialog.window.on_user_speech_started(now);
-                            in_speech = true;
-                            was_barge_in = false;
-                            captured.clear();
-                            speech_steps.clear();
-                            for pr in pre_roll_steps.drain(..) {
-                                captured.extend_from_slice(&pr.hpf_pcm16);
-                                speech_steps.push(pr);
+                            capture.in_speech = true;
+                            capture.was_barge_in = false;
+                            capture.captured.clear();
+                            capture.speech_steps.clear();
+                            for pr in capture.pre_roll_steps.drain(..) {
+                                capture.captured.extend_from_slice(&pr.denoised_pcm16);
+                                capture.speech_steps.push(pr);
                             }
-                            last_speech_end = captured.len();
-                            silence_ms = 0;
-                            probe1_done = false;
-                            rechecked = false;
-                            commit_target_ms = walking_hold_ms;
+                            capture.last_speech_end = capture.captured.len();
+                            capture.silence_ms = 0;
+                            capture.probe1_done = false;
+                            capture.rechecked = false;
+                            capture.commit_target_ms = walking_hold_ms;
                         }
                     } else {
-                        captured.extend_from_slice(&step.hpf_pcm16);
-                        speech_steps.push(step);
+                        capture.captured.extend_from_slice(&step.denoised_pcm16);
+                        capture.speech_steps.push(step);
                         if is_speech {
-                            in_speech = true;
-                            last_speech_end = captured.len();
-                            silence_ms = 0;
-                            probe1_done = false;
-                            rechecked = false;
-                            commit_target_ms = walking_hold_ms;
+                            capture.in_speech = true;
+                            capture.last_speech_end = capture.captured.len();
+                            capture.silence_ms = 0;
+                            capture.probe1_done = false;
+                            capture.rechecked = false;
+                            capture.commit_target_ms = walking_hold_ms;
                         } else {
-                            in_speech = false;
-                            silence_ms += STEP_MS;
-                            if silence_ms >= probe_ms && !probe1_done {
-                                probe1_done = true;
-                                let prefix = turn.probe_slice(&captured, last_speech_end);
+                            capture.in_speech = false;
+                            capture.silence_ms += STEP_MS;
+                            if capture.silence_ms >= probe_ms && !capture.probe1_done {
+                                capture.probe1_done = true;
+                                let prefix = turn
+                                    .probe_slice(&capture.captured, capture.last_speech_end);
                                 if let Ok((p, _)) = turn.predict_complete(prefix) {
-                                    commit_target_ms = if last_speech_end >= min_fast_samples
-                                        && p >= confident_eot
-                                    {
-                                        fast_commit_ms
-                                    } else {
-                                        walking_hold_ms
-                                    };
+                                    capture.commit_target_ms =
+                                        if capture.last_speech_end >= min_fast_samples
+                                            && p >= confident_eot
+                                        {
+                                            fast_commit_ms
+                                        } else {
+                                            walking_hold_ms
+                                        };
                                 }
                             }
 
-                            if silence_ms >= commit_target_ms {
-                                if commit_target_ms >= walking_hold_ms && !rechecked {
-                                    rechecked = true;
-                                    if let Ok((p, _)) = turn.predict_complete(&captured)
+                            if capture.silence_ms >= capture.commit_target_ms {
+                                if capture.commit_target_ms >= walking_hold_ms && !capture.rechecked
+                                {
+                                    capture.rechecked = true;
+                                    if let Ok((p, _)) = turn.predict_complete(&capture.captured)
                                         && p < 0.35
                                     {
-                                        commit_target_ms += 400;
+                                        capture.commit_target_ms += 400;
                                         continue;
                                     }
                                 }
 
-                                let end = (last_speech_end + 5 * SILERO_CHUNK).min(captured.len());
-                                let utt_raw = captured[..end].to_vec();
-                                let turn_steps = std::mem::take(&mut speech_steps);
-                                captured.clear();
-                                speech_started = false;
-                                let turn_onset_at = speech_onset_at.take();
+                                let end = (capture.last_speech_end + 5 * SILERO_CHUNK)
+                                    .min(capture.captured.len());
+                                let utt_raw = capture.captured[..end].to_vec();
+                                let turn_steps = std::mem::take(&mut capture.speech_steps);
+                                capture.captured.clear();
+                                capture.speech_started = false;
+                                let turn_onset_at = capture.speech_onset_at.take();
                                 let mut active_window_open =
                                     dialog.window.on_user_speech_ended(Instant::now());
-                                in_speech = false;
-                                onset.reset();
-                                let turn_barge_in = std::mem::take(&mut was_barge_in);
-                                let mut turn_wake_hit = std::mem::take(&mut wake_hit_this_turn);
+                                capture.in_speech = false;
+                                capture.onset.reset();
+                                let turn_barge_in = std::mem::take(&mut capture.was_barge_in);
+                                let mut turn_wake_hit =
+                                    std::mem::take(&mut capture.wake_hit_this_turn);
                                 duck_guard.reset();
                                 vad.reset();
 
@@ -1726,9 +2738,19 @@ pub async fn run_voice_pipeline(
                                         &active_playback,
                                         verbose,
                                     );
+                                    voice_state.maybe_emit(
+                                        &ui_event_tx,
+                                        &dialog,
+                                        &active_playback,
+                                        &active_eval_worker,
+                                        capture.speech_started,
+                                        now,
+                                        false,
+                                    );
                                     continue;
                                 }
 
+                                // Tap A: raw 80 Hz HPF voiced PCM strictly preserved for CAM++ and voiceprint enrollment.
                                 let turn_hpf_raw: Vec<i16> = turn_steps
                                     .iter()
                                     .filter(|s| {
@@ -1739,7 +2761,15 @@ pub async fn run_voice_pipeline(
                                     .flat_map(|s| s.hpf_pcm16.iter().copied())
                                     .collect();
                                 let turn_hpf_raw = if turn_hpf_raw.is_empty() {
-                                    utt_raw.clone()
+                                    let all_hpf: Vec<i16> = turn_steps
+                                        .iter()
+                                        .flat_map(|s| s.hpf_pcm16.iter().copied())
+                                        .collect();
+                                    if all_hpf.is_empty() {
+                                        utt_raw.clone()
+                                    } else {
+                                        all_hpf
+                                    }
                                 } else {
                                     turn_hpf_raw
                                 };
@@ -1757,6 +2787,19 @@ pub async fn run_voice_pipeline(
                                         let prompt = format!(
                                             "That was too short. Please say a full sentence for clip {next_clip} of {ENROLLMENT_CLIP_TARGET}."
                                         );
+                                        emit_ui(
+                                            &ui_event_tx,
+                                            PipelineUiEvent::EnrollProgress {
+                                                status: "clip_too_short".to_string(),
+                                                clip_index: enr.clips.len(),
+                                                target_clips: ENROLLMENT_CLIP_TARGET,
+                                                voiced_ms: Some(commit_stats.voiced_ms),
+                                                loo_mean: None,
+                                                t_base: None,
+                                                t_strict: None,
+                                                message: prompt.clone(),
+                                            },
+                                        );
                                         speak_static_async(
                                             prompt,
                                             None,
@@ -1767,6 +2810,16 @@ pub async fn run_voice_pipeline(
                                             &mut active_playback,
                                             &mut dialog,
                                             &mut backchannel,
+                                            &ui_event_tx,
+                                        );
+                                        voice_state.maybe_emit(
+                                            &ui_event_tx,
+                                            &dialog,
+                                            &active_playback,
+                                            &active_eval_worker,
+                                            capture.speech_started,
+                                            now,
+                                            false,
                                         );
                                         continue;
                                     }
@@ -1776,6 +2829,19 @@ pub async fn run_voice_pipeline(
                                         let prompt = format!(
                                             "Got it, {collected} of {ENROLLMENT_CLIP_TARGET}. Say another full sentence."
                                         );
+                                        emit_ui(
+                                            &ui_event_tx,
+                                            PipelineUiEvent::EnrollProgress {
+                                                status: "clip_accepted".to_string(),
+                                                clip_index: collected,
+                                                target_clips: ENROLLMENT_CLIP_TARGET,
+                                                voiced_ms: Some(commit_stats.voiced_ms),
+                                                loo_mean: None,
+                                                t_base: None,
+                                                t_strict: None,
+                                                message: prompt.clone(),
+                                            },
+                                        );
                                         speak_static_async(
                                             prompt,
                                             None,
@@ -1786,10 +2852,39 @@ pub async fn run_voice_pipeline(
                                             &mut active_playback,
                                             &mut dialog,
                                             &mut backchannel,
+                                            &ui_event_tx,
                                         );
                                     } else {
+                                        emit_ui(
+                                            &ui_event_tx,
+                                            PipelineUiEvent::EnrollProgress {
+                                                status: "clip_accepted".to_string(),
+                                                clip_index: collected,
+                                                target_clips: ENROLLMENT_CLIP_TARGET,
+                                                voiced_ms: Some(commit_stats.voiced_ms),
+                                                loo_mean: None,
+                                                t_base: None,
+                                                t_strict: None,
+                                                message: format!(
+                                                    "Got clip {collected} of {ENROLLMENT_CLIP_TARGET}."
+                                                ),
+                                            },
+                                        );
                                         let finished_enr = dialog.enrollment.take().unwrap();
                                         if let Some(sv_arc) = speaker_verifier.clone() {
+                                            emit_ui(
+                                                &ui_event_tx,
+                                                PipelineUiEvent::EnrollProgress {
+                                                    status: "calibrating".to_string(),
+                                                    clip_index: collected,
+                                                    target_clips: ENROLLMENT_CLIP_TARGET,
+                                                    voiced_ms: Some(commit_stats.voiced_ms),
+                                                    loo_mean: None,
+                                                    t_base: None,
+                                                    t_strict: None,
+                                                    message: "Calibrating voiceprint...".to_string(),
+                                                },
+                                            );
                                             let vp_path_c = voiceprint_path.clone();
                                             let done_tx = enroll_done_tx.clone();
                                             tokio::spawn(async move {
@@ -1815,12 +2910,36 @@ pub async fn run_voice_pipeline(
                                                     reply_tx: finished_enr.reply_tx,
                                                 });
                                             });
-                                        } else if let Some(tx) = finished_enr.reply_tx {
-                                            let _ = tx.send(Err(anyhow!(
-                                                "Speaker verifier unavailable during enrollment"
-                                            )));
+                                        } else {
+                                            let msg =
+                                                "Speaker verifier unavailable during enrollment";
+                                            emit_ui(
+                                                &ui_event_tx,
+                                                PipelineUiEvent::EnrollProgress {
+                                                    status: "failed".to_string(),
+                                                    clip_index: collected,
+                                                    target_clips: ENROLLMENT_CLIP_TARGET,
+                                                    voiced_ms: None,
+                                                    loo_mean: None,
+                                                    t_base: None,
+                                                    t_strict: None,
+                                                    message: msg.to_string(),
+                                                },
+                                            );
+                                            if let Some(tx) = finished_enr.reply_tx {
+                                                let _ = tx.send(Err(anyhow!("{msg}")));
+                                            }
                                         }
                                     }
+                                    voice_state.maybe_emit(
+                                        &ui_event_tx,
+                                        &dialog,
+                                        &active_playback,
+                                        &active_eval_worker,
+                                        capture.speech_started,
+                                        now,
+                                        false,
+                                    );
                                     continue;
                                 }
 
@@ -1847,6 +2966,15 @@ pub async fn run_voice_pipeline(
                                             &mut dialog,
                                             &active_playback,
                                             verbose,
+                                        );
+                                        voice_state.maybe_emit(
+                                            &ui_event_tx,
+                                            &dialog,
+                                            &active_playback,
+                                            &active_eval_worker,
+                                            capture.speech_started,
+                                            now,
+                                            false,
                                         );
                                         continue;
                                     }
@@ -1907,6 +3035,16 @@ pub async fn run_voice_pipeline(
                             }
                         }
                     }
+
+                    voice_state.maybe_emit(
+                        &ui_event_tx,
+                        &dialog,
+                        &active_playback,
+                        &active_eval_worker,
+                        capture.speech_started,
+                        now,
+                        false,
+                    );
                 }
             }
         }
@@ -1982,6 +3120,9 @@ async fn run_pre_dispatch_eval(
                             eval_cancel: cancel,
                             had_active_window: active_window_open,
                             notify_standby: false,
+                            transcript: None,
+                            stt_ms: None,
+                            ddsd_decision: None,
                         });
                     }
                     return;
@@ -2020,14 +3161,11 @@ async fn run_pre_dispatch_eval(
         return;
     }
 
+    let stt_elapsed_ms = t_stt.elapsed().as_secs_f64() * 1000.0;
     let stt_tr = match stt_res {
         Ok(tr) if is_intelligible_speech_transcript(&tr.text) => {
             if verbose {
-                eprintln!(
-                    "[pace] STT done in {:.1} ms: {:?}",
-                    t_stt.elapsed().as_secs_f64() * 1000.0,
-                    tr.text
-                );
+                eprintln!("[pace] STT done in {:.1} ms: {:?}", stt_elapsed_ms, tr.text);
             }
             tr
         }
@@ -2040,6 +3178,9 @@ async fn run_pre_dispatch_eval(
                     eval_cancel: cancel,
                     had_active_window: active_window_open,
                     notify_standby: false,
+                    transcript: None,
+                    stt_ms: None,
+                    ddsd_decision: None,
                 });
             }
             return;
@@ -2048,7 +3189,7 @@ async fn run_pre_dispatch_eval(
             if verbose {
                 eprintln!(
                     "[pace] STT empty ({:.1} ms, voiced_ms={voiced_ms}, snr={voiced_snr_p90_db:.1} dB, peak={peak})",
-                    t_stt.elapsed().as_secs_f64() * 1000.0
+                    stt_elapsed_ms
                 );
             }
             let should_prompt = wake_hit
@@ -2066,6 +3207,9 @@ async fn run_pre_dispatch_eval(
                         eval_cancel: cancel,
                         had_active_window: active_window_open,
                         notify_standby: false,
+                        transcript: None,
+                        stt_ms: None,
+                        ddsd_decision: None,
                     });
                 }
             }
@@ -2080,10 +3224,18 @@ async fn run_pre_dispatch_eval(
                     eval_cancel: cancel,
                     had_active_window: active_window_open,
                     notify_standby: false,
+                    transcript: None,
+                    stt_ms: None,
+                    ddsd_decision: None,
                 });
             }
             return;
         }
+    };
+    let stt_ms = if stt_tr.latency_ms > 0.0 {
+        stt_tr.latency_ms
+    } else {
+        stt_elapsed_ms
     };
 
     // Stages 3 & 4: Pre-dispatch DDSD intentionality gate.
@@ -2129,12 +3281,17 @@ async fn run_pre_dispatch_eval(
                     eval_cancel: cancel,
                     had_active_window: active_window_open,
                     notify_standby: true,
+                    transcript: Some(stt_tr.text),
+                    stt_ms: Some(stt_ms),
+                    ddsd_decision: Some("ignore"),
                 });
             }
         }
         DdsdDecision::PauseListening => {
             let _ = eval_tx.send(EvalOutcome::PauseListening {
                 eval_cancel: cancel,
+                transcript: Some(stt_tr.text),
+                stt_ms: Some(stt_ms),
             });
         }
         DdsdDecision::Accept => {
@@ -2147,6 +3304,7 @@ async fn run_pre_dispatch_eval(
                 let _ = eval_tx.send(EvalOutcome::Approved {
                     eval_cancel: cancel,
                     transcript,
+                    stt_ms,
                     sv_verdict,
                     was_barge_in,
                     pending_approval,
@@ -2173,8 +3331,10 @@ async fn run_approved_turn_worker(
     pipe_writer: PcmPipeWriter,
     note_tx: tokio::sync::oneshot::Sender<Option<CompanionNotice>>,
     bot_reply_tx: mpsc::UnboundedSender<String>,
+    ui_event_tx: Option<broadcast::Sender<PipelineUiEvent>>,
     cancel: CancellationToken,
 ) {
+    let turn_t0 = Instant::now();
     if cancel.is_cancelled() {
         let _ = note_tx.send(None);
         pipe_writer.cancel_and_wake();
@@ -2199,6 +3359,18 @@ async fn run_approved_turn_worker(
             ApprovalGateOutcome::NotifyOnlyIntercept { spoken }
             | ApprovalGateOutcome::RejectedFiller { spoken } => {
                 let _ = bot_reply_tx.send(spoken.clone());
+                emit_ui(
+                    &ui_event_tx,
+                    PipelineUiEvent::Transcript {
+                        role: "assistant".to_string(),
+                        turn_id: turn_seq,
+                        text: spoken.clone(),
+                        is_final: true,
+                        stt_ms: None,
+                        ttfa_ms: Some(turn_t0.elapsed().as_secs_f64() * 1000.0),
+                        ddsd_decision: None,
+                    },
+                );
                 let _ = note_tx.send(None);
                 let norm = normalize_for_tts(&spoken, profile);
                 let _ = tts.synthesize_into_pipe(&norm, &pipe_writer, cancel).await;
@@ -2210,10 +3382,38 @@ async fn run_approved_turn_worker(
                     .respond_approval(&appr.thread_id, &appr.request_id, decision)
                     .await
                 {
-                    Ok(()) => spoken,
+                    Ok(()) => {
+                        emit_ui(
+                            &ui_event_tx,
+                            PipelineUiEvent::ApprovalCleared {
+                                request_id: appr.request_id.clone(),
+                                resolution: decision.to_string(),
+                            },
+                        );
+                        spoken
+                    }
                     Err(e) => sanitize_spoken(&format!("Couldn't submit that approval: {e}")),
                 };
                 let _ = bot_reply_tx.send(reply.clone());
+                emit_ui(
+                    &ui_event_tx,
+                    PipelineUiEvent::Transcript {
+                        role: "assistant".to_string(),
+                        turn_id: turn_seq,
+                        text: reply.clone(),
+                        is_final: true,
+                        stt_ms: None,
+                        ttfa_ms: Some(turn_t0.elapsed().as_secs_f64() * 1000.0),
+                        ddsd_decision: None,
+                    },
+                );
+                emit_ui(
+                    &ui_event_tx,
+                    PipelineUiEvent::Notice {
+                        title: "Approval update".to_string(),
+                        body: reply.clone(),
+                    },
+                );
                 let _ = note_tx.send(Some(CompanionNotice::Status {
                     title: "Approval update".to_string(),
                     body: reply.clone(),
@@ -2349,6 +3549,7 @@ async fn run_approved_turn_worker(
 
     let mut chunker = SmartClauseChunker::new();
     let mut got_first_delta = false;
+    let mut ttfa_ms: Option<f64> = None;
     let mut earcon_armed = ack_policy == AckPolicy::Earcon;
     let earcon_timer = tokio::time::sleep(Duration::from_millis(EARCON_SILENCE_DELAY_MS));
     tokio::pin!(earcon_timer);
@@ -2382,6 +3583,9 @@ async fn run_approved_turn_worker(
                         if matches!(phase.as_str(), "reasoning" | "proposed_plan") {
                             continue;
                         }
+                        if !got_first_delta {
+                            ttfa_ms = Some(turn_t0.elapsed().as_secs_f64() * 1000.0);
+                        }
                         got_first_delta = true;
                         earcon_armed = false;
                         if !chunk.is_empty() {
@@ -2410,11 +3614,33 @@ async fn run_approved_turn_worker(
                         if let Some(tail) = chunker.finish() {
                             let _ = clause_tx.send(tail);
                         }
-                        // Post the Discord companion text card immediately on TurnComplete
+                        // Post the companion text card immediately on TurnComplete
                         // rather than waiting for TTS drain so an interruption mid-playout
                         // never drops the written reply.
                         if !full_text.is_empty() {
                             let _ = bot_reply_tx.send(full_text.clone());
+                            emit_ui(
+                                &ui_event_tx,
+                                PipelineUiEvent::Transcript {
+                                    role: "assistant".to_string(),
+                                    turn_id: turn_seq,
+                                    text: full_text.clone(),
+                                    is_final: true,
+                                    stt_ms: None,
+                                    ttfa_ms: Some(
+                                        ttfa_ms
+                                            .unwrap_or_else(|| turn_t0.elapsed().as_secs_f64() * 1000.0),
+                                    ),
+                                    ddsd_decision: None,
+                                },
+                            );
+                            emit_ui(
+                                &ui_event_tx,
+                                PipelineUiEvent::Notice {
+                                    title: "PACE reply".to_string(),
+                                    body: full_text.clone(),
+                                },
+                            );
                             if let Some(tx) = note_tx.take() {
                                 let _ = tx.send(Some(CompanionNotice::Status {
                                     title: "PACE reply".to_string(),
@@ -2688,7 +3914,7 @@ mod tests {
 
         match evaluate_approval_gate("approve once", &no_proj, ApprovalPolicy::NotifyOnly) {
             ApprovalGateOutcome::NotifyOnlyIntercept { spoken } => {
-                assert!(spoken.contains("approve Pace chore on Discord or T3."));
+                assert!(spoken.contains("approve Pace chore in the PACE app or T3."));
                 assert!(!spoken.contains("in No project"));
             }
             other => panic!("unexpected outcome: {other:?}"),
@@ -2781,6 +4007,7 @@ mod tests {
             is_dtx_zero,
             voiced_like: !is_dtx_zero && prob >= 0.35 && peak_bin_conc <= SIREN_PEAK_BIN_CONC_MAX,
             hpf_pcm16: vec![0i16; SILERO_CHUNK],
+            denoised_pcm16: vec![0i16; SILERO_CHUNK],
         }
     }
 
@@ -3053,6 +4280,7 @@ mod tests {
                 pipe_writer,
                 note_tx,
                 bot_reply_tx,
+                None,
                 worker_cancel,
             )
             .await;
@@ -3247,6 +4475,7 @@ mod tests {
             fast_commit_ms: 600,
             walking_hold_ms: 800,
             hotwords_enabled: false,
+            host_denoiser: HostDenoiserMode::Gtcrn,
             verbose: false,
             listening,
             speaker_verifier: None,
@@ -3298,7 +4527,7 @@ mod tests {
             .expect("timed out waiting for outbound turn")
             .expect("out_rx closed");
 
-        // Drain pipe_reader in background just like Songbird does so earcon & TTS telemetry advance.
+        // Drain pipe_reader in background just like live audio egress does so earcon & TTS telemetry advance.
         let reader_task = tokio::task::spawn_blocking(move || {
             use std::io::Read;
             let mut total_bytes = 0usize;
@@ -3366,5 +4595,1005 @@ mod tests {
         shutdown.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), pipe_task).await;
         let _ = tts_server.await;
+    }
+
+    struct FakeVad {
+        process_calls: Arc<std::sync::atomic::AtomicUsize>,
+        bypass_state: Arc<std::sync::atomic::AtomicBool>,
+        /// Optional queued steps to emit per `process_ingress` call (if empty, emits 1 silence step).
+        scripted_steps: VecDeque<VadStep512>,
+    }
+
+    impl FakeVad {
+        fn new(
+            process_calls: Arc<std::sync::atomic::AtomicUsize>,
+            bypass_state: Arc<std::sync::atomic::AtomicBool>,
+        ) -> Self {
+            Self {
+                process_calls,
+                bypass_state,
+                scripted_steps: VecDeque::new(),
+            }
+        }
+    }
+
+    impl PipelineVad for FakeVad {
+        fn process_ingress(&mut self, ingress: &IngressAudio) -> Result<Vec<VadStep512>> {
+            self.process_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(step) = self.scripted_steps.pop_front() {
+                return Ok(vec![step]);
+            }
+            if ingress.is_synthetic_silence {
+                Ok(vec![make_vad_step(0.02, 0.001, 0.0, 0.90, 0.15, true)])
+            } else {
+                Ok(vec![make_vad_step(0.05, 0.002, 0.0, 0.85, 0.20, false)])
+            }
+        }
+
+        fn reset(&mut self) {}
+
+        fn noise_floor_rms(&self) -> f32 {
+            0.003
+        }
+
+        fn set_denoiser_bypass(&mut self, bypass: bool) {
+            self.bypass_state.store(bypass, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeTurnDetector;
+
+    impl PipelineTurnDetector for FakeTurnDetector {
+        fn min_fast_commit_samples(&self) -> usize {
+            512 * 4
+        }
+
+        fn confident_eot_prob(&self) -> f32 {
+            0.90
+        }
+
+        fn probe_slice<'a>(&self, captured: &'a [i16], last_speech_end: usize) -> &'a [i16] {
+            &captured[..last_speech_end.min(captured.len())]
+        }
+
+        fn predict_complete(&mut self, _pcm16: &[i16]) -> Result<(f32, f64)> {
+            Ok((0.99, 1.0))
+        }
+    }
+
+    struct RecordingStt {
+        transcript: String,
+        recorded_hotwords: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        recorded_max_abs: Arc<std::sync::Mutex<Vec<i16>>>,
+    }
+
+    impl LocalSttEngine for RecordingStt {
+        fn actual_device(&self) -> &str {
+            "cpu"
+        }
+
+        fn engine_name(&self) -> &str {
+            "recording-stub"
+        }
+
+        fn transcribe(&mut self, pcm16: &[i16], hotwords: &[String]) -> Result<(String, f64)> {
+            self.recorded_hotwords
+                .lock()
+                .unwrap()
+                .push(hotwords.to_vec());
+            let max_abs = pcm16.iter().map(|&s| s.saturating_abs()).max().unwrap_or(0);
+            self.recorded_max_abs.lock().unwrap().push(max_abs);
+            Ok((self.transcript.clone(), 12.5))
+        }
+    }
+
+    type RecordedTurns = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    struct ConfigurableStubBackend {
+        events_tx: broadcast::Sender<ConversationEvent>,
+        vocabulary: Vec<String>,
+        approvals: Vec<HydratedApproval>,
+        reply: String,
+        disconnected: Arc<std::sync::atomic::AtomicBool>,
+        turns_received: RecordedTurns,
+    }
+
+    #[async_trait::async_trait]
+    impl ConversationBackend for ConfigurableStubBackend {
+        async fn connect(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<ConversationEvent> {
+            self.events_tx.subscribe()
+        }
+
+        async fn initial_vocabulary(&self) -> Vec<String> {
+            self.vocabulary.clone()
+        }
+
+        async fn pending_approvals(&self) -> Vec<HydratedApproval> {
+            self.approvals.clone()
+        }
+
+        async fn send_turn(&self, text: &str, opts: TurnOptions) -> Result<u64> {
+            self.turns_received
+                .lock()
+                .unwrap()
+                .push((text.to_string(), opts.already_acknowledged));
+            let tx = self.events_tx.clone();
+            let reply = self.reply.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(ConversationEvent::TextDelta {
+                    turn_gen: 1,
+                    phase: "final_answer".to_string(),
+                    chunk: reply.clone(),
+                    done: true,
+                });
+                let _ = tx.send(ConversationEvent::TurnComplete {
+                    turn_gen: 1,
+                    full_text: reply,
+                });
+            });
+            Ok(1)
+        }
+
+        async fn interrupt(&self, _reason: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn respond_approval(&self, _t: &str, _r: &str, _d: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn status_summary(&self) -> Result<String> {
+            Ok(String::new())
+        }
+
+        async fn disconnect(&self) -> Result<()> {
+            self.disconnected.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn spawn_fast_loopback_tts() -> (Arc<LiveTts>, tokio::task::JoinHandle<()>) {
+        let wav_bytes = build_pcm16_wav_24k(&vec![0i16; 480]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let wav = wav_bytes.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 4096];
+                    let _ = sock.read(&mut req).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&wav).await;
+                });
+            }
+        });
+        let tts = Arc::new(LiveTts::Cloud(CloudTtsClient::new(
+            "openai".to_string(),
+            None,
+            None,
+            Some(format!("http://{addr}/v1")),
+            Some("test-key".to_string()),
+            None,
+        )));
+        (tts, handle)
+    }
+
+    async fn recv_ui_event_matching<F>(
+        rx: &mut broadcast::Receiver<PipelineUiEvent>,
+        pred: F,
+    ) -> PipelineUiEvent
+    where
+        F: Fn(&PipelineUiEvent) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for PipelineUiEvent"
+            );
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) if pred(&ev) => return ev,
+                Ok(Ok(_)) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    panic!("ui_event channel closed before expected event")
+                }
+                Err(_) => panic!("timed out waiting for PipelineUiEvent"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_control_mute_barge_in_cancel_enrollment_and_events() {
+        let (tts, tts_server) = spawn_fast_loopback_tts().await;
+        let (events_tx, _) = broadcast::channel(16);
+        let backend: Arc<dyn ConversationBackend> = Arc::new(ConfigurableStubBackend {
+            events_tx,
+            vocabulary: vec!["pace".to_string()],
+            approvals: Vec::new(),
+            reply: "Ready.".to_string(),
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            turns_received: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+
+        let process_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bypass_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vad = FakeVad::new(process_calls.clone(), bypass_state.clone());
+
+        let stt = Arc::new(Mutex::new(LiveStt::Local(Box::new(StubLocalStt {
+            transcript: "Hey PACE, check status.".to_string(),
+        }))));
+        let mut listening = ListeningConfig {
+            mode: ListeningMode::WakeWindow,
+            unmute_opens_window: true,
+            ..Default::default()
+        };
+        listening.ddsd.enabled = false;
+        let ddsd = Arc::new(DdsdGate::new(listening.ddsd.clone(), None, None));
+
+        let shutdown = CancellationToken::new();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cs_tx, cs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = broadcast::channel(64);
+
+        let pipe_task = tokio::spawn(run_voice_pipeline_inner(
+            backend,
+            vad,
+            FakeTurnDetector,
+            stt,
+            tts,
+            ApprovalPolicy::NotifyOnly,
+            AckPolicy::None,
+            128,
+            128,
+            128,
+            true,
+            HostDenoiserMode::Gtcrn,
+            false,
+            listening.clone(),
+            None,
+            None,
+            std::env::temp_dir().join("pace-test-vp-mute.json"),
+            None,
+            None,
+            ddsd,
+            shutdown.clone(),
+            in_rx,
+            cs_rx,
+            ctrl_rx,
+            out_tx,
+            Some(ui_tx.clone()),
+        ));
+
+        // 1. Initial VoiceState event emitted on startup.
+        let init_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(ev, PipelineUiEvent::VoiceState { .. })
+        })
+        .await;
+        let init_json = serde_json::to_value(&init_ev).unwrap();
+        assert_eq!(init_json["event"], "VoiceState");
+        assert_eq!(init_json["data"]["listening_state"], "standby");
+        assert_eq!(init_json["data"]["muted"], false);
+
+        // 2. SetClientNsActive toggles denoiser bypass on VAD.
+        ctrl_tx
+            .send(PipelineControl::SetClientNsActive(true))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(bypass_state.load(Ordering::SeqCst));
+        ctrl_tx
+            .send(PipelineControl::SetClientNsActive(false))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!bypass_state.load(Ordering::SeqCst));
+
+        // 3. SetMuted(true) emits muted VoiceState and ignores live IngressAudio frames.
+        ctrl_tx.send(PipelineControl::SetMuted(true)).unwrap();
+        let muted_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::VoiceState {
+                    muted: true,
+                    listening_state,
+                    ..
+                } if listening_state == "muted"
+            )
+        })
+        .await;
+        assert!(matches!(
+            muted_ev,
+            PipelineUiEvent::VoiceState { muted: true, .. }
+        ));
+
+        for _ in 0..5 {
+            in_tx
+                .send(IngressAudio::live(vec![500i16; SILERO_CHUNK]))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            process_calls.load(Ordering::SeqCst),
+            0,
+            "muted pipeline must ignore live IngressAudio frames"
+        );
+
+        // 4. SetMuted(false) with unmute_opens_window opens active window & plays wake earcon.
+        ctrl_tx.send(PipelineControl::SetMuted(false)).unwrap();
+        let unmuted_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::VoiceState {
+                    muted: false,
+                    listening_state,
+                    window_remaining_ms: Some(_),
+                    ..
+                } if listening_state == "active"
+            )
+        })
+        .await;
+        assert!(matches!(
+            unmuted_ev,
+            PipelineUiEvent::VoiceState {
+                muted: false,
+                window_remaining_ms: Some(ms),
+                ..
+            } if ms > 0
+        ));
+        let earcon_turn = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("expected wake earcon on unmute")
+            .unwrap();
+        drop(earcon_turn);
+
+        // 5. BargeInStop hard-stops active playback cleanly.
+        cs_tx.send(()).unwrap();
+        let greeting_turn = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("expected greeting outbound turn")
+            .unwrap();
+        ctrl_tx.send(PipelineControl::BargeInStop).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), greeting_turn.cancel.cancelled())
+            .await
+            .expect("BargeInStop must cancel active playback");
+
+        // 6. CancelEnrollment via control channel emits EnrollProgress { status: "cancelled" }.
+        ctrl_tx.send(PipelineControl::CancelEnrollment).unwrap();
+        let cancel_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::EnrollProgress { status, .. } if status == "cancelled"
+            )
+        })
+        .await;
+        assert!(matches!(
+            cancel_ev,
+            PipelineUiEvent::EnrollProgress {
+                status,
+                target_clips: ENROLLMENT_CLIP_TARGET,
+                ..
+            } if status == "cancelled"
+        ));
+
+        // 7. Active LiveEnrollmentState cancellation drops enrollment & notifies reply_tx.
+        let mut dialog = DialogState::new(&listening, None, false);
+        let (enr_tx, enr_rx) = tokio::sync::oneshot::channel();
+        dialog.enrollment = Some(LiveEnrollmentState {
+            profile: "owner".to_string(),
+            clips: vec![vec![1i16; 100], vec![2i16; 100]],
+            reply_tx: Some(enr_tx),
+        });
+        cancel_enrollment(&mut dialog, &Some(ui_tx.clone()));
+        assert!(dialog.enrollment.is_none());
+        let enr_err = enr_rx.await.unwrap().unwrap_err();
+        assert!(enr_err.to_string().contains("Enrollment cancelled"));
+        let active_cancel_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::EnrollProgress {
+                    status,
+                    clip_index: 2,
+                    ..
+                } if status == "cancelled"
+            )
+        })
+        .await;
+        assert!(matches!(
+            active_cancel_ev,
+            PipelineUiEvent::EnrollProgress { clip_index: 2, .. }
+        ));
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), pipe_task).await;
+        tts_server.abort();
+    }
+
+    #[tokio::test]
+    async fn pipeline_control_reload_speech_and_backend() {
+        let (tts1, tts_server1) = spawn_fast_loopback_tts().await;
+        let (tts2, tts_server2) = spawn_fast_loopback_tts().await;
+
+        let (events_tx1, _) = broadcast::channel(16);
+        let backend1_disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend1_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend1: Arc<dyn ConversationBackend> = Arc::new(ConfigurableStubBackend {
+            events_tx: events_tx1,
+            vocabulary: vec!["alpha-old".to_string()],
+            approvals: Vec::new(),
+            reply: "Old backend reply.".to_string(),
+            disconnected: backend1_disconnected.clone(),
+            turns_received: backend1_turns.clone(),
+        });
+
+        let (events_tx2, _) = broadcast::channel(16);
+        let backend2_disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend2_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reloaded_approval = HydratedApproval {
+            thread_id: "thr-reloaded".to_string(),
+            thread_title: "Release Pipeline".to_string(),
+            project_title: "pace".to_string(),
+            request_id: "req-reloaded".to_string(),
+            prompt: "cargo test --locked".to_string(),
+            reason: None,
+            voice_eligible: true,
+        };
+        let backend2: Arc<dyn ConversationBackend> = Arc::new(ConfigurableStubBackend {
+            events_tx: events_tx2,
+            vocabulary: vec!["omega-hotword".to_string()],
+            approvals: vec![reloaded_approval.clone()],
+            reply: "New backend reply ready.".to_string(),
+            disconnected: backend2_disconnected.clone(),
+            turns_received: backend2_turns.clone(),
+        });
+
+        // Script 10 voiced steps with DISTINCT Tap A (hpf_pcm16 = 0) vs Tap B (denoised_pcm16 = 6000)
+        // followed by 8 silent steps so the pipeline commits one turn and routes Tap B to STT.
+        let process_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bypass_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut vad = FakeVad::new(process_calls, bypass_state);
+        for _ in 0..10 {
+            let mut st = make_vad_step(0.92, 0.08, 16.0, 0.14, 0.25, false);
+            st.hpf_pcm16 = vec![0i16; SILERO_CHUNK];
+            st.denoised_pcm16 = (0..SILERO_CHUNK)
+                .map(|i| ((i as f32 * 0.12).sin() * 6000.0) as i16)
+                .collect();
+            vad.scripted_steps.push_back(st);
+        }
+        for _ in 0..8 {
+            vad.scripted_steps
+                .push_back(make_vad_step(0.02, 0.001, 0.0, 0.90, 0.15, false));
+        }
+
+        let stt1 = Arc::new(Mutex::new(LiveStt::Local(Box::new(StubLocalStt {
+            transcript: "old stt".to_string(),
+        }))));
+        let recorded_hotwords = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_max_abs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stt2 = Arc::new(Mutex::new(LiveStt::Local(Box::new(RecordingStt {
+            transcript: "Hey PACE, check the release status.".to_string(),
+            recorded_hotwords: recorded_hotwords.clone(),
+            recorded_max_abs: recorded_max_abs.clone(),
+        }))));
+
+        let mut listening1 = ListeningConfig {
+            mode: ListeningMode::WakeWindow,
+            ..Default::default()
+        };
+        listening1.ddsd.enabled = false;
+        let ddsd1 = Arc::new(DdsdGate::new(listening1.ddsd.clone(), None, None));
+
+        let mut listening2 = ListeningConfig {
+            mode: ListeningMode::OpenFiltered,
+            active_window_ms: 45_000,
+            ..Default::default()
+        };
+        listening2.ddsd.enabled = false;
+        let ddsd2 = Arc::new(DdsdGate::new(listening2.ddsd.clone(), None, None));
+
+        let shutdown = CancellationToken::new();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_cs_tx, cs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = broadcast::channel(64);
+
+        let pipe_task = tokio::spawn(run_voice_pipeline_inner(
+            backend1,
+            vad,
+            FakeTurnDetector,
+            stt1,
+            tts1,
+            ApprovalPolicy::NotifyOnly,
+            AckPolicy::None,
+            64,
+            96,
+            128,
+            false,
+            HostDenoiserMode::Gtcrn,
+            false,
+            listening1,
+            None,
+            None,
+            std::env::temp_dir().join("pace-test-vp-reload.json"),
+            None,
+            None,
+            ddsd1,
+            shutdown.clone(),
+            in_rx,
+            cs_rx,
+            ctrl_rx,
+            out_tx,
+            Some(ui_tx),
+        ));
+
+        // 1. ReloadBackend: swaps backend, refreshes hotwords & approvals, disconnects old backend.
+        let (rb_tx, rb_rx) = tokio::sync::oneshot::channel();
+        ctrl_tx
+            .send(PipelineControl::ReloadBackend {
+                backend: backend2,
+                approval_policy: ApprovalPolicy::VoiceStrict,
+                reply_tx: rb_tx,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rb_rx)
+            .await
+            .expect("ReloadBackend reply timed out")
+            .unwrap()
+            .unwrap();
+
+        let appr_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::ApprovalPending { request_id, .. } if request_id == "req-reloaded"
+            )
+        })
+        .await;
+        assert!(matches!(
+            appr_ev,
+            PipelineUiEvent::ApprovalPending {
+                thread_id,
+                voice_eligible: true,
+                ..
+            } if thread_id == "thr-reloaded"
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !backend1_disconnected.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("old backend must be disconnected after ReloadBackend");
+
+        // 2. ReloadSpeech: swaps STT, TTS, DDSD, listening mode, ack_policy, hotwords_enabled.
+        let (rs_tx, rs_rx) = tokio::sync::oneshot::channel();
+        ctrl_tx
+            .send(PipelineControl::ReloadSpeech {
+                stt: stt2,
+                tts: tts2,
+                ddsd: ddsd2,
+                kws: None,
+                speaker_verifier: None,
+                voiceprint: None,
+                listening: listening2,
+                ack_policy: AckPolicy::ReflexAck,
+                hotwords_enabled: true,
+                host_denoiser: HostDenoiserMode::Gtcrn,
+                vad: None,
+                reply_tx: rs_tx,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rs_rx)
+            .await
+            .expect("ReloadSpeech reply timed out")
+            .unwrap()
+            .unwrap();
+
+        let mode_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::VoiceState { mode, .. } if mode == "open-filtered"
+            )
+        })
+        .await;
+        assert!(matches!(
+            mode_ev,
+            PipelineUiEvent::VoiceState {
+                effective_mode,
+                ..
+            } if effective_mode == "open-filtered"
+        ));
+
+        // 3. Feed 18 ingress chunks to drive the reloaded speech & backend path end-to-end.
+        for _ in 0..18 {
+            in_tx
+                .send(IngressAudio::live(vec![100i16; SILERO_CHUNK]))
+                .unwrap();
+        }
+
+        let outbound = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .expect("expected outbound turn after reload")
+            .unwrap();
+        let notice = tokio::time::timeout(Duration::from_secs(3), outbound.companion_note_rx)
+            .await
+            .expect("expected companion notice from new backend")
+            .unwrap()
+            .unwrap();
+        match notice {
+            CompanionNotice::Status { body, .. } => assert_eq!(body, "New backend reply ready."),
+            other => panic!("unexpected notice: {other:?}"),
+        }
+
+        // Verify reloaded STT received the reloaded backend's hotwords AND Tap B denoised audio!
+        let seen_hw = recorded_hotwords.lock().unwrap().clone();
+        assert_eq!(seen_hw, vec![vec!["omega-hotword".to_string()]]);
+        let seen_peaks = recorded_max_abs.lock().unwrap().clone();
+        assert!(
+            seen_peaks.first().copied().unwrap_or(0) > 1000,
+            "STT must consume non-zero Tap B denoised_pcm16, got peaks {seen_peaks:?}"
+        );
+
+        // Verify new backend received turn with ReflexAck already_acknowledged, old backend got 0.
+        assert!(backend1_turns.lock().unwrap().is_empty());
+        let b2_turns = backend2_turns.lock().unwrap().clone();
+        assert_eq!(b2_turns.len(), 1);
+        assert!(
+            b2_turns[0].1.is_some(),
+            "reloaded AckPolicy::ReflexAck must populate already_acknowledged"
+        );
+
+        // Verify user + assistant Transcript UI events arrived.
+        let user_tr = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::Transcript {
+                    role,
+                    ddsd_decision: Some(dec),
+                    stt_ms: Some(_),
+                    ..
+                } if role == "user" && dec == "accept"
+            )
+        })
+        .await;
+        assert!(matches!(
+            user_tr,
+            PipelineUiEvent::Transcript { is_final: true, .. }
+        ));
+
+        let asst_tr = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::Transcript { role, text, .. }
+                    if role == "assistant" && text == "New backend reply ready."
+            )
+        })
+        .await;
+        assert!(matches!(
+            asst_tr,
+            PipelineUiEvent::Transcript { is_final: true, .. }
+        ));
+
+        assert!(!backend2_disconnected.load(Ordering::SeqCst));
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), pipe_task).await;
+        tts_server1.abort();
+        tts_server2.abort();
+    }
+
+    #[test]
+    fn voice_state_tracker_exits_speaking_while_barge_in_muted() {
+        let mut tracker = VoiceStateTracker::default();
+        let (tx, mut rx) = broadcast::channel(8);
+        let ui_tx = Some(tx);
+        let listening = ListeningConfig::default();
+        let mut dialog = DialogState::new(&listening, None, false);
+        let (volume_tx, _volume_rx) = watch::channel(1.0f32);
+        let cancel = CancellationToken::new();
+        let (writer, _reader, telemetry) = PipeMediaSource::pair(24_000, cancel.clone());
+        telemetry.mark_speech_playing();
+        let active_playback = Some(ActivePlayback {
+            cancel,
+            volume_tx,
+            telemetry,
+            pipe_writer: writer,
+            is_earcon: false,
+        });
+        let now = Instant::now();
+
+        tracker.maybe_emit(&ui_tx, &dialog, &active_playback, &None, false, now, true);
+        match rx.try_recv().unwrap() {
+            PipelineUiEvent::VoiceState {
+                listening_state, ..
+            } => assert_eq!(listening_state, "speaking"),
+            other => panic!("expected speaking state, got {other:?}"),
+        }
+
+        dialog.barge_in_muted = true;
+        tracker.maybe_emit(&ui_tx, &dialog, &active_playback, &None, true, now, false);
+        match rx.try_recv().unwrap() {
+            PipelineUiEvent::VoiceState {
+                listening_state, ..
+            } => assert_eq!(listening_state, "listening"),
+            other => panic!("expected listening state during barge-in, got {other:?}"),
+        }
+
+        let eval = Some(CancellationToken::new());
+        tracker.maybe_emit(&ui_tx, &dialog, &active_playback, &eval, false, now, false);
+        match rx.try_recv().unwrap() {
+            PipelineUiEvent::VoiceState {
+                listening_state, ..
+            } => assert_eq!(listening_state, "thinking"),
+            other => panic!("expected thinking state during barge-in eval, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_control_host_denoiser_reload_and_client_ns_interaction() {
+        assert!(!compute_denoiser_bypass(HostDenoiserMode::Gtcrn, false));
+        assert!(compute_denoiser_bypass(HostDenoiserMode::Gtcrn, true));
+        assert!(compute_denoiser_bypass(HostDenoiserMode::Off, false));
+        assert!(compute_denoiser_bypass(HostDenoiserMode::Off, true));
+
+        let (tts1, tts_server1) = spawn_fast_loopback_tts().await;
+        let (tts2, tts_server2) = spawn_fast_loopback_tts().await;
+        let (events_tx, _) = broadcast::channel(8);
+        let backend: Arc<dyn ConversationBackend> = Arc::new(ConfigurableStubBackend {
+            events_tx,
+            vocabulary: Vec::new(),
+            approvals: Vec::new(),
+            reply: "ok".to_string(),
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            turns_received: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+
+        let process_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bypass_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vad = FakeVad::new(process_calls, bypass_state.clone());
+
+        fn make_stub_stt() -> Arc<Mutex<LiveStt>> {
+            Arc::new(Mutex::new(LiveStt::Local(Box::new(StubLocalStt {
+                transcript: "ok".to_string(),
+            }))))
+        }
+        let mut listening = ListeningConfig {
+            mode: ListeningMode::OpenFiltered,
+            ..Default::default()
+        };
+        listening.ddsd.enabled = false;
+        let ddsd = Arc::new(DdsdGate::new(listening.ddsd.clone(), None, None));
+
+        let shutdown = CancellationToken::new();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_cs_tx, cs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+
+        let pipe_task = tokio::spawn(run_voice_pipeline_inner(
+            backend,
+            vad,
+            FakeTurnDetector,
+            make_stub_stt(),
+            tts1.clone(),
+            ApprovalPolicy::NotifyOnly,
+            AckPolicy::None,
+            64,
+            96,
+            128,
+            false,
+            HostDenoiserMode::Gtcrn,
+            false,
+            listening.clone(),
+            None,
+            None,
+            std::env::temp_dir().join("pace-test-vp-denoiser.json"),
+            None,
+            None,
+            ddsd.clone(),
+            shutdown.clone(),
+            in_rx,
+            cs_rx,
+            ctrl_rx,
+            out_tx,
+            None,
+        ));
+
+        let send_reload = |mode: HostDenoiserMode| {
+            let ctrl_tx = ctrl_tx.clone();
+            let tts = tts2.clone();
+            let ddsd = ddsd.clone();
+            let listening = listening.clone();
+            async move {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                ctrl_tx
+                    .send(PipelineControl::ReloadSpeech {
+                        stt: make_stub_stt(),
+                        tts,
+                        ddsd,
+                        kws: None,
+                        speaker_verifier: None,
+                        voiceprint: None,
+                        listening,
+                        ack_policy: AckPolicy::None,
+                        hotwords_enabled: false,
+                        host_denoiser: mode,
+                        vad: None,
+                        reply_tx,
+                    })
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), reply_rx)
+                    .await
+                    .expect("ReloadSpeech timed out")
+                    .unwrap()
+                    .unwrap();
+            }
+        };
+
+        // Initial Gtcrn + client_ns=false -> bypass is false.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!bypass_state.load(Ordering::SeqCst));
+
+        // 1. Toggle host_denoiser gtcrn -> off -> bypass immediately becomes true.
+        send_reload(HostDenoiserMode::Off).await;
+        assert!(bypass_state.load(Ordering::SeqCst));
+
+        // 2. Client NS toggling false while host_denoiser is off must keep bypass true.
+        ctrl_tx
+            .send(PipelineControl::SetClientNsActive(false))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(bypass_state.load(Ordering::SeqCst));
+
+        // 3. Client NS active + toggle host_denoiser off -> gtcrn must stay bypassed while client NS is on.
+        ctrl_tx
+            .send(PipelineControl::SetClientNsActive(true))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send_reload(HostDenoiserMode::Gtcrn).await;
+        assert!(
+            bypass_state.load(Ordering::SeqCst),
+            "host denoiser must stay bypassed while client_ns_active=true"
+        );
+
+        // 4. Clearing client NS while host_denoiser is gtcrn re-enables host denoiser (bypass=false).
+        ctrl_tx
+            .send(PipelineControl::SetClientNsActive(false))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !bypass_state.load(Ordering::SeqCst),
+            "host denoiser must un-bypass once client_ns_active=false"
+        );
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), pipe_task).await;
+        tts_server1.abort();
+        tts_server2.abort();
+    }
+
+    #[tokio::test]
+    async fn pipeline_control_update_voiceprint_clears_and_recomputes_mode() {
+        let (tts, tts_server) = spawn_fast_loopback_tts().await;
+        let (events_tx, _) = broadcast::channel(8);
+        let backend: Arc<dyn ConversationBackend> = Arc::new(ConfigurableStubBackend {
+            events_tx,
+            vocabulary: Vec::new(),
+            approvals: Vec::new(),
+            reply: "ok".to_string(),
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            turns_received: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+
+        let process_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bypass_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vad = FakeVad::new(process_calls, bypass_state);
+        let stt = Arc::new(Mutex::new(LiveStt::Local(Box::new(StubLocalStt {
+            transcript: "ok".to_string(),
+        }))));
+
+        let mut listening = ListeningConfig {
+            mode: ListeningMode::VoiceprintSmart,
+            ..Default::default()
+        };
+        listening.ddsd.enabled = false;
+        let ddsd = Arc::new(DdsdGate::new(listening.ddsd.clone(), None, None));
+
+        let initial_vp = VoiceprintProfile {
+            name: "default".to_string(),
+            model_sha256: "deadbeef".to_string(),
+            centroid: vec![1.0, 0.0, 0.0],
+            loo_min: 0.7,
+            loo_mean: 0.8,
+            loo_max: 0.9,
+            t_base: 0.55,
+            t_strict: 0.65,
+            clip_count: 5,
+            enrolled_at_unix: 1_700_000_000,
+        };
+
+        let shutdown = CancellationToken::new();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_cs_tx, cs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = broadcast::channel(32);
+
+        let pipe_task = tokio::spawn(run_voice_pipeline_inner(
+            backend,
+            vad,
+            FakeTurnDetector,
+            stt,
+            tts,
+            ApprovalPolicy::NotifyOnly,
+            AckPolicy::None,
+            64,
+            96,
+            128,
+            false,
+            HostDenoiserMode::Gtcrn,
+            false,
+            listening,
+            None,
+            Some(initial_vp),
+            std::env::temp_dir().join("pace-test-vp-clear.json"),
+            None,
+            None,
+            ddsd,
+            shutdown.clone(),
+            in_rx,
+            cs_rx,
+            ctrl_rx,
+            out_tx,
+            Some(ui_tx),
+        ));
+
+        // Initial mode is voiceprint-smart because an enrolled voiceprint is loaded.
+        let init_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(ev, PipelineUiEvent::VoiceState { .. })
+        })
+        .await;
+        assert!(matches!(
+            init_ev,
+            PipelineUiEvent::VoiceState {
+                mode,
+                effective_mode,
+                ..
+            } if mode == "voiceprint-smart" && effective_mode == "voiceprint-smart"
+        ));
+
+        // Clearing the live voiceprint immediately degrades effective_mode to open-filtered (no KWS).
+        ctrl_tx
+            .send(PipelineControl::UpdateVoiceprint(None))
+            .unwrap();
+        let cleared_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::VoiceState { effective_mode, .. } if effective_mode == "open-filtered"
+            )
+        })
+        .await;
+        assert!(matches!(
+            cleared_ev,
+            PipelineUiEvent::VoiceState {
+                mode,
+                effective_mode,
+                ..
+            } if mode == "voiceprint-smart" && effective_mode == "open-filtered"
+        ));
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), pipe_task).await;
+        tts_server.abort();
     }
 }

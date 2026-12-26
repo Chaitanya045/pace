@@ -152,39 +152,6 @@ pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
-pub fn resample_8k_to_16k(samples: &[i16]) -> Vec<i16> {
-    if samples.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(samples.len() * 2);
-    for w in samples.windows(2) {
-        out.push(w[0]);
-        out.push(((w[0] as i32 + w[1] as i32) / 2) as i16);
-    }
-    let last = *samples.last().unwrap_or(&0);
-    out.push(last);
-    out.push(last);
-    out
-}
-
-/// Stateful 8 kHz -> 16 kHz linear upsampler across consecutive 20 ms RTP packets
-/// so packet boundaries never introduce 50 Hz discontinuities.
-pub fn resample_8k_to_16k_streaming(samples: &[i16], prev_sample: &mut Option<i16>) -> Vec<i16> {
-    if samples.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(samples.len() * 2);
-    for &s in samples {
-        let prev = prev_sample.unwrap_or(s);
-        let mid = ((prev as i32 + s as i32) / 2) as i16;
-        out.push(mid);
-        out.push(s);
-        *prev_sample = Some(s);
-    }
-    out
-}
-
 /// 2nd-order `f64` Direct Form II transposed Butterworth high-pass filter at 80 Hz (16 kHz).
 #[derive(Debug, Clone)]
 pub struct ButterworthHpf80 {
@@ -340,23 +307,6 @@ pub fn normalize_pcm16_for_stt(samples: &[i16]) -> (Vec<i16>, f32, i16) {
     normalize_pcm16_for_stt_capped(samples, f32::INFINITY)
 }
 
-pub fn resample_24k_to_8k(samples: &[i16]) -> Vec<i16> {
-    let mut out = Vec::with_capacity(samples.len() / 3);
-    for chunk in samples.as_chunks::<3>().0 {
-        let sum = chunk[0] as i32 + chunk[1] as i32 + chunk[2] as i32;
-        out.push((sum / 3) as i16);
-    }
-    out
-}
-
-pub fn resample_16k_to_8k(samples: &[i16]) -> Vec<i16> {
-    let mut out = Vec::with_capacity(samples.len() / 2);
-    for chunk in samples.as_chunks::<2>().0 {
-        out.push(((chunk[0] as i32 + chunk[1] as i32) / 2) as i16);
-    }
-    out
-}
-
 /// Whisper-compatible 80-mel Slaney log-spectrogram extractor for Smart Turn v3.2 (`[1, 80, 800]`).
 pub struct WhisperMelExtractor {
     mel_filters: Vec<Vec<f32>>,
@@ -497,23 +447,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resamplers_preserve_expected_lengths() {
-        let s8 = vec![100i16, 200, 300, 400];
-        let s16 = resample_8k_to_16k(&s8);
-        assert_eq!(s16.len(), 8);
-        assert_eq!(s16[0], 100);
-        assert_eq!(s16[1], 150);
-
-        let s24 = vec![300i16; 9];
-        assert_eq!(resample_24k_to_8k(&s24), vec![300i16; 3]);
-        assert_eq!(resample_16k_to_8k(&[100, 200, 300, 400]), vec![150, 350]);
-
-        let mut prev = None;
-        let a = resample_8k_to_16k_streaming(&[0, 100], &mut prev);
-        let b = resample_8k_to_16k_streaming(&[200, 300], &mut prev);
-        assert_eq!(a, vec![0, 0, 50, 100]);
-        assert_eq!(b, vec![150, 200, 250, 300]);
-
+    fn normalize_pcm16_applies_gain_and_preserves_silence() {
         let (norm, rms, peak) = normalize_pcm16_for_stt(&[1000, -1000, 1000, -1000]);
         assert_eq!(peak, 1000);
         assert!(rms > 0.02);

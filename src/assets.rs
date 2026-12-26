@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tar::Archive;
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,41 @@ pub struct LockedAsset {
     pub bytes: u64,
     pub path: String,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadProgressEvent {
+    pub asset_id: String,
+    pub stage: String,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+}
+
+pub type ProgressCallback = Arc<dyn Fn(DownloadProgressEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetReadiness {
+    pub ort_dylib: bool,
+    pub silero_vad: bool,
+    pub smart_turn: bool,
+    pub campplus: bool,
+    pub backchannel: bool,
+    pub gtcrn_simple: bool,
+    pub kws_zh_en: bool,
+    pub moonshine_v2_small: bool,
+    pub moonshine_tiny: bool,
+    pub parakeet_v2: bool,
+    pub cohere_nano: bool,
+    pub pocket_tts: bool,
+    pub phonon_31m: bool,
+}
+
+const KWS_ZH_EN_FILES: [&str; 5] = [
+    "encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
+    "decoder-epoch-13-avg-2-chunk-8-left-64.onnx",
+    "joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
+    "tokens.txt",
+    "en.phone",
+];
 
 pub fn default_config_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
@@ -87,11 +123,28 @@ pub fn write_bytes_0600(path: &Path, body: &[u8]) -> Result<()> {
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("file"));
-    tmp_name.push(".part");
+    tmp_name.push(format!(".{}.part", uuid::Uuid::new_v4().simple()));
     let tmp = path.with_file_name(tmp_name);
+
+    struct TempCleanup<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+
+    let mut cleanup = TempCleanup {
+        path: &tmp,
+        armed: false,
+    };
     {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -100,6 +153,7 @@ pub fn write_bytes_0600(path: &Path, body: &[u8]) -> Result<()> {
         let mut f = opts
             .open(&tmp)
             .with_context(|| format!("Failed to create 0600 file {}", tmp.display()))?;
+        cleanup.armed = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -107,9 +161,11 @@ pub fn write_bytes_0600(path: &Path, body: &[u8]) -> Result<()> {
         }
         f.write_all(body)?;
         f.flush()?;
+        f.sync_all()?;
     }
     fs::rename(&tmp, path)
         .with_context(|| format!("Failed to move {} to {}", tmp.display(), path.display()))?;
+    cleanup.armed = false;
     Ok(())
 }
 
@@ -133,7 +189,8 @@ pub fn resolve_silero_vad_path(models_dir: &Path) -> PathBuf {
     op15
 }
 
-/// Returns the pinned intentional-voice ONNX models (CAM++ speaker verification + backchannel detector).
+/// Returns the pinned intentional-voice ONNX models (CAM++ speaker verification,
+/// backchannel detector, and GTCRN streaming denoiser).
 pub fn intentional_voice_assets() -> Vec<AssetSpec> {
     vec![
         AssetSpec {
@@ -149,6 +206,14 @@ pub fn intentional_voice_assets() -> Vec<AssetSpec> {
             url: "https://huggingface.co/pipecat-ai/backchannel-detector/resolve/4896f4774cdf1a9c5b581b0cd4a0c4000e8bb854/backchannel-fp32.onnx",
             sha256: Some("3e5d47740e5f75211cc78c5df701be9afe7b76c4115144212a18598766909240"),
             dest_rel: "models/backchannel-fp32.onnx",
+            archive_member_suffix: None,
+            executable: false,
+        },
+        AssetSpec {
+            id: "gtcrn-simple",
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
+            sha256: Some("e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534"),
+            dest_rel: "models/gtcrn_simple.onnx",
             archive_member_suffix: None,
             executable: false,
         },
@@ -670,11 +735,97 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(String, u6
     Ok((actual, bytes))
 }
 
+fn emit_progress(
+    progress: Option<&ProgressCallback>,
+    asset_id: &str,
+    stage: &str,
+    bytes_done: u64,
+    bytes_total: Option<u64>,
+) {
+    if let Some(cb) = progress {
+        cb(DownloadProgressEvent {
+            asset_id: asset_id.to_string(),
+            stage: stage.to_string(),
+            bytes_done,
+            bytes_total,
+        });
+    }
+}
+
+/// Captures on-disk readiness for all local PACE runtime libraries, models, and sidecars.
+#[allow(dead_code)]
+pub fn asset_readiness_snapshot(data_dir: &Path) -> AssetReadiness {
+    let lib_dir = data_dir.join("lib");
+    let models_dir = data_dir.join("models");
+    let bin_dir = data_dir.join("bin");
+    let kws_dir = models_dir.join("kws-zh-en-3m");
+
+    AssetReadiness {
+        ort_dylib: lib_dir.join(crate::speech::ort_dylib_filename()).is_file(),
+        silero_vad: models_dir.join("silero_vad_16k_op15.onnx").is_file()
+            || models_dir.join("silero_vad.onnx").is_file(),
+        smart_turn: models_dir.join("smart-turn-v3.2-cpu.onnx").is_file(),
+        campplus: models_dir
+            .join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx")
+            .is_file(),
+        backchannel: models_dir.join("backchannel-fp32.onnx").is_file(),
+        gtcrn_simple: models_dir.join("gtcrn_simple.onnx").is_file(),
+        kws_zh_en: KWS_ZH_EN_FILES.iter().all(|f| kws_dir.join(f).is_file()),
+        moonshine_v2_small: models_dir.join("moonshine-v2-small/encoder.ort").is_file(),
+        moonshine_tiny: models_dir
+            .join("moonshine-tiny-en-int8/encode.int8.onnx")
+            .is_file(),
+        parakeet_v2: models_dir
+            .join("parakeet-tdt-0.6b-v2-int8/encoder-model.int8.onnx")
+            .is_file(),
+        cohere_nano: models_dir
+            .join("cohere-transcribe-2.0-nano-int8/encoder-model.int8.onnx")
+            .is_file(),
+        pocket_tts: bin_dir.join("pocket-tts").is_file(),
+        phonon_31m: bin_dir.join("ptts").is_file()
+            && models_dir.join("phonon-31m-en/model.q8.gguf").is_file(),
+    }
+}
+
+/// Returns every required `AssetSpec` for `cfg` whose destination file is missing under `data_dir`.
+#[allow(dead_code)]
+pub fn missing_assets_for_config(
+    cfg: &crate::config::AppConfig,
+    data_dir: &Path,
+) -> Vec<AssetSpec> {
+    let mut specs = assets_for_mode(
+        &cfg.speech.stt.mode,
+        &cfg.speech.stt.provider,
+        &cfg.speech.tts.mode,
+    );
+    if cfg.audio.host_denoiser != crate::config::HostDenoiserMode::Gtcrn {
+        specs.retain(|s| s.id != "gtcrn-simple");
+    }
+
+    let mut missing: Vec<AssetSpec> = specs
+        .into_iter()
+        .filter(|spec| !data_dir.join(spec.dest_rel).is_file())
+        .collect();
+
+    if matches!(
+        cfg.listening.mode,
+        crate::config::ListeningMode::WakeWindow | crate::config::ListeningMode::VoiceprintSmart
+    ) {
+        let kws_dir = data_dir.join("models/kws-zh-en-3m");
+        if !KWS_ZH_EN_FILES.iter().all(|f| kws_dir.join(f).is_file()) {
+            missing.push(kws_zh_en_archive_spec());
+        }
+    }
+
+    missing
+}
+
 async fn download_part_with_resume(
     client: &Client,
     url: &str,
     label: &'static str,
     part: &Path,
+    progress: Option<&ProgressCallback>,
 ) -> Result<()> {
     if let Some(parent) = part.parent()
         && !parent.as_os_str().is_empty()
@@ -720,26 +871,42 @@ async fn download_part_with_resume(
             (File::create(part)?, 0u64)
         };
         let total_opt = resp.content_length().map(|l| l + start_offset);
-        let pb = match total_opt {
-            Some(total) => ProgressBar::new(total),
-            None => ProgressBar::new_spinner(),
-        };
-        pb.set_style(
-            ProgressStyle::with_template(
-                "  {msg} [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({eta})",
-            )
-            .unwrap_or_else(|_| ProgressStyle::default_bar()),
-        );
-        pb.set_message(label);
-        pb.set_position(start_offset);
 
+        let pb = if progress.is_none() {
+            let pb = match total_opt {
+                Some(total) => ProgressBar::new(total),
+                None => ProgressBar::new_spinner(),
+            };
+            pb.set_style(
+                ProgressStyle::with_template(
+                    "  {msg} [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({eta})",
+                )
+                .unwrap_or_else(|_| ProgressStyle::default_bar()),
+            );
+            pb.set_message(label);
+            pb.set_position(start_offset);
+            Some(pb)
+        } else {
+            emit_progress(progress, label, "downloading", start_offset, total_opt);
+            None
+        };
+
+        let mut bytes_done = start_offset;
+        let mut last_emit = Instant::now();
         let mut stream = resp.bytes_stream();
         let mut retry_stream = false;
         while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
                     file.write_all(&bytes)?;
-                    pb.inc(bytes.len() as u64);
+                    let n = bytes.len() as u64;
+                    bytes_done += n;
+                    if let Some(pb) = pb.as_ref() {
+                        pb.inc(n);
+                    } else if last_emit.elapsed() >= Duration::from_millis(100) {
+                        emit_progress(progress, label, "downloading", bytes_done, total_opt);
+                        last_emit = Instant::now();
+                    }
                 }
                 Err(_) if attempt < 3 => {
                     retry_stream = true;
@@ -750,12 +917,21 @@ async fn download_part_with_resume(
         }
         file.flush()?;
         drop(file);
-        pb.finish_and_clear();
+        if let Some(pb) = pb {
+            pb.finish_and_clear();
+        }
         if retry_stream {
             attempt += 1;
             tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
             continue;
         }
+        emit_progress(
+            progress,
+            label,
+            "downloading",
+            bytes_done,
+            total_opt.or(Some(bytes_done)),
+        );
         break;
     }
     Ok(())
@@ -767,21 +943,32 @@ pub async fn download_verified_asset(
     data_dir: &Path,
     lock: &mut ManifestLock,
 ) -> Result<PathBuf> {
+    download_verified_asset_with_progress(client, spec, data_dir, lock, None).await
+}
+
+pub async fn download_verified_asset_with_progress(
+    client: &Client,
+    spec: &AssetSpec,
+    data_dir: &Path,
+    lock: &mut ManifestLock,
+    progress: Option<&ProgressCallback>,
+) -> Result<PathBuf> {
     let dest = data_dir.join(spec.dest_rel);
     if dest.is_file() {
-        if let Some(expected) = spec.sha256 {
+        let already_valid = if let Some(expected) = spec.sha256 {
             if spec.archive_member_suffix.is_none() {
-                if sha256_file_hex(&dest).is_ok_and(|(h, _)| h.eq_ignore_ascii_case(expected)) {
-                    return Ok(dest);
-                }
-            } else if lock
-                .assets
-                .get(spec.id)
-                .is_some_and(|l| l.sha256.eq_ignore_ascii_case(expected))
-            {
-                return Ok(dest);
+                sha256_file_hex(&dest).is_ok_and(|(h, _)| h.eq_ignore_ascii_case(expected))
+            } else {
+                lock.assets
+                    .get(spec.id)
+                    .is_some_and(|l| l.sha256.eq_ignore_ascii_case(expected))
             }
-        } else if lock.assets.contains_key(spec.id) || dest.metadata().is_ok_and(|m| m.len() > 0) {
+        } else {
+            lock.assets.contains_key(spec.id) || dest.metadata().is_ok_and(|m| m.len() > 0)
+        };
+        if already_valid {
+            let bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
+            emit_progress(progress, spec.id, "done", bytes, Some(bytes));
             return Ok(dest);
         }
     }
@@ -797,8 +984,10 @@ pub async fn download_verified_asset(
         dest.with_extension("part")
     };
 
-    download_part_with_resume(client, spec.url, spec.id, &part).await?;
+    download_part_with_resume(client, spec.url, spec.id, &part, progress).await?;
 
+    let part_len = part.metadata().map(|m| m.len()).unwrap_or(0);
+    emit_progress(progress, spec.id, "verifying", part_len, Some(part_len));
     let (actual_hash, bytes) = if let Some(expected) = spec.sha256 {
         verify_file_sha256(&part, expected)?
     } else {
@@ -806,6 +995,7 @@ pub async fn download_verified_asset(
     };
 
     if let Some(suffix) = spec.archive_member_suffix {
+        emit_progress(progress, spec.id, "extracting", bytes, Some(bytes));
         verify_and_extract_targz_member(&part, suffix, &dest, spec.executable)?;
         let _ = fs::remove_file(&part);
     } else {
@@ -826,6 +1016,7 @@ pub async fn download_verified_asset(
             path: spec.dest_rel.to_string(),
         },
     );
+    emit_progress(progress, spec.id, "done", bytes, Some(bytes));
     Ok(dest)
 }
 
@@ -836,31 +1027,43 @@ pub async fn download_verified_kws_zh_en(
     data_dir: &Path,
     lock: &mut ManifestLock,
 ) -> Result<PathBuf> {
-    const KWS_FILES: [&str; 5] = [
-        "encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
-        "decoder-epoch-13-avg-2-chunk-8-left-64.onnx",
-        "joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
-        "tokens.txt",
-        "en.phone",
-    ];
+    download_verified_kws_zh_en_with_progress(client, data_dir, lock, None).await
+}
+
+pub async fn download_verified_kws_zh_en_with_progress(
+    client: &Client,
+    data_dir: &Path,
+    lock: &mut ManifestLock,
+    progress: Option<&ProgressCallback>,
+) -> Result<PathBuf> {
+    let spec = kws_zh_en_archive_spec();
     let kws_dir = data_dir.join("models/kws-zh-en-3m");
-    let members: Vec<(&str, PathBuf)> = KWS_FILES
+    let members: Vec<(&str, PathBuf)> = KWS_ZH_EN_FILES
         .iter()
         .map(|name| (*name, kws_dir.join(name)))
         .collect();
     if members.iter().all(|(_, dest)| dest.is_file()) {
+        let total_bytes: u64 = members
+            .iter()
+            .map(|(_, dest)| dest.metadata().map(|m| m.len()).unwrap_or(0))
+            .sum();
+        emit_progress(progress, spec.id, "done", total_bytes, Some(total_bytes));
         return Ok(kws_dir);
     }
 
-    let spec = kws_zh_en_archive_spec();
     let expected = spec
         .sha256
         .context("kws_zh_en_archive_spec must pin a SHA-256 digest")?;
     let part = data_dir.join(format!("cache/{}.tar.bz2.part", spec.id));
     fs::create_dir_all(&kws_dir)?;
 
-    download_part_with_resume(client, spec.url, spec.id, &part).await?;
+    download_part_with_resume(client, spec.url, spec.id, &part, progress).await?;
+
+    let part_len = part.metadata().map(|m| m.len()).unwrap_or(0);
+    emit_progress(progress, spec.id, "verifying", part_len, Some(part_len));
     let (actual_hash, bytes) = verify_file_sha256(&part, expected)?;
+
+    emit_progress(progress, spec.id, "extracting", bytes, Some(bytes));
     verify_and_extract_tarbz2_members(&part, &members)?;
     let _ = fs::remove_file(&part);
 
@@ -873,6 +1076,7 @@ pub async fn download_verified_kws_zh_en(
             path: spec.dest_rel.to_string(),
         },
     );
+    emit_progress(progress, spec.id, "done", bytes, Some(bytes));
     Ok(kws_dir)
 }
 
@@ -905,6 +1109,7 @@ mod tests {
         assert!(hybrid.iter().any(|a| a.id == "silero-vad-v6.3-op15"));
         assert!(hybrid.iter().any(|a| a.id == "campplus-sv-en"));
         assert!(hybrid.iter().any(|a| a.id == "backchannel-fp32"));
+        assert!(hybrid.iter().any(|a| a.id == "gtcrn-simple"));
 
         let local = assets_for_mode("local", "parakeet-v2", "local");
         assert!(local.iter().any(|a| a.id == "parakeet-v2-encoder"));
@@ -1126,6 +1331,83 @@ mod tests {
     }
 
     #[test]
+    fn write_bytes_0600_concurrent_writes_leave_intact_content_and_no_temp_files() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!("pace-wconc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("devices.json");
+
+        let workers = 8usize;
+        let iters = 16usize;
+        let barrier = Barrier::new(workers);
+        let mut valid_payloads = HashSet::with_capacity(workers * iters);
+        for w in 0..workers {
+            for i in 0..iters {
+                valid_payloads.insert(format!(
+                    r#"{{"worker":{w},"iter":{i},"pad":"{}"}}"#,
+                    "a".repeat(256)
+                ));
+            }
+        }
+
+        std::thread::scope(|s| {
+            for w in 0..workers {
+                let target_ref = &target;
+                let barrier_ref = &barrier;
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    for i in 0..iters {
+                        let body =
+                            format!(r#"{{"worker":{w},"iter":{i},"pad":"{}"}}"#, "a".repeat(256));
+                        write_bytes_0600(target_ref, body.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+
+        let final_body = fs::read_to_string(&target).unwrap();
+        assert!(
+            valid_payloads.contains(&final_body),
+            "final file content was corrupted or truncated: {final_body}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Verify zero leftover `.part` temp files after concurrent writes.
+        let leftover_parts: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            leftover_parts.is_empty(),
+            "unexpected leftover .part temp files: {leftover_parts:?}"
+        );
+
+        // Verify rename failure also cleans up its unique `.part` temp file.
+        let existing_dir = dir.join("cannot-replace-dir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        assert!(write_bytes_0600(&existing_dir, b"secret").is_err());
+        let leftover_after_err: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "temp file leaked after rename failure: {leftover_after_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pocket_voice_assets_match_wer_rl_checkpoint() {
         let assets = assets_for_mode("cloud", "openrouter", "local");
         for id in ["pocket-tts-voice-michael", "pocket-tts-voice-eve"] {
@@ -1149,5 +1431,170 @@ mod tests {
                 "{id} must pin a SHA-256 checksum"
             );
         }
+    }
+
+    #[test]
+    fn asset_readiness_and_missing_assets_reflect_disk_state() {
+        let dir = std::env::temp_dir().join(format!("pace-ready-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let empty = asset_readiness_snapshot(&dir);
+        assert!(!empty.ort_dylib);
+        assert!(!empty.silero_vad);
+        assert!(!empty.smart_turn);
+        assert!(!empty.campplus);
+        assert!(!empty.backchannel);
+        assert!(!empty.gtcrn_simple);
+        assert!(!empty.kws_zh_en);
+        assert!(!empty.moonshine_v2_small);
+        assert!(!empty.moonshine_tiny);
+        assert!(!empty.parakeet_v2);
+        assert!(!empty.cohere_nano);
+        assert!(!empty.pocket_tts);
+        assert!(!empty.phonon_31m);
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.speech.stt.mode = "cloud".to_string();
+        cfg.speech.tts.mode = "cloud".to_string();
+        cfg.listening.mode = crate::config::ListeningMode::VoiceprintSmart;
+        cfg.audio.host_denoiser = crate::config::HostDenoiserMode::Gtcrn;
+
+        let missing_default = missing_assets_for_config(&cfg, &dir);
+        assert!(missing_default.iter().any(|a| a.id == "gtcrn-simple"));
+        assert!(missing_default.iter().any(|a| a.id == "kws-zh-en-3m"));
+        assert!(
+            missing_default
+                .iter()
+                .any(|a| a.id == "silero-vad-v6.3-op15")
+        );
+
+        // Turning host_denoiser Off drops gtcrn-simple from missing assets; OpenFiltered drops KWS.
+        cfg.audio.host_denoiser = crate::config::HostDenoiserMode::Off;
+        cfg.listening.mode = crate::config::ListeningMode::OpenFiltered;
+        let missing_off = missing_assets_for_config(&cfg, &dir);
+        assert!(missing_off.iter().all(|a| a.id != "gtcrn-simple"));
+        assert!(missing_off.iter().all(|a| a.id != "kws-zh-en-3m"));
+
+        // Populate every tracked asset on disk and re-check snapshot.
+        let touch = |rel: &str| {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"ok").unwrap();
+        };
+        touch(&format!("lib/{}", crate::speech::ort_dylib_filename()));
+        touch("models/silero_vad_16k_op15.onnx");
+        touch("models/smart-turn-v3.2-cpu.onnx");
+        touch("models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx");
+        touch("models/backchannel-fp32.onnx");
+        touch("models/gtcrn_simple.onnx");
+        for f in KWS_ZH_EN_FILES {
+            touch(&format!("models/kws-zh-en-3m/{f}"));
+        }
+        touch("models/moonshine-v2-small/encoder.ort");
+        touch("models/moonshine-tiny-en-int8/encode.int8.onnx");
+        touch("models/parakeet-tdt-0.6b-v2-int8/encoder-model.int8.onnx");
+        touch("models/cohere-transcribe-2.0-nano-int8/encoder-model.int8.onnx");
+        touch("bin/pocket-tts");
+        touch("bin/ptts");
+        touch("models/phonon-31m-en/model.q8.gguf");
+
+        let ready = asset_readiness_snapshot(&dir);
+        assert!(ready.ort_dylib);
+        assert!(ready.silero_vad);
+        assert!(ready.smart_turn);
+        assert!(ready.campplus);
+        assert!(ready.backchannel);
+        assert!(ready.gtcrn_simple);
+        assert!(ready.kws_zh_en);
+        assert!(ready.moonshine_v2_small);
+        assert!(ready.moonshine_tiny);
+        assert!(ready.parakeet_v2);
+        assert!(ready.cohere_nano);
+        assert!(ready.pocket_tts);
+        assert!(ready.phonon_31m);
+
+        cfg.audio.host_denoiser = crate::config::HostDenoiserMode::Gtcrn;
+        cfg.listening.mode = crate::config::ListeningMode::WakeWindow;
+        assert!(
+            missing_assets_for_config(&cfg, &dir).is_empty(),
+            "all required cloud+intentional-voice assets are now on disk"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_with_progress_emits_events_from_loopback_http() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..16_384).map(|i| (i % 251) as u8).collect();
+        let expected_sha = hex_lower(&Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&server_payload).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!("pace-dl-prog-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let url: &'static str = Box::leak(format!("http://{addr}/test.bin").into_boxed_str());
+        let sha: &'static str = Box::leak(expected_sha.clone().into_boxed_str());
+        let spec = AssetSpec {
+            id: "test-loopback-asset",
+            url,
+            sha256: Some(sha),
+            dest_rel: "models/test.bin",
+            archive_member_suffix: None,
+            executable: false,
+        };
+
+        let events = Arc::new(Mutex::new(Vec::<DownloadProgressEvent>::new()));
+        let events_clone = Arc::clone(&events);
+        let cb: ProgressCallback = Arc::new(move |ev| {
+            events_clone.lock().unwrap().push(ev);
+        });
+
+        let client = Client::new();
+        let mut lock = ManifestLock::default();
+        let dest =
+            download_verified_asset_with_progress(&client, &spec, &dir, &mut lock, Some(&cb))
+                .await
+                .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert_eq!(
+            lock.assets.get("test-loopback-asset").unwrap().sha256,
+            expected_sha
+        );
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.iter().all(|e| e.asset_id == "test-loopback-asset"),
+            "all events must carry asset_id"
+        );
+        let stages: Vec<&str> = recorded.iter().map(|e| e.stage.as_str()).collect();
+        assert!(stages.contains(&"downloading"), "stages={stages:?}");
+        assert!(stages.contains(&"verifying"), "stages={stages:?}");
+        assert_eq!(stages.last().copied(), Some("done"), "stages={stages:?}");
+        let last = recorded.last().unwrap();
+        assert_eq!(last.bytes_done, payload.len() as u64);
+        assert_eq!(last.bytes_total, Some(payload.len() as u64));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

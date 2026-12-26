@@ -4,7 +4,7 @@ This directory is the maintained source for verifying user-facing behavior of PA
 
 ## Baseline preconditions
 
-- Release binary is built at `target/release/pace` (default features include `discord-dave`).
+- Release binary is built at `target/release/pace` (default features `[]`; optional `bundled-opus` links static libopus).
 - `SIM_PYTHON` points at a Python interpreter with `aiohttp` installed if system `python3` lacks it.
 - Each verification run picks a unique `--run-id` and loopback `--port` (default `18790`).
 - `control-pace.sh launch` has returned HTTP `200` readiness from `GET /sim/state`.
@@ -27,7 +27,7 @@ This directory is the maintained source for verifying user-facing behavior of PA
 - Verify mutations from `/sim/state` (`coordinator_threads_created`, `orphan_coordinator_threads`, `hydrated_projections`, `launched_threads`, `commands_log`, `runtime_responses`, `protocol_violations`) instead of trusting `reply_text` alone.
 - Record `simulated_cloud` honestly whenever cloud speech modes hit `sim_server.py`.
 - Report any unreachable path with the attempted command and the unmet precondition.
-- Do not claim a skipped live path (Linphone CallKit over Tailscale, live Discord Voice DAVE session, external asset downloads from GitHub or HuggingFace, live cloud speech API key, or live T3 Code `:3773`) as verified through a stand-in.
+- Do not claim a skipped live path (real Android phone over cellular/Bluetooth, external asset downloads from GitHub or HuggingFace, live cloud speech/provider API keys, missing `PACE_FIXTURES_DIR` WAVs, or live T3 Code `:3773`) as verified through a stand-in.
 
 ## Feature entry contract
 
@@ -40,11 +40,10 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Init and doctor](./init-and-doctor.md) covers starter config generation across the 6 speech presets, overwrite refusal, multi-harness coordinator and skill reporting, asset and AVX2 checks, 11 secret presence flags, `0600` permission checks, and T3 WebSocket and voice probes.
-- [Setup and assets](./setup-and-assets.md) covers the 5-step `pace setup` wizard, non-interactive Discord and SIP presets, multi-harness and user-chosen workspace config, global `pace-voice` skill installation (`pace install-skill`), atomic `0600` `secrets.json` creation and preservation, unknown-preset refusal, XDG isolation, and verified asset downloads.
-- [Discord Voice DAVE](./discord-voice-dave.md) covers `songbird 0.6.1` and `davey` readiness, fail-closed startup guards (missing token, empty allowlist, `0600` inline token), owner SSRC allowlist, slash commands, and companion approval cards.
-- [SIP call transport](./sip-call-transport.md) covers CIDR and caller allowlist rejection, MD5 Digest Auth, `OPTIONS` and `rport`, PCMU-only SDP negotiation, RTP round-trip, default transport refusal, and daemon password enforcement.
+- [Init and doctor](./init-and-doctor.md) covers starter config generation across the 6 speech presets, overwrite refusal, multi-harness coordinator and skill reporting, asset (including `gtcrn_simple_onnx`) and AVX2 checks, `audio.host_denoiser`, 9 secret presence flags, `0600` permission checks, Iroh transport readiness, and T3 WebSocket and voice probes.
+- [Setup and assets](./setup-and-assets.md) covers the `pace setup` wizard, non-interactive `app`/`sim` presets, multi-harness and user-chosen workspace config, global `pace-voice` skill installation (`pace install-skill`), atomic `0600` `secrets.json` creation and preservation, unknown-preset refusal, XDG isolation, verified asset downloads (including `gtcrn-simple`), and streaming progress callbacks.
+- [App transport and pairing](./app-transport-and-pairing.md) covers QR-first Iroh QUIC boot (`pace`, `pace start`, `pace pair`), Ed25519 host identity and Android-only `devices.json` (`0600`), `pace devices`, the 6-check `pace app-selftest` loopback test, the 17 JSON-RPC methods across 9 control-plane families, and dual-tap GTCRN host denoising.
 - [Local and cloud speech walk](./local-and-cloud-speech-walk.md) covers end-to-end walking audio turns across local Pocket, local Phonon, hybrid OpenRouter, hybrid Deepgram, featherweight cloud, T3 `audio.cpp`, and CPU-fallback modes against the T3 Code v2 coordinator simulator.
 - [Thread orchestration and approvals](./thread-orchestration-and-approvals.md) covers coordinator thread binding, first-turn `pace-voice` skill priming, restart idempotency, reasoning stream blocking, `getThreadProjection` approval hydration, `notify-only` vs `voice-strict` policies, negation-first approval gating, zero-dispatch burst coalescing, and REPL commands.
 - [CLI harnesses and voice skill](./cli-harnesses-and-skill.md) covers standalone `pace install-skill` (multi-root mirroring, symlink dedupe, zero `AGENTS.md`), `CliAgentBackend` (`custom-cli` live REPL streaming, `coordinator.command` guard, turn-1-only skill priming), and non-`t3code` `doctor` readiness reporting.
-- [Intentional-voice gating](./intentional-voice-gating.md) covers Stage-1 hardened DSP, `pace enroll` CAM++ voiceprint calibration (`0600`), streaming `backchannel-fp32.onnx`, `Zipformer2Kws` `wake-window`, listening modes (`voiceprint-smart`, `wake-window`, `open-filtered`), pre-dispatch `DdsdGate`, and `S6` `intentional_voice_checks`.
+- [Intentional-voice gating](./intentional-voice-gating.md) covers Stage-1 hardened DSP (with dual-tap GTCRN denoiser), `pace enroll` CAM++ voiceprint calibration (`0600`), streaming `backchannel-fp32.onnx`, `Zipformer2Kws` `wake-window`, listening modes (`voiceprint-smart`, `wake-window`, `open-filtered`), pre-dispatch `DdsdGate`, and `S6` `intentional_voice_checks`.
