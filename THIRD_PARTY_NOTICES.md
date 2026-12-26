@@ -36,6 +36,8 @@ PACE source code is licensed under MIT (`LICENSE`). Runtime binaries and model w
 - `qrcode` (0.15.0) is **MIT OR Apache-2.0** licensed.
 - `ring` (0.17.14) is **Apache-2.0 AND ISC** licensed (incorporating OpenSSL-style / BoringSSL cryptographic primitives; see upstream `ring` `LICENSE`).
 - `opus2` (0.4.0) is **MIT OR Apache-2.0** licensed. Vendored Xiph `libopus` (1.5.2) is **BSD-3-Clause** licensed.
+- `sonora` (0.3.0) is **BSD-3-Clause** licensed.
+- `uniffi` (0.33.0) is **MPL-2.0** licensed.
 - `rubato` (0.16.2) is **MIT** licensed.
 - `rustfft` (6.4.1) is **MIT OR Apache-2.0** licensed.
 - `cliclack` (0.5.8), `indicatif` (0.18), `directories` (6.0), `sha2` (0.10), `flate2` (1.0), and `tar` (0.4) are **MIT** or **MIT OR Apache-2.0** licensed.

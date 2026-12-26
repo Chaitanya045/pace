@@ -518,7 +518,7 @@ struct DaemonSharedState {
     call_started_tx: mpsc::UnboundedSender<()>,
     control_tx: mpsc::UnboundedSender<PipelineControl>,
     active_downlink: std::sync::Mutex<Option<ActiveDownlinkSlot>>,
-    active_sessions: Mutex<HashMap<String, (u64, CancellationToken)>>,
+    active_sessions: Mutex<HashMap<String, (u64, Connection, CancellationToken)>>,
     next_session_id: AtomicU64,
     verbose: bool,
 }
@@ -560,6 +560,7 @@ impl DaemonSharedState {
     async fn activate_session(
         &self,
         device_id: &str,
+        conn: Connection,
         session_cancel: CancellationToken,
     ) -> (u64, mpsc::UnboundedReceiver<OutboundTurn>) {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -567,8 +568,8 @@ impl DaemonSharedState {
 
         {
             let mut sessions = self.active_sessions.lock().await;
-            if let Some((_, prev_cancel)) =
-                sessions.insert(device_id.to_string(), (session_id, session_cancel))
+            if let Some((_, _, prev_cancel)) =
+                sessions.insert(device_id.to_string(), (session_id, conn, session_cancel))
             {
                 prev_cancel.cancel();
             }
@@ -595,7 +596,7 @@ impl DaemonSharedState {
         let mut sessions = self.active_sessions.lock().await;
         if sessions
             .get(device_id)
-            .is_some_and(|(id, _)| *id == session_id)
+            .is_some_and(|(id, _, _)| *id == session_id)
         {
             sessions.remove(device_id);
         }
@@ -607,7 +608,7 @@ impl DaemonSharedState {
             *slot = None;
         }
         let mut sessions = self.active_sessions.lock().await;
-        for (_, (_, cancel)) in sessions.drain() {
+        for (_, (_, _, cancel)) in sessions.drain() {
             cancel.cancel();
         }
     }
@@ -784,11 +785,14 @@ async fn run_prepared_daemon(prepared: PreparedDaemon, shutdown: CancellationTok
                     match res {
                         Ok(revoked_id) => {
                             rev_state.mark_revoked_and_persist(&revoked_id).await;
-                            let cancel = {
+                            let target = {
                                 let sessions = rev_state.active_sessions.lock().await;
-                                sessions.get(&revoked_id).map(|(_, c)| c.clone())
+                                sessions
+                                    .get(&revoked_id)
+                                    .map(|(_, conn, c)| (conn.clone(), c.clone()))
                             };
-                            if let Some(c) = cancel {
+                            if let Some((conn, c)) = target {
+                                conn.close(VarInt::from_u32(CLOSE_CODE_REVOKED), b"revoked");
                                 c.cancel();
                             }
                         }
@@ -804,15 +808,16 @@ async fn run_prepared_daemon(prepared: PreparedDaemon, shutdown: CancellationTok
                                     })
                                     .unwrap_or_default()
                             };
-                            let to_cancel: Vec<CancellationToken> = {
+                            let to_revoke: Vec<(Connection, CancellationToken)> = {
                                 let sessions = rev_state.active_sessions.lock().await;
                                 sessions
                                     .iter()
                                     .filter(|(id, _)| !active_ids.contains(*id))
-                                    .map(|(_, (_, c))| c.clone())
+                                    .map(|(_, (_, conn, c))| (conn.clone(), c.clone()))
                                     .collect()
                             };
-                            for c in to_cancel {
+                            for (conn, c) in to_revoke {
+                                conn.close(VarInt::from_u32(CLOSE_CODE_REVOKED), b"revoked");
                                 c.cancel();
                             }
                         }
@@ -1084,7 +1089,7 @@ async fn handle_incoming_connection(
 
     let session_cancel = shutdown.child_token();
     let (session_id, mut session_turn_rx) = state
-        .activate_session(&device_id, session_cancel.clone())
+        .activate_session(&device_id, conn.clone(), session_cancel.clone())
         .await;
 
     if write_control_frame(&mut send_stream, &ack_frame)
