@@ -309,9 +309,8 @@ mod tests {
             .collect();
 
         let mut output = Vec::with_capacity(total);
-        for chunk in input.chunks_exact(GTCRN_HOP) {
-            let hop_in: [f32; GTCRN_HOP] = chunk.try_into().unwrap();
-            let spec = stft.analysis_hop(&hop_in);
+        for chunk in input.as_chunks::<GTCRN_HOP>().0 {
+            let spec = stft.analysis_hop(chunk);
             let hop_out = stft.synthesis_hop(&spec);
             output.extend_from_slice(&hop_out);
         }
@@ -343,9 +342,8 @@ mod tests {
         impulse_in[impulse_idx] = 1.0;
 
         let mut impulse_out = Vec::with_capacity(impulse_in.len());
-        for chunk in impulse_in.chunks_exact(GTCRN_HOP) {
-            let hop_in: [f32; GTCRN_HOP] = chunk.try_into().unwrap();
-            let spec = stft.analysis_hop(&hop_in);
+        for chunk in impulse_in.as_chunks::<GTCRN_HOP>().0 {
+            let spec = stft.analysis_hop(chunk);
             let hop_out = stft.synthesis_hop(&spec);
             impulse_out.extend_from_slice(&hop_out);
         }
