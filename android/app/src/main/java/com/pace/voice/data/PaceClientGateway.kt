@@ -111,6 +111,7 @@ interface PaceClientGateway : AutoCloseable {
     suspend fun pairWithQr(pairingUri: String, deviceName: String): StoredPairedHost
     suspend fun connect(host: StoredPairedHost, clientNsActive: Boolean)
     suspend fun disconnect()
+    suspend fun notifyNetworkChanged()
 
     suspend fun getSnapshotJson(): String
     suspend fun listDevicesJson(): String
@@ -211,6 +212,10 @@ class RealPaceClientGateway(
 
     override suspend fun disconnect() = withGatewayErrors {
         client.disconnect()
+    }
+
+    override suspend fun notifyNetworkChanged() = withGatewayErrors {
+        client.notifyNetworkChange()
     }
 
     override suspend fun getSnapshotJson(): String = withGatewayErrors {

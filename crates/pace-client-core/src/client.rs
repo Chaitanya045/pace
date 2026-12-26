@@ -1022,6 +1022,16 @@ impl PaceClientCore {
         self.disconnect_locked(true).await;
     }
 
+    /// Notifies the active Iroh endpoint that the underlying OS network interfaces changed
+    /// (e.g., Wi-Fi <-> cellular handoff) so it rebinds sockets and refreshes transport paths.
+    ///
+    /// Safe no-op when disconnected and never acquires `lifecycle_mutex`.
+    pub async fn notify_network_change(&self) {
+        if let Some(session) = self.shared.active_session() {
+            session.endpoint.network_change().await;
+        }
+    }
+
     async fn disconnect_locked(&self, emit_disconnected: bool) {
         // Fence any prior session's teardown from modifying state before we cancel it.
         let _ = self.shared.bump_generation();
@@ -2592,6 +2602,113 @@ mod tests {
             "in-flight call_rpc should resolve immediately on disconnect: {:?}",
             started_disc.elapsed()
         );
+
+        server_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn notify_network_change_is_safe_disconnected_and_keeps_session_alive() {
+        ensure_rustls_crypto_provider();
+
+        let id = ClientIdentity::generate().unwrap();
+        let callbacks = RecordingCallbacks::new();
+        let client =
+            PaceClientCore::new(id, ClientConfig::local_only(), Some(callbacks.clone())).unwrap();
+
+        // 1. Disconnected call is an idempotent no-op leaving state Disconnected.
+        assert_eq!(client.state(), ConnectionState::Disconnected);
+        client.notify_network_change().await;
+        assert_eq!(client.state(), ConnectionState::Disconnected);
+
+        // 2. Spin up a loopback mock host matching existing tests in this module.
+        let server_ep = Endpoint::builder(presets::Minimal)
+            .alpns(vec![PACE_APP_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let server_addr = server_ep.addr();
+        let server_cancel = CancellationToken::new();
+        let task_cancel = server_cancel.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let incoming = tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    inc = server_ep.accept() => match inc {
+                        Some(i) => i,
+                        None => break,
+                    }
+                };
+                if let Ok(conn) = incoming.await {
+                    tokio::spawn(async move {
+                        if let Ok((mut send, mut recv)) = conn.accept_bi().await
+                            && let Ok(ControlFrame::AuthHello { .. }) =
+                                read_control_frame(&mut recv).await
+                        {
+                            let _ = write_control_frame(
+                                &mut send,
+                                &ControlFrame::AuthOk {
+                                    device_id: "dev_netchg".to_string(),
+                                    host_name: "netchg-host".to_string(),
+                                },
+                            )
+                            .await;
+                            while let Ok(ControlFrame::Request(req)) =
+                                read_control_frame(&mut recv).await
+                            {
+                                let _ = write_control_frame(
+                                    &mut send,
+                                    &ControlFrame::Response(RpcResponse::ok(
+                                        req.id,
+                                        json!({ "echo_method": req.method }),
+                                    )),
+                                )
+                                .await;
+                            }
+                        }
+                    });
+                }
+            }
+            server_ep.close().await;
+        });
+
+        let host = PairedHostRecord {
+            host_endpoint_id: server_addr.id.to_string(),
+            device_id: "dev_netchg".to_string(),
+            host_name: "netchg-host".to_string(),
+            relay_url: None,
+            direct_addrs: server_addr
+                .ip_addrs()
+                .filter(|a| !a.ip().is_unspecified())
+                .map(ToString::to_string)
+                .collect(),
+            paired_at_ms: now_epoch_ms(),
+        };
+
+        client.connect(&host, false).await.unwrap();
+        assert_eq!(client.state(), ConnectionState::Connected);
+
+        // 3. Network change while connected keeps session alive for RPCs and audio datagrams.
+        client.notify_network_change().await;
+        assert_eq!(client.state(), ConnectionState::Connected);
+
+        let snap = client
+            .get_snapshot()
+            .await
+            .expect("get_snapshot should succeed after notify_network_change");
+        assert_eq!(snap["echo_method"], "host.get_snapshot");
+
+        let pcm48 = sine_pcm16(48_000, 440.0, 0);
+        client
+            .push_capture_pcm16(48_000, &pcm48)
+            .expect("push_capture_pcm16 should succeed after notify_network_change");
+        assert_eq!(client.audio_stats().uplink_frames_sent, 1);
+
+        client.disconnect().await;
+        assert_eq!(client.state(), ConnectionState::Disconnected);
 
         server_cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;

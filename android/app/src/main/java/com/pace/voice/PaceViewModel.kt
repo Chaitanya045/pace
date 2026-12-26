@@ -65,6 +65,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -98,6 +99,7 @@ class PaceViewModel(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val statsPollIntervalMs: Long = 1_000L,
+    private val reconnectBackoffMs: List<Long> = DEFAULT_RECONNECT_BACKOFF_MS,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PaceUiState())
@@ -125,6 +127,10 @@ class PaceViewModel(
     private val gatewayGeneration = AtomicLong(0L)
     private val cleared = AtomicBoolean(false)
     private val pairingInProgress = AtomicBoolean(false)
+    private val uiForeground = AtomicBoolean(true)
+    private val autoReconnectEnabled = AtomicBoolean(false)
+    private val userExplicitlyDisconnected = AtomicBoolean(false)
+    private val reconnectJob = AtomicReference<Job?>(null)
 
     private val gatewayRef = AtomicReference<PaceClientGateway?>(null)
     private val gateway: PaceClientGateway?
@@ -189,6 +195,7 @@ class PaceViewModel(
                 val normalizedUri = parseManualOrQrInput(rawUriOrHostId, manualCode)
 
                 connectionMutex.withLock {
+                    cancelAutoReconnect()
                     val gw = replaceGatewayLocked()
                     try {
                         withContext(ioDispatcher) { gw.parsePairingQr(normalizedUri) }
@@ -222,6 +229,9 @@ class PaceViewModel(
                         startStatsPollingIfConnected()
 
                         syncHostAfterConnectLocked(gw, enforceSetupRouting = true)
+                        userExplicitlyDisconnected.set(false)
+                        autoReconnectEnabled.set(true)
+                        cancelAutoReconnect()
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (e: Exception) {
@@ -235,6 +245,8 @@ class PaceViewModel(
                 _pairingError.value = e.message ?: "Invalid pairing code or URI."
                 _uiState.update { it.copy(isBusy = false) }
             } catch (e: GatewayException.Revoked) {
+                autoReconnectEnabled.set(false)
+                cancelAutoReconnect()
                 stopStatsPolling()
                 _pairingError.value = e.message
                 _uiState.update {
@@ -265,6 +277,8 @@ class PaceViewModel(
     }
 
     fun reconnect() {
+        userExplicitlyDisconnected.set(false)
+        cancelAutoReconnect()
         viewModelScope.launch {
             connectionMutex.withLock {
                 val savedHost = withContext(ioDispatcher) { vault.loadPairedHost() }
@@ -287,6 +301,9 @@ class PaceViewModel(
     }
 
     fun disconnect() {
+        userExplicitlyDisconnected.set(true)
+        autoReconnectEnabled.set(false)
+        cancelAutoReconnect()
         viewModelScope.launch {
             connectionMutex.withLock {
                 stopStatsPolling()
@@ -309,6 +326,9 @@ class PaceViewModel(
     }
 
     fun unpairAndReset() {
+        userExplicitlyDisconnected.set(true)
+        autoReconnectEnabled.set(false)
+        cancelAutoReconnect()
         viewModelScope.launch {
             connectionMutex.withLock {
                 disconnectAndCloseGatewayLocked()
@@ -327,6 +347,39 @@ class PaceViewModel(
                     route = AppRoute.PAIR,
                     clientNsActive = clientNs,
                 )
+            }
+        }
+    }
+
+    fun setUiForeground(foreground: Boolean) {
+        uiForeground.set(foreground)
+        if (foreground) {
+            if (_uiState.value.connectionState == GatewayConnectionState.CONNECTED) {
+                startStatsPollingIfConnected()
+            }
+        } else {
+            stopStatsPolling()
+        }
+    }
+
+    fun onNetworkChanged() {
+        if (cleared.get()) return
+        val state = _uiState.value
+        when {
+            state.connectionState == GatewayConnectionState.CONNECTED -> {
+                val gw = gateway ?: return
+                viewModelScope.launch {
+                    withContext(ioDispatcher) {
+                        runCatching { gw.notifyNetworkChanged() }
+                    }
+                }
+            }
+            state.connectionState == GatewayConnectionState.DISCONNECTED &&
+                !userExplicitlyDisconnected.get() &&
+                !pairingInProgress.get() &&
+                state.pairedHost != null -> {
+                autoReconnectEnabled.set(true)
+                scheduleAutoReconnect(immediate = true)
             }
         }
     }
@@ -1149,6 +1202,8 @@ class PaceViewModel(
     fun loadDebugPreviewState(screen: String) {
         if (!BuildConfig.DEBUG) return
 
+        autoReconnectEnabled.set(false)
+        cancelAutoReconnect()
         stopStatsPolling()
         val now = clockMs()
         val baseState = buildDebugWalkPreviewState(now)
@@ -1209,6 +1264,9 @@ class PaceViewModel(
 
     override fun onCleared() {
         cleared.set(true)
+        userExplicitlyDisconnected.set(true)
+        autoReconnectEnabled.set(false)
+        cancelAutoReconnect()
         stopStatsPolling()
         gatewayGeneration.incrementAndGet()
         val old = detachGateway()
@@ -1297,7 +1355,108 @@ class PaceViewModel(
         }
     }
 
-    private suspend fun connectToHostLocked(host: StoredPairedHost, clientNsActive: Boolean) {
+    private fun cancelAutoReconnect() {
+        reconnectJob.getAndSet(null)?.cancel()
+    }
+
+    private fun scheduleAutoReconnect(immediate: Boolean) {
+        if (cleared.get() || userExplicitlyDisconnected.get() || pairingInProgress.get()) return
+        if (!autoReconnectEnabled.get()) return
+        if (reconnectBackoffMs.isEmpty() && !immediate) return
+        if (!immediate && reconnectJob.get()?.let { !it.isCompleted && !it.isCancelled } == true) return
+
+        val schedule = if (immediate) listOf(0L) + reconnectBackoffMs else reconnectBackoffMs
+        val newJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = currentCoroutineContext()[Job]
+            try {
+                for (waitMs in schedule) {
+                    if (waitMs > 0L) {
+                        delay(waitMs)
+                    }
+                    if (
+                        !isActive ||
+                        cleared.get() ||
+                        userExplicitlyDisconnected.get() ||
+                        pairingInProgress.get() ||
+                        !autoReconnectEnabled.get()
+                    ) {
+                        break
+                    }
+                    var finished = false
+                    connectionMutex.withLock {
+                        val currentState = _uiState.value.connectionState
+                        if (
+                            currentState == GatewayConnectionState.CONNECTED ||
+                            currentState == GatewayConnectionState.REVOKED ||
+                            cleared.get() ||
+                            userExplicitlyDisconnected.get() ||
+                            pairingInProgress.get() ||
+                            !autoReconnectEnabled.get()
+                        ) {
+                            finished = true
+                            return@withLock
+                        }
+                        val savedHost = withContext(ioDispatcher) { vault.loadPairedHost() }
+                            ?: _uiState.value.pairedHost
+                        if (savedHost == null) {
+                            finished = true
+                            return@withLock
+                        }
+                        val clientNs = withContext(ioDispatcher) { vault.loadClientNsActive() }
+                        connectToHostLocked(
+                            host = savedHost,
+                            clientNsActive = clientNs,
+                            enforceSetupRouting = false,
+                            cancelPendingReconnect = false,
+                        )
+                        val afterState = _uiState.value.connectionState
+                        if (
+                            afterState == GatewayConnectionState.CONNECTED ||
+                            afterState == GatewayConnectionState.REVOKED
+                        ) {
+                            finished = true
+                        }
+                    }
+                    if (finished) break
+                }
+            } finally {
+                reconnectJob.compareAndSet(currentJob, null)
+            }
+        }
+
+        if (!immediate) {
+            while (true) {
+                val existing = reconnectJob.get()
+                if (existing != null && !existing.isCompleted && !existing.isCancelled) {
+                    newJob.cancel()
+                    return
+                }
+                if (reconnectJob.compareAndSet(existing, newJob)) break
+            }
+        } else {
+            reconnectJob.getAndSet(newJob)?.cancel()
+        }
+
+        if (
+            cleared.get() ||
+            userExplicitlyDisconnected.get() ||
+            pairingInProgress.get() ||
+            !autoReconnectEnabled.get()
+        ) {
+            if (reconnectJob.compareAndSet(newJob, null)) {
+                newJob.cancel()
+            }
+            return
+        }
+        newJob.start()
+    }
+
+    private suspend fun connectToHostLocked(
+        host: StoredPairedHost,
+        clientNsActive: Boolean,
+        enforceSetupRouting: Boolean = true,
+        cancelPendingReconnect: Boolean = true,
+    ) {
         _uiState.update {
             it.copy(
                 connectionState = GatewayConnectionState.CONNECTING,
@@ -1314,11 +1473,24 @@ class PaceViewModel(
             withContext(ioDispatcher) { gw.connect(host, clientNsActive) }
             _uiState.update { reduceConnectionState(it, GatewayConnectionState.CONNECTED) }
             startStatsPollingIfConnected()
-            syncHostAfterConnectLocked(gw, enforceSetupRouting = true)
+            syncHostAfterConnectLocked(gw, enforceSetupRouting = enforceSetupRouting)
+            userExplicitlyDisconnected.set(false)
+            autoReconnectEnabled.set(true)
+            if (cancelPendingReconnect) {
+                cancelAutoReconnect()
+            }
             _uiState.update { it.copy(isBusy = false) }
         } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                disconnectAndCloseGatewayLocked()
+            }
+            _uiState.update { it.copy(isBusy = false) }
             throw ce
         } catch (e: GatewayException.Revoked) {
+            autoReconnectEnabled.set(false)
+            if (cancelPendingReconnect) {
+                cancelAutoReconnect()
+            }
             disconnectAndCloseGatewayLocked()
             _uiState.update {
                 reduceConnectionState(it, GatewayConnectionState.REVOKED)
@@ -1353,7 +1525,7 @@ class PaceViewModel(
                 val targetRoute = if (snapshot.setupPending) AppRoute.SETUP_KEYS else AppRoute.WALK
                 reduced.copy(route = targetRoute)
             } else {
-                reduced
+                reduced.copy(route = state.route)
             }
         }
         refreshCatalogBestEffort(gw, refreshLive = false, expectedGen = gen)
@@ -1375,8 +1547,22 @@ class PaceViewModel(
                 }
                 when (state) {
                     GatewayConnectionState.CONNECTED -> startStatsPollingIfConnected()
-                    GatewayConnectionState.DISCONNECTED -> stopStatsPolling()
+                    GatewayConnectionState.DISCONNECTED -> {
+                        stopStatsPolling()
+                        if (
+                            autoReconnectEnabled.get() &&
+                            !userExplicitlyDisconnected.get() &&
+                            !pairingInProgress.get() &&
+                            !cleared.get() &&
+                            _uiState.value.pairedHost != null &&
+                            _uiState.value.connectionState != GatewayConnectionState.REVOKED
+                        ) {
+                            scheduleAutoReconnect(immediate = false)
+                        }
+                    }
                     GatewayConnectionState.REVOKED -> {
+                        autoReconnectEnabled.set(false)
+                        cancelAutoReconnect()
                         stopStatsPolling()
                         _isSheetOpen.value = false
                     }
@@ -1391,6 +1577,8 @@ class PaceViewModel(
                 val now = clockMs()
                 _uiState.update { reduceEventJson(it, eventName, dataJson, now) }
                 if (eventName == "devices.revoked" && _uiState.value.isRevoked) {
+                    autoReconnectEnabled.set(false)
+                    cancelAutoReconnect()
                     stopStatsPolling()
                     _isSheetOpen.value = false
                 }
@@ -1406,12 +1594,13 @@ class PaceViewModel(
         }
 
     private fun startStatsPollingIfConnected() {
-        if (statsPollIntervalMs <= 0L || cleared.get()) return
+        if (!uiForeground.get() || statsPollIntervalMs <= 0L || cleared.get()) return
         if (statsPollJob.get()?.isActive == true) return
         val gen = gatewayGeneration.get()
         val newJob = viewModelScope.launch {
             while (
                 isActive &&
+                uiForeground.get() &&
                 gatewayGeneration.get() == gen &&
                 _uiState.value.connectionState == GatewayConnectionState.CONNECTED
             ) {
@@ -1431,6 +1620,7 @@ class PaceViewModel(
         statsPollJob.getAndSet(newJob)?.cancel()
         if (
             cleared.get() ||
+            !uiForeground.get() ||
             gatewayGeneration.get() != gen ||
             _uiState.value.connectionState != GatewayConnectionState.CONNECTED
         ) {
@@ -1644,6 +1834,9 @@ class PaceViewModel(
     ) {
         connectionMutex.withLock {
             if (gatewayGeneration.get() != expectedGen) return@withLock
+            userExplicitlyDisconnected.set(true)
+            autoReconnectEnabled.set(false)
+            cancelAutoReconnect()
             stopStatsPolling()
             gatewayGeneration.incrementAndGet()
             val detached = detachGateway()
@@ -1964,6 +2157,8 @@ class PaceViewModel(
     }
 
     companion object {
+        val DEFAULT_RECONNECT_BACKOFF_MS: List<Long> = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
+
         fun factory(context: Context): ViewModelProvider.Factory {
             val appContext = context.applicationContext
             return object : ViewModelProvider.Factory {

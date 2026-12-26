@@ -619,10 +619,12 @@ impl ControlPlane {
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (revoke_tx, _) = broadcast::channel(REVOKE_CHANNEL_CAPACITY);
         let http = Client::builder()
+            .user_agent(concat!("pace/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| Client::new());
         let download_http = Client::builder()
+            .user_agent(concat!("pace/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(60))
             .build()
@@ -4232,6 +4234,66 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(dir.join("pace.json")).unwrap()).unwrap();
         assert_eq!(persisted_cfg.ack_policy, AckPolicy::None);
         assert_eq!(persisted_cfg.audio.host_denoiser, HostDenoiserMode::Off);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live external HTTPS provider validation endpoints"]
+    async fn live_https_provider_key_validation_rejects_dummy_keys() {
+        let dir = temp_test_dir("live-https-keys");
+        let cp = ControlPlane::for_selftest(&dir, "host".to_string(), "ep".to_string());
+        let dummy_key = "pace-invalid-selftest-key-0000000000";
+        let providers = [
+            "openrouter",
+            "deepgram",
+            "openai",
+            "anthropic",
+            "groq",
+            "mistral",
+        ];
+
+        for provider in providers {
+            let resp = cp
+                .handle_request(
+                    "dev_selftest",
+                    rpc(
+                        &format!("live_{provider}"),
+                        "keys.set",
+                        json!({
+                            "provider": provider,
+                            "api_key": dummy_key,
+                            "validate": true,
+                        }),
+                    ),
+                )
+                .await;
+            println!("live_https_probe provider={provider} resp={resp:?}");
+
+            assert!(
+                !resp.ok,
+                "provider '{provider}' unexpectedly accepted dummy key: {resp:?}"
+            );
+            let err = resp
+                .error
+                .as_ref()
+                .expect("rejected keys.set response must carry error details");
+            assert_eq!(
+                err.code, "INVALID_KEY",
+                "provider '{provider}' returned unexpected error code: {err:?}"
+            );
+            assert!(
+                !err.message.contains("pace-invalid-selftest-key"),
+                "provider '{provider}' leaked dummy key in error message: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("rejected API key (HTTP 401)")
+                    || err.message.contains("rejected API key (HTTP 403)"),
+                "provider '{provider}' returned non-401/403 validation error: {}",
+                err.message
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

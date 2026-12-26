@@ -16,6 +16,9 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
@@ -25,6 +28,7 @@ import androidx.core.content.ContextCompat
 import com.pace.voice.data.AudioRoute
 import com.pace.voice.data.PaceClientGateway
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.log10
 import kotlin.math.sqrt
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,6 +55,8 @@ class PaceAudioEngine(context: Context) {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val speakerphoneFallback = AtomicBoolean(false)
+    private val clientNsActive = AtomicBoolean(false)
+    private val audioFocusPaused = AtomicBoolean(false)
 
     private val _audioRoute = MutableStateFlow(AudioRoute.PHONE)
     val audioRoute: StateFlow<AudioRoute> = _audioRoute.asStateFlow()
@@ -70,6 +76,15 @@ class PaceAudioEngine(context: Context) {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+    private val _hardwareAecActive = MutableStateFlow(false)
+    val hardwareAecActive: StateFlow<Boolean> = _hardwareAecActive.asStateFlow()
+
+    private val _hardwareNsActive = MutableStateFlow(false)
+    val hardwareNsActive: StateFlow<Boolean> = _hardwareNsActive.asStateFlow()
+
+    private val _isAudioFocusPaused = MutableStateFlow(false)
+    val isAudioFocusPaused: StateFlow<Boolean> = _isAudioFocusPaused.asStateFlow()
+
     @Volatile
     var activeSampleRateHz: Int = PREFERRED_SAMPLE_RATE_HZ
         private set
@@ -79,8 +94,12 @@ class PaceAudioEngine(context: Context) {
     private var audioTrack: AudioTrack? = null
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
+    private var hardwareAec: AcousticEchoCanceler? = null
+    private var hardwareNs: NoiseSuppressor? = null
+    private var hardwareAgc: AutomaticGainControl? = null
 
     private var audioFocusRequest: AudioFocusRequest? = null
+    private val audioFocusGeneration = AtomicLong(0L)
     private var previousAudioMode: Int? = null
     private var deviceCallbackRegistered = false
     private var legacyReceiverRegistered = false
@@ -170,12 +189,61 @@ class PaceAudioEngine(context: Context) {
     }
 
     /**
+     * Configures whether client-side noise suppression is active. When `false` (Host GTCRN mode),
+     * hardware [NoiseSuppressor] is disabled to avoid double-denoising before GTCRN; when `true`,
+     * hardware [NoiseSuppressor] is enabled (when available) to assist client-side suppression.
+     */
+    fun setClientNsActive(active: Boolean) {
+        clientNsActive.set(active)
+        synchronized(stateLock) {
+            val ns = hardwareNs
+            if (ns != null) {
+                runCatching { ns.enabled = active }
+                    .onFailure { err ->
+                        Log.w(TAG, "Failed to update hardware NoiseSuppressor: ${err.message}")
+                    }
+                _hardwareNsActive.value = active && runCatching { ns.enabled }.getOrDefault(false)
+            } else {
+                _hardwareNsActive.value = false
+            }
+        }
+    }
+
+    /**
      * Configures whether audio falls back to the built-in speakerphone instead of the earpiece
      * when no Bluetooth or wired headset is connected.
      */
     fun setSpeakerphoneFallback(enabled: Boolean) {
         val changed = speakerphoneFallback.getAndSet(enabled) != enabled
         if (changed) {
+            refreshRoute()
+        }
+    }
+
+    /**
+     * Attempts to re-acquire audio focus if a running walk session was paused by
+     * `AUDIOFOCUS_LOSS` (for example after returning from another media app).
+     */
+    fun tryReacquireAudioFocus() {
+        val shouldRefresh = synchronized(stateLock) {
+            if (!running.get() || !audioFocusPaused.get()) {
+                return
+            }
+            val request = audioFocusRequest ?: run {
+                requestAudioFocusLocked()
+                audioFocusRequest
+            } ?: return
+            val result = runCatching { audioManager.requestAudioFocus(request) }
+                .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                audioFocusPaused.set(false)
+                _isAudioFocusPaused.value = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldRefresh) {
             refreshRoute()
         }
     }
@@ -214,6 +282,9 @@ class PaceAudioEngine(context: Context) {
                     audioTrack != null ||
                     captureThread != null ||
                     playbackThread != null ||
+                    hardwareAec != null ||
+                    hardwareNs != null ||
+                    hardwareAgc != null ||
                     previousAudioMode != null ||
                     audioFocusRequest != null
             }
@@ -273,6 +344,7 @@ class PaceAudioEngine(context: Context) {
                 audioTrack = track
                 captureThread = capThread
                 playbackThread = playThread
+                attachAudioEffectsLocked(record.audioSessionId)
                 running.set(true)
                 _isRunning.value = true
             }
@@ -303,6 +375,9 @@ class PaceAudioEngine(context: Context) {
             wasActive = running.getAndSet(false) ||
                 audioRecord != null ||
                 audioTrack != null ||
+                hardwareAec != null ||
+                hardwareNs != null ||
+                hardwareAgc != null ||
                 previousAudioMode != null ||
                 audioFocusRequest != null
 
@@ -330,10 +405,16 @@ class PaceAudioEngine(context: Context) {
             }
             if (track != null) {
                 runCatching {
-                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        track.pause()
-                        track.flush()
-                        track.stop()
+                    when (track.playState) {
+                        AudioTrack.PLAYSTATE_PLAYING -> {
+                            track.pause()
+                            track.flush()
+                            track.stop()
+                        }
+                        AudioTrack.PLAYSTATE_PAUSED -> {
+                            track.flush()
+                            track.stop()
+                        }
                     }
                 }
             }
@@ -344,6 +425,10 @@ class PaceAudioEngine(context: Context) {
 
         joinThreadQuietly(capThread, THREAD_JOIN_TIMEOUT_MS)
         joinThreadQuietly(playThread, THREAD_JOIN_TIMEOUT_MS)
+
+        synchronized(stateLock) {
+            releaseAudioEffectsLocked()
+        }
 
         if (record != null) {
             runCatching { record.release() }
@@ -357,10 +442,12 @@ class PaceAudioEngine(context: Context) {
         _isDownlinkActive.value = false
         _captureLevelDb.value = QUIET_FLOOR_DB
 
-        if (wasActive) {
-            synchronized(stateLock) {
+        synchronized(stateLock) {
+            if (wasActive) {
                 teardownAudioSessionLocked()
             }
+            audioFocusPaused.set(false)
+            _isAudioFocusPaused.value = false
         }
     }
 
@@ -403,10 +490,16 @@ class PaceAudioEngine(context: Context) {
         }
         if (trackToStop != null) {
             runCatching {
-                if (trackToStop.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    trackToStop.pause()
-                    trackToStop.flush()
-                    trackToStop.stop()
+                when (trackToStop.playState) {
+                    AudioTrack.PLAYSTATE_PLAYING -> {
+                        trackToStop.pause()
+                        trackToStop.flush()
+                        trackToStop.stop()
+                    }
+                    AudioTrack.PLAYSTATE_PAUSED -> {
+                        trackToStop.flush()
+                        trackToStop.stop()
+                    }
                 }
             }
         }
@@ -600,7 +693,7 @@ class PaceAudioEngine(context: Context) {
                 continue
             }
 
-            if (muted.get()) {
+            if (muted.get() || audioFocusPaused.get()) {
                 _uplinkLevelDb.value = QUIET_FLOOR_DB
                 publishCombinedLevel()
             } else {
@@ -637,26 +730,60 @@ class PaceAudioEngine(context: Context) {
         var lastDelayUpdateMs = 0L
         var lastDownlinkAudioMs = 0L
 
-        val started = synchronized(stateLock) {
+        val (initialPlaying, startOk) = synchronized(stateLock) {
             if (!running.get() || audioTrack !== track) {
                 return
             }
-            try {
-                track.play()
-                true
-            } catch (err: IllegalStateException) {
-                Log.e(TAG, "AudioTrack.play failed: ${err.message}")
-                false
+            if (audioFocusPaused.get()) {
+                false to true
+            } else {
+                try {
+                    track.play()
+                    true to true
+                } catch (err: IllegalStateException) {
+                    Log.e(TAG, "AudioTrack.play failed: ${err.message}")
+                    false to false
+                }
             }
         }
-        if (!started) {
+        if (!startOk) {
             handleLoopFailure(gateway, failedRecord = null, failedTrack = track)
             return
         }
 
+        var trackPlaying = initialPlaying
+        var lastNonSilentMs = SystemClock.elapsedRealtime()
+
         while (running.get() && !Thread.currentThread().isInterrupted) {
+            if (audioFocusPaused.get()) {
+                _downlinkLevelDb.value = QUIET_FLOOR_DB
+                _isDownlinkActive.value = false
+                publishCombinedLevel()
+                if (trackPlaying) {
+                    synchronized(stateLock) {
+                        if (audioTrack === track) {
+                            runCatching {
+                                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                                    track.pause()
+                                    track.flush()
+                                }
+                            }
+                        }
+                    }
+                    trackPlaying = false
+                }
+                sleepQuietly(IDLE_PLAYBACK_POLL_SLEEP_MS)
+                continue
+            }
+
+            if (trackPlaying &&
+                runCatching { track.playState != AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(false)
+            ) {
+                trackPlaying = false
+            }
+
             val nowMs = SystemClock.elapsedRealtime()
-            if (nowMs - lastDelayUpdateMs >= STREAM_DELAY_UPDATE_INTERVAL_MS) {
+            if (trackPlaying && nowMs - lastDelayUpdateMs >= STREAM_DELAY_UPDATE_INTERVAL_MS) {
                 lastDelayUpdateMs = nowMs
                 val estimatedDelayMs = estimateStreamDelayMs(track, _audioRoute.value)
                 runCatching { gateway.setStreamDelayMs(estimatedDelayMs) }
@@ -669,7 +796,20 @@ class PaceAudioEngine(context: Context) {
                     _downlinkLevelDb.value = QUIET_FLOOR_DB
                     publishCombinedLevel()
                 }
-                sleepQuietly(EMPTY_PLAYBACK_POLL_SLEEP_MS)
+                if (trackPlaying && (nowMs - lastNonSilentMs >= PLAYBACK_IDLE_PAUSE_MS)) {
+                    synchronized(stateLock) {
+                        if (audioTrack === track) {
+                            runCatching {
+                                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                                    track.pause()
+                                    track.flush()
+                                }
+                            }
+                        }
+                    }
+                    trackPlaying = false
+                }
+                sleepQuietly(if (trackPlaying) EMPTY_PLAYBACK_POLL_SLEEP_MS else IDLE_PLAYBACK_POLL_SLEEP_MS)
                 continue
             }
 
@@ -684,18 +824,66 @@ class PaceAudioEngine(context: Context) {
             val db = computeRmsDb(writeBuffer, count)
             if (db > DOWNLINK_ACTIVE_THRESHOLD_DB) {
                 lastDownlinkAudioMs = nowMs
+                lastNonSilentMs = nowMs
                 _downlinkLevelDb.value = db
                 _isDownlinkActive.value = true
-            } else if (_isDownlinkActive.value && (nowMs - lastDownlinkAudioMs >= DOWNLINK_IDLE_DECAY_MS)) {
-                _isDownlinkActive.value = false
-                _downlinkLevelDb.value = QUIET_FLOOR_DB
+                publishCombinedLevel()
+                if (!trackPlaying) {
+                    val resumed = synchronized(stateLock) {
+                        if (!running.get() || audioTrack !== track || audioFocusPaused.get()) {
+                            null
+                        } else {
+                            runCatching {
+                                track.play()
+                                true
+                            }.onFailure { err ->
+                                Log.e(TAG, "AudioTrack.play resume failed: ${err.message}")
+                            }.getOrDefault(false)
+                        }
+                    }
+                    when (resumed) {
+                        null -> continue
+                        false -> {
+                            handleLoopFailure(gateway, failedRecord = null, failedTrack = track)
+                            return
+                        }
+                        true -> trackPlaying = true
+                    }
+                }
             } else {
-                _downlinkLevelDb.value = db
+                if (_isDownlinkActive.value && (nowMs - lastDownlinkAudioMs >= DOWNLINK_IDLE_DECAY_MS)) {
+                    _isDownlinkActive.value = false
+                    _downlinkLevelDb.value = QUIET_FLOOR_DB
+                } else {
+                    _downlinkLevelDb.value = db
+                }
+                publishCombinedLevel()
+                if (trackPlaying && (nowMs - lastNonSilentMs >= PLAYBACK_IDLE_PAUSE_MS)) {
+                    synchronized(stateLock) {
+                        if (audioTrack === track) {
+                            runCatching {
+                                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                                    track.pause()
+                                    track.flush()
+                                }
+                            }
+                        }
+                    }
+                    trackPlaying = false
+                }
+                if (!trackPlaying) {
+                    sleepQuietly(IDLE_PLAYBACK_POLL_SLEEP_MS)
+                    continue
+                }
             }
-            publishCombinedLevel()
 
             var written = 0
-            while (written < count && running.get() && !Thread.currentThread().isInterrupted) {
+            while (
+                written < count &&
+                running.get() &&
+                !audioFocusPaused.get() &&
+                !Thread.currentThread().isInterrupted
+            ) {
                 val result = track.write(
                     writeBuffer,
                     written,
@@ -722,14 +910,69 @@ class PaceAudioEngine(context: Context) {
     }
 
     private fun publishCombinedLevel() {
-        val downlinkActive = _isDownlinkActive.value
-        val downlinkDb = _downlinkLevelDb.value
-        val uplinkDb = if (muted.get()) QUIET_FLOOR_DB else _uplinkLevelDb.value
+        val focusPaused = audioFocusPaused.get()
+        val downlinkActive = !focusPaused && _isDownlinkActive.value
+        val downlinkDb = if (focusPaused) QUIET_FLOOR_DB else _downlinkLevelDb.value
+        val uplinkDb = if (muted.get() || focusPaused) QUIET_FLOOR_DB else _uplinkLevelDb.value
         _captureLevelDb.value = if (downlinkActive) {
             maxOf(uplinkDb, downlinkDb)
         } else {
             uplinkDb
         }
+    }
+
+    private fun attachAudioEffectsLocked(audioSessionId: Int) {
+        releaseAudioEffectsLocked()
+
+        val aecAvailable = runCatching { AcousticEchoCanceler.isAvailable() }.getOrDefault(false)
+        if (aecAvailable) {
+            val aec = runCatching { AcousticEchoCanceler.create(audioSessionId) }
+                .onFailure { err -> Log.w(TAG, "AcousticEchoCanceler.create failed: ${err.message}") }
+                .getOrNull()
+            if (aec != null) {
+                runCatching { aec.enabled = true }
+                    .onFailure { err -> Log.w(TAG, "AcousticEchoCanceler.enabled failed: ${err.message}") }
+                hardwareAec = aec
+                _hardwareAecActive.value = runCatching { aec.enabled }.getOrDefault(false)
+            }
+        }
+
+        val agcAvailable = runCatching { AutomaticGainControl.isAvailable() }.getOrDefault(false)
+        if (agcAvailable) {
+            val agc = runCatching { AutomaticGainControl.create(audioSessionId) }
+                .onFailure { err -> Log.w(TAG, "AutomaticGainControl.create failed: ${err.message}") }
+                .getOrNull()
+            if (agc != null) {
+                runCatching { agc.enabled = true }
+                    .onFailure { err -> Log.w(TAG, "AutomaticGainControl.enabled failed: ${err.message}") }
+                hardwareAgc = agc
+            }
+        }
+
+        val nsAvailable = runCatching { NoiseSuppressor.isAvailable() }.getOrDefault(false)
+        if (nsAvailable) {
+            val ns = runCatching { NoiseSuppressor.create(audioSessionId) }
+                .onFailure { err -> Log.w(TAG, "NoiseSuppressor.create failed: ${err.message}") }
+                .getOrNull()
+            if (ns != null) {
+                val enableNs = clientNsActive.get()
+                runCatching { ns.enabled = enableNs }
+                    .onFailure { err -> Log.w(TAG, "NoiseSuppressor.enabled failed: ${err.message}") }
+                hardwareNs = ns
+                _hardwareNsActive.value = enableNs && runCatching { ns.enabled }.getOrDefault(false)
+            }
+        }
+    }
+
+    private fun releaseAudioEffectsLocked() {
+        hardwareAec?.let { effect -> runCatching { effect.release() } }
+        hardwareAec = null
+        hardwareNs?.let { effect -> runCatching { effect.release() } }
+        hardwareNs = null
+        hardwareAgc?.let { effect -> runCatching { effect.release() } }
+        hardwareAgc = null
+        _hardwareAecActive.value = false
+        _hardwareNsActive.value = false
     }
 
     private fun configureAudioSessionLocked() {
@@ -740,6 +983,8 @@ class PaceAudioEngine(context: Context) {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         }
 
+        audioFocusPaused.set(false)
+        _isAudioFocusPaused.value = false
         requestAudioFocusLocked()
 
         if (!deviceCallbackRegistered) {
@@ -795,11 +1040,14 @@ class PaceAudioEngine(context: Context) {
         previousAudioMode = null
 
         abandonAudioFocusLocked()
+        audioFocusPaused.set(false)
+        _isAudioFocusPaused.value = false
         _audioRoute.value = detectPassiveRoute()
     }
 
     private fun requestAudioFocusLocked() {
         if (audioFocusRequest != null) return
+        val generation = audioFocusGeneration.incrementAndGet()
         val focusAttrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -809,8 +1057,42 @@ class PaceAudioEngine(context: Context) {
             .setAcceptsDelayedFocusGain(false)
             .setWillPauseWhenDucked(false)
             .setOnAudioFocusChangeListener { focusChange ->
-                if (focusChange == AudioManager.AUDIOFOCUS_GAIN && running.get()) {
-                    refreshRoute()
+                when (focusChange) {
+                    AudioManager.AUDIOFOCUS_LOSS,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    -> {
+                        synchronized(stateLock) {
+                            if (audioFocusGeneration.get() != generation || audioFocusRequest == null) {
+                                return@setOnAudioFocusChangeListener
+                            }
+                            audioFocusPaused.set(true)
+                            _isAudioFocusPaused.value = true
+                            _uplinkLevelDb.value = QUIET_FLOOR_DB
+                            _downlinkLevelDb.value = QUIET_FLOOR_DB
+                            _isDownlinkActive.value = false
+                            publishCombinedLevel()
+                            runCatching {
+                                val track = audioTrack
+                                if (track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                                    track.pause()
+                                    track.flush()
+                                }
+                            }
+                        }
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        val shouldRefresh = synchronized(stateLock) {
+                            if (audioFocusGeneration.get() != generation || audioFocusRequest == null) {
+                                return@setOnAudioFocusChangeListener
+                            }
+                            audioFocusPaused.set(false)
+                            _isAudioFocusPaused.value = false
+                            running.get()
+                        }
+                        if (shouldRefresh) {
+                            refreshRoute()
+                        }
+                    }
                 }
             }
             .build()
@@ -821,6 +1103,7 @@ class PaceAudioEngine(context: Context) {
     }
 
     private fun abandonAudioFocusLocked() {
+        audioFocusGeneration.incrementAndGet()
         val request = audioFocusRequest ?: return
         runCatching { audioManager.abandonAudioFocusRequest(request) }
         audioFocusRequest = null
@@ -1010,6 +1293,8 @@ class PaceAudioEngine(context: Context) {
         const val PEAK_CEILING_DB = 0f
 
         private const val EMPTY_PLAYBACK_POLL_SLEEP_MS = 10L
+        private const val IDLE_PLAYBACK_POLL_SLEEP_MS = 20L
+        private const val PLAYBACK_IDLE_PAUSE_MS = 2_000L
         private const val DOWNLINK_IDLE_DECAY_MS = 350L
         private const val DOWNLINK_ACTIVE_THRESHOLD_DB = QUIET_FLOOR_DB + 0.5f
         private const val CAPTURE_PUSH_ERROR_LOG_INTERVAL_MS = 5_000L

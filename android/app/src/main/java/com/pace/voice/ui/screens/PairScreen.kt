@@ -1,15 +1,22 @@
 package com.pace.voice.ui.screens
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.os.SystemClock
+import android.util.Size
+import android.view.MotionEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -70,13 +77,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
-import com.google.zxing.MultiFormatReader
-import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.ReaderException
-import com.google.zxing.common.HybridBinarizer
 import com.pace.voice.ui.components.PressScaleButton
 import com.pace.voice.ui.components.SectionLabel
 import com.pace.voice.ui.components.SegmentedControl
@@ -86,10 +86,12 @@ import com.pace.voice.ui.theme.PaceRadius
 import com.pace.voice.ui.theme.PaceSpacing
 import com.pace.voice.ui.theme.PaceTypography
 import com.pace.voice.ui.theme.rememberPaceHaptics
-import java.util.EnumMap
+import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 private enum class PairInputMode(val label: String) {
     SCAN_QR("Scan QR"),
@@ -159,7 +161,7 @@ fun PairScreen(
     }
 
     val trimmedFirst = hostOrUri.trim()
-    val isFullUri = trimmedFirst.startsWith("pace://", ignoreCase = true)
+    val isFullUri = trimmedFirst.startsWith(PAIRING_QR_PREFIX, ignoreCase = true)
     val canSubmitManual = trimmedFirst.isNotEmpty() && (isFullUri || manualCode.trim().isNotEmpty())
 
     BoxWithConstraints(
@@ -507,6 +509,7 @@ private fun QrScannerViewfinder(
     }
 }
 
+@SuppressLint("ClickableViewAccessibility")
 @Composable
 private fun CameraXQrPreview(
     isPairing: Boolean,
@@ -517,6 +520,7 @@ private fun CameraXQrPreview(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val haptics = rememberPaceHaptics()
 
     val isPairingRef = remember { AtomicBoolean(isPairing) }
     SideEffect {
@@ -527,6 +531,27 @@ private fun CameraXQrPreview(
 
     val decodeLocked = remember { AtomicBoolean(false) }
     val lastDecodedRef = remember { AtomicReference<Pair<String, Long>?>(null) }
+    var activeCamera by remember { mutableStateOf<Camera?>(null) }
+    val activeCameraRef = remember { AtomicReference<Camera?>(null) }
+    SideEffect {
+        activeCameraRef.set(activeCamera)
+    }
+
+    var lowGlareEnabled by remember(activeCamera) { mutableStateOf(false) }
+    var torchEnabled by remember(activeCamera) { mutableStateOf(false) }
+    val lastManualFocusMs = remember { AtomicReference(0L) }
+
+    DisposableEffect(lifecycleOwner, activeCamera) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                torchEnabled = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     LaunchedEffect(isPairing, pairingError) {
         isPairingRef.set(isPairing)
@@ -539,13 +564,126 @@ private fun CameraXQrPreview(
         PreviewView(context).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> true
+                    MotionEvent.ACTION_UP -> {
+                        v.performClick()
+                        val camera = activeCameraRef.get()
+                        if (camera != null && !isPairingRef.get()) {
+                            runCatching {
+                                lastManualFocusMs.set(SystemClock.elapsedRealtime())
+                                val point = meteringPointFactory.createPoint(event.x, event.y)
+                                val action = FocusMeteringAction.Builder(
+                                    point,
+                                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+                                )
+                                    .setAutoCancelDuration(2, TimeUnit.SECONDS)
+                                    .build()
+                                camera.cameraControl.startFocusAndMetering(action)
+                            }
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
     }
 
-    AndroidView(
-        factory = { previewView },
-        modifier = modifier,
-    )
+    // Periodic center autofocus & auto-exposure metering to recover from monitor glare/defocus.
+    LaunchedEffect(activeCamera, isPairing) {
+        val camera = activeCamera ?: return@LaunchedEffect
+        if (isPairing) return@LaunchedEffect
+        while (true) {
+            delay(2_500L)
+            val sinceManualTap = SystemClock.elapsedRealtime() - lastManualFocusMs.get()
+            if (sinceManualTap < 2_500L) continue
+            if (previewView.width > 0 && previewView.height > 0) {
+                runCatching {
+                    val point = previewView.meteringPointFactory.createPoint(
+                        previewView.width * 0.5f,
+                        previewView.height * 0.5f,
+                    )
+                    val action = FocusMeteringAction.Builder(
+                        point,
+                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+                    )
+                        .setAutoCancelDuration(2, TimeUnit.SECONDS)
+                        .build()
+                    camera.cameraControl.startFocusAndMetering(action)
+                }
+            }
+        }
+    }
+
+    Box(modifier = modifier) {
+        AndroidView(
+            factory = { previewView },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        val camera = activeCamera
+        if (camera != null && !isPairing) {
+            val exposureState = camera.cameraInfo.exposureState
+            val exposureRange = exposureState.exposureCompensationRange
+            val exposureStep = exposureState.exposureCompensationStep.toFloat()
+            val canStepNegative = exposureState.isExposureCompensationSupported &&
+                exposureRange.lower < 0 &&
+                exposureRange.lower < exposureRange.upper &&
+                exposureStep.isFinite() &&
+                exposureStep > 0f
+            val lowGlareIndex = if (canStepNegative) {
+                (-1f / exposureStep).roundToInt().coerceIn(exposureRange.lower, exposureRange.upper)
+            } else {
+                0
+            }
+            val supportsLowGlare = canStepNegative && lowGlareIndex < 0
+            val supportsTorch = camera.cameraInfo.hasFlashUnit()
+
+            if (supportsLowGlare || supportsTorch) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = PaceSpacing.Lg, vertical = PaceSpacing.Md),
+                    horizontalArrangement = Arrangement.spacedBy(PaceSpacing.Xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (supportsLowGlare) {
+                        ViewfinderControlPill(
+                            label = "Low glare",
+                            active = lowGlareEnabled,
+                            onClick = {
+                                val next = !lowGlareEnabled
+                                val targetIndex = if (next) lowGlareIndex else 0
+                                runCatching {
+                                    camera.cameraControl.setExposureCompensationIndex(targetIndex)
+                                }.onSuccess {
+                                    haptics.segmentTick()
+                                    lowGlareEnabled = next
+                                }
+                            },
+                        )
+                    }
+                    if (supportsTorch) {
+                        ViewfinderControlPill(
+                            label = "Torch",
+                            active = torchEnabled,
+                            onClick = {
+                                val next = !torchEnabled
+                                runCatching {
+                                    camera.cameraControl.enableTorch(next)
+                                }.onSuccess {
+                                    haptics.segmentTick()
+                                    torchEnabled = next
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     DisposableEffect(lifecycleOwner, previewView) {
         val analysisExecutor = Executors.newSingleThreadExecutor()
@@ -553,14 +691,9 @@ private fun CameraXQrPreview(
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         val disposed = AtomicBoolean(false)
         var boundProvider: ProcessCameraProvider? = null
+        var boundCamera: Camera? = null
 
-        val qrReader = MultiFormatReader().apply {
-            val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
-                put(DecodeHintType.POSSIBLE_FORMATS, listOf(BarcodeFormat.QR_CODE))
-                put(DecodeHintType.TRY_HARDER, true)
-            }
-            setHints(hints)
-        }
+        val qrReader = QrFrameDecoder.createReader()
 
         cameraProviderFuture.addListener(
             {
@@ -586,7 +719,17 @@ private fun CameraXQrPreview(
                         it.surfaceProvider = previewView.surfaceProvider
                     }
 
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(1280, 720),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            ),
+                        )
+                        .build()
+
                     val analysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(resolutionSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                         .also { imageAnalysis ->
@@ -602,11 +745,11 @@ private fun CameraXQrPreview(
                                     }
 
                                     val yBytes = extractYPlaneBytes(imageProxy) ?: return@setAnalyzer
-                                    val decoded = decodeQrFromYPlane(
-                                        reader = qrReader,
+                                    val decoded = QrFrameDecoder.decode(
                                         yBytes = yBytes,
                                         width = imageProxy.width,
                                         height = imageProxy.height,
+                                        reader = qrReader,
                                     )?.trim()
 
                                     if (
@@ -636,8 +779,9 @@ private fun CameraXQrPreview(
                         }
 
                     provider.unbindAll()
-                    provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                    boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
                     boundProvider = provider
+                    activeCamera = boundCamera
                 } catch (_: Throwable) {
                     if (!disposed.get()) {
                         currentOnCameraError("Camera unavailable. Switch to Enter code.")
@@ -649,9 +793,39 @@ private fun CameraXQrPreview(
 
         onDispose {
             disposed.set(true)
+            runCatching { boundCamera?.cameraControl?.enableTorch(false) }
+            activeCamera = null
+            activeCameraRef.set(null)
             runCatching { boundProvider?.unbindAll() }
             runCatching { analysisExecutor.shutdown() }
         }
+    }
+}
+
+@Composable
+private fun ViewfinderControlPill(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val inkColor = if (active) PaceColors.Accent else PaceColors.Ink
+    val borderColor = if (active) PaceColors.Accent else PaceColors.HairlineStrong
+    PressScaleButton(
+        onClick = onClick,
+        containerColor = PaceColors.Canvas.copy(alpha = 0.82f),
+        contentColor = inkColor,
+        borderColor = borderColor,
+        shape = RoundedCornerShape(PaceRadius.Full),
+        minHeight = 48.dp,
+        contentPadding = PaddingValues(horizontal = PaceSpacing.Md),
+        modifier = modifier,
+    ) {
+        Text(
+            text = label,
+            style = PaceTypography.label,
+            color = inkColor,
+        )
     }
 }
 
@@ -781,36 +955,4 @@ private fun extractYPlaneBytes(imageProxy: ImageProxy): ByteArray? {
         }
     }
     return output
-}
-
-private fun decodeQrFromYPlane(
-    reader: MultiFormatReader,
-    yBytes: ByteArray,
-    width: Int,
-    height: Int,
-): String? {
-    val source = PlanarYUVLuminanceSource(
-        yBytes,
-        width,
-        height,
-        0,
-        0,
-        width,
-        height,
-        false,
-    )
-    return try {
-        val bitmap = BinaryBitmap(HybridBinarizer(source))
-        reader.decodeWithState(bitmap).text
-    } catch (_: ReaderException) {
-        try {
-            reader.reset()
-            val inverted = BinaryBitmap(HybridBinarizer(source.invert()))
-            reader.decodeWithState(inverted).text
-        } catch (_: ReaderException) {
-            null
-        }
-    } finally {
-        reader.reset()
-    }
 }

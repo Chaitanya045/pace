@@ -398,6 +398,10 @@ impl PaceClient {
         self.inner.disconnect().await;
     }
 
+    pub async fn notify_network_change(&self) {
+        self.inner.notify_network_change().await;
+    }
+
     pub async fn get_snapshot_json(&self) -> Result<String, PaceClientError> {
         serialize_rpc_result(self.inner.get_snapshot().await)
     }

@@ -26,6 +26,7 @@ import com.pace.voice.data.AppRoute
 import com.pace.voice.data.GatewayConnectionState
 import com.pace.voice.data.PaceUiState
 import com.pace.voice.data.VoicePhase
+import com.pace.voice.network.PaceNetworkMonitor
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -38,6 +39,7 @@ class MainActivity : ComponentActivity() {
         val connectionState: GatewayConnectionState,
         val voicePhase: VoicePhase,
         val muted: Boolean,
+        val clientNsActive: Boolean,
         val hasActiveGateway: Boolean,
     )
 
@@ -50,7 +52,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var viewModel: PaceViewModel
 
     private var boundService: PaceWalkService? = null
+    private var networkMonitor: PaceNetworkMonitor? = null
     private var isServiceBound: Boolean = false
+    @Volatile
     private var isDebugPreviewMode: Boolean = false
     private var walkForegroundRequested: Boolean = false
     private var walkPermissionsRequested: Boolean = false
@@ -103,6 +107,17 @@ class MainActivity : ComponentActivity() {
             viewModel.initialize()
         }
 
+        if (!isDebugPreviewMode) {
+            networkMonitor = PaceNetworkMonitor(
+                context = applicationContext,
+                onNetworkChanged = {
+                    if (!isDebugPreviewMode) {
+                        viewModel.onNetworkChanged()
+                    }
+                },
+            ).also { it.start() }
+        }
+
         observeRuntimeBridges()
 
         setContent {
@@ -124,6 +139,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        viewModel.setUiForeground(true)
+        boundService?.audioEngine?.tryReacquireAudioFocus()
         if (!isDebugPreviewMode && !isServiceBound) {
             val serviceIntent = Intent(this, PaceWalkService::class.java)
             isServiceBound = runCatching {
@@ -133,12 +150,19 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        viewModel.setUiForeground(false)
         super.onStop()
         if (isServiceBound) {
             runCatching { unbindService(walkServiceConnection) }
             isServiceBound = false
             boundService = null
         }
+    }
+
+    override fun onDestroy() {
+        networkMonitor?.stop()
+        networkMonitor = null
+        super.onDestroy()
     }
 
     private fun observeRuntimeBridges() {
@@ -151,6 +175,7 @@ class MainActivity : ComponentActivity() {
                         connectionState = state.connectionState,
                         voicePhase = state.voicePhase,
                         muted = state.muted,
+                        clientNsActive = state.clientNsActive,
                         hasActiveGateway = false,
                     )
                 }.distinctUntilChanged(),
@@ -236,6 +261,7 @@ class MainActivity : ComponentActivity() {
                 connectionState = state.connectionState,
                 voicePhase = state.voicePhase,
                 muted = state.muted,
+                clientNsActive = state.clientNsActive,
                 hasActiveGateway = viewModel.activeGateway.value != null,
             ),
         )
@@ -243,6 +269,8 @@ class MainActivity : ComponentActivity() {
 
     private fun syncWalkServiceWithState(snapshot: ServiceSyncSnapshot) {
         if (isDebugPreviewMode) return
+
+        boundService?.audioEngine?.setClientNsActive(snapshot.clientNsActive)
 
         val isWalkConnected = snapshot.route == AppRoute.WALK &&
             snapshot.connectionState == GatewayConnectionState.CONNECTED &&
@@ -282,6 +310,9 @@ class MainActivity : ComponentActivity() {
             val gateway = viewModel.activeGateway.value
             if (service != null && gateway != null && hasMicPermission) {
                 service.audioEngine.setMuted(muted)
+                if (!muted && !standby) {
+                    service.audioEngine.tryReacquireAudioFocus()
+                }
                 service.startAudio(gateway)
             }
         } else {
@@ -301,6 +332,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun teardownWalkServiceForPreview() {
+        networkMonitor?.stop()
+        networkMonitor = null
         boundService?.stopAudio()
         lastNotificationKey = null
         if (isServiceBound) {
