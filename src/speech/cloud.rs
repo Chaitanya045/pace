@@ -187,7 +187,7 @@ pub fn parse_deepgram_metadata(body: &Value) -> (String, Option<f32>, Option<f32
 
 /// Cloud STT client supporting Groq Whisper, Deepgram Nova-3 (`en-IN` + `keyterm` + `mip_opt_out`),
 /// OpenRouter `/audio/transcriptions`, OpenCode Go (`mimo-v2.6-flash` audio input), Mistral Voxtral,
-/// and `--cloud-base-url` simulator.
+/// OpenAI `/audio/transcriptions`, and `--cloud-base-url` simulator.
 pub struct CloudSttClient {
     client: Client,
     provider: String,
@@ -214,6 +214,7 @@ impl CloudSttClient {
             "opencode-go" => "mimo-v2.6-flash",
             "openrouter" => "openai/whisper-large-v3-turbo",
             "mistral" => "voxtral-mini-transcribe-3.1",
+            "openai" => "gpt-4o-mini-transcribe",
             "deepgram-flux" => "flux-general-en",
             _ => "nova-3",
         };
@@ -567,8 +568,51 @@ impl CloudSttClient {
                     cost_usd,
                 ))
             }
+            "openai" => {
+                let (url, is_sim) = if let Some(base) = &self.sim_base_url {
+                    (format!("{base}/cloud-sim/openai/stt"), true)
+                } else {
+                    let ep = self.endpoint.as_deref().unwrap_or(PROD_OPENAI_URL);
+                    (format!("{ep}/audio/transcriptions"), false)
+                };
+                let mut form = multipart::Form::new()
+                    .part(
+                        "file",
+                        multipart::Part::bytes(wav)
+                            .file_name("audio.wav")
+                            .mime_str("audio/wav")?,
+                    )
+                    .text("model", self.model.clone());
+                if let Some(lang) = &self.language
+                    && !lang.is_empty()
+                {
+                    form = form.text("language", lang.clone());
+                }
+                if !prompt_vocab.is_empty() {
+                    form = form.text("prompt", prompt_vocab);
+                }
+                let mut req = self.client.post(&url).multipart(form);
+                if is_sim {
+                    if let Some(hint) = sim_transcript_hint {
+                        req = req.header("X-Sim-Transcript", hint);
+                    }
+                } else {
+                    let key = self
+                        .api_key
+                        .as_deref()
+                        .context("Missing OPENAI_API_KEY for OpenAI STT")?;
+                    req = req.bearer_auth(key);
+                }
+                let body: Value = req.send().await?.error_for_status()?.json().await?;
+                let text = body["text"].as_str().unwrap_or("").trim().to_string();
+                Ok(SttTranscript::simple(
+                    text,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    0.0,
+                ))
+            }
             other => bail!(
-                "Unsupported cloud STT provider '{other}': expected groq|deepgram|deepgram-flux|deepgram-ws|openrouter|opencode-go|mistral"
+                "Unsupported cloud STT provider '{other}': expected groq|deepgram|deepgram-flux|deepgram-ws|openrouter|opencode-go|mistral|openai"
             ),
         }
     }
@@ -1736,5 +1780,149 @@ mod tests {
         assert!(min_conf.is_none());
         assert!(min_w.is_none());
         assert!(min_s.is_none());
+    }
+
+    #[tokio::test]
+    async fn openai_stt_roundtrip_on_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in hdr_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            buf
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Production-style /audio/transcriptions request
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let raw1 = read_full_http_request(&mut sock1).await;
+            let req1 = String::from_utf8_lossy(&raw1);
+            assert!(
+                req1.starts_with("POST /v1/audio/transcriptions HTTP/1.1\r\n"),
+                "unexpected request line: {req1}"
+            );
+            assert!(
+                req1.to_ascii_lowercase()
+                    .contains("authorization: bearer sk-test-openai\r\n"),
+                "missing bearer auth header"
+            );
+            assert!(req1.contains("name=\"file\"; filename=\"audio.wav\""));
+            assert!(req1.contains("Content-Type: audio/wav"));
+            assert!(req1.contains("RIFF"));
+            assert!(req1.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe"));
+            assert!(req1.contains("name=\"language\"\r\n\r\nen"));
+            assert!(req1.contains("name=\"prompt\"\r\n\r\nAuth Middleware, deploy"));
+
+            let body1 = r#"{"text":"  Check the deploy pipeline  "}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body1.len(),
+                body1
+            );
+            sock1.write_all(resp1.as_bytes()).await.unwrap();
+
+            // 2. Simulator-mode /cloud-sim/openai/stt request with X-Sim-Transcript header
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let raw2 = read_full_http_request(&mut sock2).await;
+            let req2 = String::from_utf8_lossy(&raw2);
+            assert!(
+                req2.starts_with("POST /cloud-sim/openai/stt HTTP/1.1\r\n"),
+                "unexpected sim request line: {req2}"
+            );
+            assert!(
+                req2.to_ascii_lowercase()
+                    .contains("x-sim-transcript: approve once\r\n"),
+                "missing X-Sim-Transcript header"
+            );
+            let body2 = r#"{"text":"Approve once"}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body2.len(),
+                body2
+            );
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let pcm = vec![120i16; 1600];
+        let hotwords = vec!["Auth Middleware".to_string(), "deploy".to_string()];
+
+        let prod_client = CloudSttClient::new(
+            "openai".to_string(),
+            None,
+            Some("en".to_string()),
+            Some(format!("http://{addr}/v1")),
+            Some("sk-test-openai".to_string()),
+            None,
+        );
+        let tr = prod_client
+            .transcribe_detailed(&pcm, &hotwords, None)
+            .await
+            .unwrap();
+        assert_eq!(tr.text, "Check the deploy pipeline");
+        assert_eq!(tr.cost_usd, 0.0);
+
+        let sim_client = CloudSttClient::new(
+            "openai".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(format!("http://{addr}")),
+        );
+        let sim_tr = sim_client
+            .transcribe_detailed(&pcm, &[], Some("Approve once"))
+            .await
+            .unwrap();
+        assert_eq!(sim_tr.text, "Approve once");
+        assert_eq!(sim_tr.cost_usd, 0.0);
+
+        let missing_key_client = CloudSttClient::new(
+            "openai".to_string(),
+            None,
+            None,
+            Some(format!("http://{addr}/v1")),
+            None,
+            None,
+        );
+        let err = missing_key_client
+            .transcribe_detailed(&pcm, &[], None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Missing OPENAI_API_KEY"),
+            "unexpected error: {err}"
+        );
+
+        server.await.unwrap();
     }
 }
