@@ -3,6 +3,7 @@ mod audio;
 mod backend;
 mod cli;
 mod config;
+mod control_plane;
 mod pairing;
 mod registry;
 mod repl;

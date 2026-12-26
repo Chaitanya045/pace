@@ -1,3 +1,6 @@
+pub mod iroh_app;
+pub mod protocol;
+
 use crate::audio::WavAudio;
 use anyhow::Result;
 use std::path::Path;
