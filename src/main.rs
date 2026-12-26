@@ -3,6 +3,7 @@ mod audio;
 mod backend;
 mod cli;
 mod config;
+mod pairing;
 mod registry;
 mod repl;
 mod setup;

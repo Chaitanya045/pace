@@ -54,6 +54,8 @@ pub struct VadStep512 {
     pub is_dtx_zero: bool,
     pub voiced_like: bool,
     pub hpf_pcm16: Vec<i16>,
+    #[allow(dead_code)]
+    pub denoised_pcm16: Vec<i16>,
 }
 
 /// Spectral and pitch-harmonicity features computed in the Bluetooth-HFP-safe `80–3400 Hz` band.
@@ -453,6 +455,9 @@ impl SileroVad {
         self.noise_floor.floor_dbfs()
     }
 
+    #[allow(dead_code)]
+    pub fn set_denoiser_bypass(&mut self, _bypass: bool) {}
+
     /// Processes an `IngressAudio` chunk and emits `VadStep512` strictly for each genuine
     /// 512-sample (32 ms) window that executed — never emitting stale probabilities when the
     /// FIFO has fewer than 512 samples.
@@ -560,6 +565,7 @@ impl SileroVad {
                 peak_bin_conc: spec.peak_bin_conc,
                 is_dtx_zero,
                 voiced_like,
+                denoised_pcm16: hpf_pcm16.clone(),
                 hpf_pcm16,
             });
         }
@@ -704,6 +710,7 @@ mod tests {
                 is_dtx_zero: false,
                 voiced_like: true,
                 hpf_pcm16: vec![0i16; SILERO_CHUNK],
+                denoised_pcm16: vec![0i16; SILERO_CHUNK],
             })
             .collect();
         let stats = evaluate_voiced_commit(&siren_steps);
@@ -723,6 +730,7 @@ mod tests {
                 is_dtx_zero: false,
                 voiced_like: true,
                 hpf_pcm16: vec![0i16; SILERO_CHUNK],
+                denoised_pcm16: vec![0i16; SILERO_CHUNK],
             })
             .collect();
         let ok_stats = evaluate_voiced_commit(&speech_steps);

@@ -2782,6 +2782,7 @@ mod tests {
             is_dtx_zero,
             voiced_like: !is_dtx_zero && prob >= 0.35 && peak_bin_conc <= SIREN_PEAK_BIN_CONC_MAX,
             hpf_pcm16: vec![0i16; SILERO_CHUNK],
+            denoised_pcm16: vec![0i16; SILERO_CHUNK],
         }
     }
 
