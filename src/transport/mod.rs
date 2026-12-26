@@ -1,6 +1,3 @@
-pub mod discord_dave;
-pub mod sip_rtp;
-
 use crate::audio::WavAudio;
 use anyhow::Result;
 use std::path::Path;

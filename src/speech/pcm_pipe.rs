@@ -1,13 +1,10 @@
 use std::collections::VecDeque;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-
-#[cfg(feature = "discord-dave")]
-use symphonia::core::io::MediaSource;
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -16,7 +13,7 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Shared real-time telemetry between the streaming PCM pipe, Songbird egress, and VAD barge-in loop.
+/// Shared real-time telemetry between the streaming PCM pipe, audio egress, and VAD barge-in loop.
 #[derive(Debug, Default)]
 pub struct PlaybackTelemetry {
     pub playing: AtomicBool,
@@ -145,7 +142,7 @@ pub struct PcmPipeWriter {
     telemetry: Arc<PlaybackTelemetry>,
 }
 
-/// Non-blocking real-time reader end feeding Songbird `RawAdapter` (48 kHz or 24 kHz mono `f32le`).
+/// Non-blocking real-time reader end feeding audio egress (48 kHz or 24 kHz mono `f32le`).
 pub struct PipeMediaSource {
     inner: Arc<(Mutex<PipeState>, Condvar)>,
     space_notify: Arc<Notify>,
@@ -438,8 +435,8 @@ impl Read for PipeMediaSource {
         let (lock, cv) = &*self.inner;
         let mut st = lock.lock().unwrap();
 
-        // Wait up to 6 ms on Condvar at most once per 12 ms tick so Symphonia's initial
-        // 1KB -> 2KB -> 4KB MediaSourceStream fetch ramp never stacks >20 ms on Songbird's mixer thread.
+        // Wait up to 6 ms on Condvar at most once per 12 ms tick so repeated short reads
+        // never stack >20 ms on the egress thread.
         let should_wait = self
             .last_underrun_wait
             .map(|t| t.elapsed() >= Duration::from_millis(12))
@@ -518,23 +515,6 @@ impl Read for PipeMediaSource {
             .underrun_frames
             .fetch_add(1, Ordering::Relaxed);
         Ok(sil)
-    }
-}
-
-impl Seek for PipeMediaSource {
-    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-
-#[cfg(feature = "discord-dave")]
-impl MediaSource for PipeMediaSource {
-    fn is_seekable(&self) -> bool {
-        false
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        None
     }
 }
 
@@ -812,95 +792,6 @@ mod tests {
             got[first_nz]
         );
         assert!(got.len() >= total_samples);
-    }
-
-    #[cfg(feature = "discord-dave")]
-    #[test]
-    fn songbird_raw_adapter_probe_short_read_underrun_and_cancel_eof() {
-        use songbird::input::{RawAdapter, codecs};
-        use symphonia::core::codecs::DecoderOptions;
-        use symphonia::core::formats::FormatOptions;
-        use symphonia::core::io::MediaSourceStream;
-        use symphonia::core::meta::MetadataOptions;
-        use symphonia::core::probe::Hint;
-
-        for sr in [48_000u32, 24_000u32] {
-            let cancel = CancellationToken::new();
-            let (writer, reader, _tel) = PipeMediaSource::pair(sr, cancel.clone());
-            let pkt_bytes = (sr as usize / 50) * 4;
-
-            let adapter = RawAdapter::new(reader, sr, 1);
-            let mss = MediaSourceStream::new(Box::new(adapter), Default::default());
-            let mut hint = Hint::new();
-            hint.with_extension("rawf32");
-            let probed = codecs::get_probe()
-                .format(
-                    &hint,
-                    mss,
-                    &FormatOptions::default(),
-                    &MetadataOptions::default(),
-                )
-                .unwrap();
-            let mut format = probed.format;
-            let params = format.default_track().unwrap().codec_params.clone();
-            assert_eq!(params.sample_rate, Some(sr));
-            let _decoder = codecs::get_codec_registry()
-                .make(&params, &DecoderOptions::default())
-                .unwrap();
-
-            // Comfort-silence underrun packet (allow extra margin for macOS VM timer jitter).
-            let t_un = Instant::now();
-            let sil_pkt = format.next_packet().unwrap();
-            let underrun_ms = t_un.elapsed().as_secs_f64() * 1000.0;
-            let max_underrun_ms = if cfg!(target_os = "macos") {
-                100.0
-            } else {
-                20.0
-            };
-            assert_eq!(sil_pkt.buf().len(), pkt_bytes);
-            assert!(
-                underrun_ms < max_underrun_ms,
-                "underrun took {underrun_ms:.2} ms (limit {max_underrun_ms:.0} ms)"
-            );
-
-            // Push 40 ms audio and confirm reader returns promptly without waiting for 32 KB.
-            let samples_40ms = sr as usize / 25;
-            let pcm16: Vec<u8> = (0..samples_40ms)
-                .flat_map(|i| (((i * 29) % 10_000) as i16).to_le_bytes())
-                .collect();
-            assert!(writer.push_pcm16_le(&pcm16));
-            let audio_pkt = format.next_packet().unwrap();
-            assert!(!audio_pkt.buf().is_empty());
-
-            // Cancel EOF within latency bound without racing spawned thread startup.
-            let w_cancel = writer.clone();
-            let jh = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(2));
-                let t_cancel = Instant::now();
-                w_cancel.cancel_and_wake();
-                t_cancel
-            });
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let mut eof_at = None;
-            while Instant::now() < deadline {
-                if format.next_packet().is_err() {
-                    eof_at = Some(Instant::now());
-                    break;
-                }
-            }
-            let t_cancel = jh.join().unwrap();
-            let max_eof_ms = if cfg!(target_os = "macos") {
-                100.0
-            } else {
-                25.0
-            };
-            let eof_at = eof_at.unwrap_or_else(|| panic!("expected EOF after cancel for {sr} Hz"));
-            let eof_ms = eof_at.saturating_duration_since(t_cancel).as_secs_f64() * 1000.0;
-            assert!(
-                eof_ms < max_eof_ms,
-                "cancel EOF took {eof_ms:.2} ms at {sr} Hz (limit {max_eof_ms:.0} ms)"
-            );
-        }
     }
 
     #[tokio::test]

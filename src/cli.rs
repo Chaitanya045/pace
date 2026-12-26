@@ -89,7 +89,7 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Start the live voice bridge daemon (Discord Voice DAVE or SIP/RTP over Tailscale).
+    /// Start the live voice bridge daemon for the PACE Android app.
     Start {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -145,7 +145,7 @@ pub enum Commands {
         #[arg(long)]
         ack_policy: Option<String>,
     },
-    /// Run the self-contained simulator verification suite (S1-S5, T3 v2 wire fidelity, SIP).
+    /// Run the self-contained simulator verification suite (S1-S6, T3 v2 wire fidelity).
     Sim {
         #[arg(long, default_value_t = 18770)]
         sim_port: u16,
@@ -181,10 +181,5 @@ pub enum Commands {
         scenarios_file: Option<PathBuf>,
         #[arg(long)]
         out: Option<PathBuf>,
-    },
-    /// Run the hardened RFC 3261 SIP/RTP loopback self-test.
-    SipSelftest {
-        #[arg(long, default_value_t = true)]
-        json: bool,
     },
 }

@@ -873,7 +873,7 @@ impl DeepgramNova3WsClient {
     }
 }
 
-/// Cloud TTS client supporting Deepgram Aura-2 (native **48 kHz** WS zero-resample for Discord!),
+/// Cloud TTS client supporting Deepgram Aura-2 (native **48 kHz** WS zero-resample for Opus!),
 /// Inworld (`inworld-tts-2-flash` WS/HTTP 24 kHz), OpenRouter (`/audio/speech` chunked 24 kHz PCM),
 /// Fish Audio (`s3-pro` with required `model` header), OpenAI-compat, and `--cloud-base-url` simulator.
 pub struct CloudTtsClient {
@@ -919,7 +919,7 @@ impl CloudTtsClient {
 
     pub fn sample_rate(&self) -> u32 {
         match self.provider.as_str() {
-            // Native 48 kHz -> zero resampling on Discord Opus!
+            // Native 48 kHz -> zero resampling on 48 kHz Opus!
             "deepgram" | "deepgram-ws" => 48_000,
             _ => 24_000,
         }

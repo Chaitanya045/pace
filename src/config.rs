@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -174,9 +173,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub transport: TransportConfig,
     #[serde(default)]
-    pub sip: SipConfig,
+    pub app: AppTransportConfig,
     #[serde(default)]
-    pub discord: DiscordConfig,
+    pub audio: AudioConfig,
     #[serde(default)]
     pub backends: Vec<BackendEndpointConfig>,
     #[serde(default)]
@@ -328,77 +327,32 @@ impl Default for TransportConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SipConfig {
-    #[serde(default = "default_sip_bind")]
-    pub bind_addr: String,
-    #[serde(default = "default_loopback_ip")]
-    pub advertise_ip: String,
-    #[serde(default = "default_sip_rtp_port")]
-    pub rtp_port: u16,
-    #[serde(default = "default_sip_user")]
-    pub username: String,
-    #[serde(default = "default_sip_realm")]
-    pub realm: String,
-    #[serde(default = "default_sip_password_env")]
-    pub password_env: String,
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppTransportConfig {
     #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default = "default_allowed_cidrs")]
-    pub allowed_cidrs: Vec<String>,
-    #[serde(default = "default_allowed_callers")]
-    pub allowed_callers: Vec<String>,
+    #[allow(dead_code)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub identity_file: Option<PathBuf>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub devices_file: Option<PathBuf>,
 }
 
-impl Default for SipConfig {
-    fn default() -> Self {
-        Self {
-            bind_addr: default_sip_bind(),
-            advertise_ip: default_loopback_ip(),
-            rtp_port: default_sip_rtp_port(),
-            username: default_sip_user(),
-            realm: default_sip_realm(),
-            password_env: default_sip_password_env(),
-            password: None,
-            allowed_cidrs: default_allowed_cidrs(),
-            allowed_callers: default_allowed_callers(),
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostDenoiserMode {
+    #[default]
+    Gtcrn,
+    Off,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiscordConfig {
-    #[serde(default = "default_discord_token_env")]
-    pub bot_token_env: String,
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AudioConfig {
     #[serde(default)]
-    pub bot_token: Option<String>,
-    #[serde(default)]
-    pub guild_id: Option<u64>,
-    #[serde(default)]
-    pub voice_channel_id: Option<u64>,
-    #[serde(default)]
-    pub companion_text_channel_id: Option<u64>,
-    #[serde(default)]
-    pub allowed_user_ids: Vec<u64>,
-    #[serde(default = "default_true")]
-    pub auto_join: bool,
-    #[serde(default = "default_true")]
-    pub auto_leave_when_empty: bool,
-}
-
-impl Default for DiscordConfig {
-    fn default() -> Self {
-        Self {
-            bot_token_env: default_discord_token_env(),
-            bot_token: None,
-            guild_id: None,
-            voice_channel_id: None,
-            companion_text_channel_id: None,
-            allowed_user_ids: Vec::new(),
-            auto_join: true,
-            auto_leave_when_empty: true,
-        }
-    }
+    #[allow(dead_code)]
+    pub host_denoiser: HostDenoiserMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -429,40 +383,6 @@ pub struct CliOverrides<'a> {
     pub approval_policy: Option<&'a str>,
     pub ack_policy: Option<&'a str>,
     pub listening_mode: Option<&'a str>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ipv4Cidr {
-    pub network: u32,
-    pub mask: u32,
-}
-
-impl Ipv4Cidr {
-    pub fn parse(raw: &str) -> Result<Self> {
-        let (ip_s, prefix_s) = raw
-            .split_once('/')
-            .with_context(|| format!("Invalid CIDR '{raw}', expected a.b.c.d/prefix"))?;
-        let ip: Ipv4Addr = ip_s
-            .parse()
-            .with_context(|| format!("Invalid IPv4 address in CIDR '{raw}'"))?;
-        let prefix: u32 = prefix_s
-            .parse()
-            .with_context(|| format!("Invalid prefix length in CIDR '{raw}'"))?;
-        if prefix > 32 {
-            bail!("CIDR prefix out of range (0..=32): {raw}");
-        }
-        let mask = if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
-        };
-        let network = u32::from(ip) & mask;
-        Ok(Self { network, mask })
-    }
-
-    pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        (u32::from(ip) & self.mask) == self.network
-    }
 }
 
 fn default_harness() -> String {
@@ -517,33 +437,6 @@ fn default_t3_voice_url() -> String {
 }
 fn default_sim() -> String {
     "sim".to_string()
-}
-fn default_sip_bind() -> String {
-    "127.0.0.1:5060".to_string()
-}
-fn default_loopback_ip() -> String {
-    "127.0.0.1".to_string()
-}
-fn default_sip_rtp_port() -> u16 {
-    5062
-}
-fn default_sip_user() -> String {
-    "pace".to_string()
-}
-fn default_sip_realm() -> String {
-    "pace.local".to_string()
-}
-fn default_sip_password_env() -> String {
-    "PACE_SIP_PASSWORD".to_string()
-}
-fn default_allowed_cidrs() -> Vec<String> {
-    vec!["100.64.0.0/10".to_string(), "127.0.0.1/32".to_string()]
-}
-fn default_allowed_callers() -> Vec<String> {
-    vec!["pace".to_string()]
-}
-fn default_discord_token_env() -> String {
-    "DISCORD_BOT_TOKEN".to_string()
 }
 fn default_true() -> bool {
     true
@@ -696,19 +589,9 @@ impl AppConfig {
             let parsed: AppConfig = serde_json::from_str(&raw)
                 .with_context(|| format!("Invalid JSON in config {}", path.display()))?;
             let has_inline_secret = parsed
-                .sip
-                .password
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-                || parsed
-                    .discord
-                    .bot_token
-                    .as_deref()
-                    .is_some_and(|s| !s.is_empty())
-                || parsed
-                    .backends
-                    .iter()
-                    .any(|b| b.token.as_deref().is_some_and(|s| !s.is_empty()));
+                .backends
+                .iter()
+                .any(|b| b.token.as_deref().is_some_and(|s| !s.is_empty()));
             if has_inline_secret {
                 check_secret_file_mode(path)?;
             }
@@ -871,9 +754,9 @@ impl AppConfig {
                 self.speech.backend
             );
         }
-        if !matches!(self.transport.mode.as_str(), "sim" | "sip" | "discord") {
+        if !matches!(self.transport.mode.as_str(), "sim" | "app") {
             bail!(
-                "Invalid transport.mode='{}': expected sim|sip|discord",
+                "Invalid transport.mode='{}': expected sim|app",
                 self.transport.mode
             );
         }
@@ -897,14 +780,6 @@ impl AppConfig {
         {
             bail!("coordinator.command is required when coordinator.harness='custom-cli'");
         }
-        for cidr in &self.sip.allowed_cidrs {
-            Ipv4Cidr::parse(cidr)?;
-        }
-        let _adv: Ipv4Addr = self
-            .sip
-            .advertise_ip
-            .parse()
-            .with_context(|| format!("Invalid sip.advertise_ip '{}'", self.sip.advertise_ip))?;
         if self.listening.ddsd.timeout_ms < 100 {
             bail!(
                 "Invalid listening.ddsd.timeout_ms={}: expected >= 100",
@@ -1098,12 +973,48 @@ mod tests {
     }
 
     #[test]
-    fn cidr_allowlist_matches_tailscale_and_loopback_only() {
-        let ts = Ipv4Cidr::parse("100.64.0.0/10").unwrap();
-        assert!(ts.contains("100.64.0.1".parse().unwrap()));
-        assert!(ts.contains("100.127.255.254".parse().unwrap()));
-        assert!(!ts.contains("192.168.1.5".parse().unwrap()));
-        assert!(!ts.contains("8.8.8.8".parse().unwrap()));
+    fn app_and_audio_config_defaults_and_transport_validation() {
+        let mut cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.transport.mode, "sim");
+        assert!(cfg.app.relay_url.is_none());
+        assert!(cfg.app.identity_file.is_none());
+        assert!(cfg.app.devices_file.is_none());
+        assert_eq!(cfg.audio.host_denoiser, HostDenoiserMode::Gtcrn);
+        assert!(cfg.validate().is_ok());
+
+        cfg.transport.mode = "app".to_string();
+        assert!(cfg.validate().is_ok());
+
+        cfg.transport.mode = "legacy".to_string();
+        assert!(cfg.validate().is_err());
+
+        let parsed: AppConfig = serde_json::from_str(
+            r#"{
+              "transport": { "mode": "app" },
+              "app": {
+                "relay_url": "https://relay.example.com",
+                "identity_file": "identity.key",
+                "devices_file": "devices.json"
+              },
+              "audio": { "host_denoiser": "off" }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.transport.mode, "app");
+        assert_eq!(
+            parsed.app.relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(
+            parsed.app.identity_file.as_deref(),
+            Some(Path::new("identity.key"))
+        );
+        assert_eq!(
+            parsed.app.devices_file.as_deref(),
+            Some(Path::new("devices.json"))
+        );
+        assert_eq!(parsed.audio.host_denoiser, HostDenoiserMode::Off);
+        assert!(parsed.validate().is_ok());
     }
 
     #[test]
@@ -1122,12 +1033,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn inline_discord_token_requires_0600_mode() {
+    fn inline_backend_token_requires_0600_mode() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("pace-disc-sec-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("pace-sec-tok-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cfg.json");
-        std::fs::write(&path, r#"{"discord":{"bot_token":"secret"}}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"backends":[{"id":"t3code","url":"http://127.0.0.1:3773","token":"secret"}]}"#,
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(AppConfig::load(Some(&path), CliOverrides::default()).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();

@@ -142,7 +142,7 @@ pub enum PipelineControl {
     },
 }
 
-#[cfg_attr(not(feature = "discord-dave"), allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum CompanionNotice {
     Status {
@@ -157,7 +157,7 @@ pub enum CompanionNotice {
     },
 }
 
-#[cfg_attr(not(feature = "discord-dave"), allow(dead_code))]
+#[allow(dead_code)]
 pub struct OutboundTurn {
     pub sample_rate: u32,
     pub pipe_reader: PipeMediaSource,
@@ -514,7 +514,7 @@ pub fn evaluate_approval_gate_for_speaker(
         };
         return ApprovalGateOutcome::NotifyOnlyIntercept {
             spoken: sanitize_spoken(&format!(
-                "{reason_note} Please review and approve {target} on Discord or T3."
+                "{reason_note} Please review and approve {target} in the PACE app or T3."
             )),
         };
     }
@@ -555,7 +555,7 @@ pub fn format_approval_announcement(appr: &HydratedApproval, policy: ApprovalPol
         ))
     } else {
         sanitize_spoken(&format!(
-            "Approval needed for {target}: {spoken_cmd}. Review and approve on Discord or T3."
+            "Approval needed for {target}: {spoken_cmd}. Review and approve in the PACE app or T3."
         ))
     }
 }
@@ -828,6 +828,7 @@ fn tick_window_and_chime(
 /// Stage 2: Local CAM++ Speaker Verification on raw 80 Hz HPF voiced PCM + streaming backchannel-fp32
 /// Stage 3/4: Pre-dispatch DDSD fast-path + OpenRouter ZDR micro-gate (strictly BEFORE playback cancel)
 /// Dispatch: Approval safety gate -> ConversationBackend -> SmartClauseChunker -> TTS -> CancelAwarePcmPipe.
+#[allow(dead_code)]
 pub async fn run_voice_pipeline(
     deps: VoicePipelineDeps,
     shutdown: CancellationToken,
@@ -2410,7 +2411,7 @@ async fn run_approved_turn_worker(
                         if let Some(tail) = chunker.finish() {
                             let _ = clause_tx.send(tail);
                         }
-                        // Post the Discord companion text card immediately on TurnComplete
+                        // Post the companion text card immediately on TurnComplete
                         // rather than waiting for TTS drain so an interruption mid-playout
                         // never drops the written reply.
                         if !full_text.is_empty() {
@@ -2688,7 +2689,7 @@ mod tests {
 
         match evaluate_approval_gate("approve once", &no_proj, ApprovalPolicy::NotifyOnly) {
             ApprovalGateOutcome::NotifyOnlyIntercept { spoken } => {
-                assert!(spoken.contains("approve Pace chore on Discord or T3."));
+                assert!(spoken.contains("approve Pace chore in the PACE app or T3."));
                 assert!(!spoken.contains("in No project"));
             }
             other => panic!("unexpected outcome: {other:?}"),
@@ -3298,7 +3299,7 @@ mod tests {
             .expect("timed out waiting for outbound turn")
             .expect("out_rx closed");
 
-        // Drain pipe_reader in background just like Songbird does so earcon & TTS telemetry advance.
+        // Drain pipe_reader in background just like live audio egress does so earcon & TTS telemetry advance.
         let reader_task = tokio::task::spawn_blocking(move || {
             use std::io::Read;
             let mut total_bytes = 0usize;

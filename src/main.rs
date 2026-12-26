@@ -43,12 +43,8 @@ use speech::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc};
-use tokio_util::sync::CancellationToken;
-use transport::{discord_dave::DiscordDaveTransport, sip_rtp};
-use voice_loop::{
-    LiveStt, LiveTts, OutboundTurn, PipelineControl, VoicePipelineDeps, run_voice_pipeline,
-};
+use tokio::sync::Mutex;
+use voice_loop::{LiveStt, LiveTts, VoicePipelineDeps};
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -186,14 +182,6 @@ async fn run_doctor(
     };
 
     let has_env = |k: &str| resolve_secret(k, None, &secrets).is_some();
-    let discord_tok_ok = resolve_secret(
-        &cfg.discord.bot_token_env,
-        cfg.discord.bot_token.as_deref(),
-        &secrets,
-    )
-    .is_some();
-    let sip_pw_ok =
-        resolve_secret(&cfg.sip.password_env, cfg.sip.password.as_deref(), &secrets).is_some();
 
     let vp_path = cfg.effective_voiceprint_path();
     let voiceprint_enrolled = VoiceprintStore::load(&vp_path)
@@ -277,15 +265,11 @@ async fn run_doctor(
             "OPENAI_API_KEY": has_env("OPENAI_API_KEY"),
             "FISH_API_KEY": has_env("FISH_API_KEY"),
             "MISTRAL_API_KEY": has_env("MISTRAL_API_KEY"),
-            "DISCORD_BOT_TOKEN": discord_tok_ok,
-            "PACE_T3_TOKEN": has_env("PACE_T3_TOKEN"),
-            "PACE_SIP_PASSWORD": sip_pw_ok
+            "PACE_T3_TOKEN": has_env("PACE_T3_TOKEN")
         },
         "transports": {
             "sim": true,
-            "sip_bind_addr": cfg.sip.bind_addr,
-            "sip_allowed_cidrs": cfg.sip.allowed_cidrs,
-            "discord_dave_ready": DiscordDaveTransport::is_ready()
+            "app": true
         },
         "t3_voice_probe": t3_probe
     });
@@ -294,7 +278,7 @@ async fn run_doctor(
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "PACE {} | speech={} | harness={} (ready={}, skill={}) | approval={} ack={} | local_assets={}/{}/{} | sip_pw={} | discord_dave={}",
+            "PACE {} | speech={} | harness={} (ready={}, skill={}) | approval={} ack={} | local_assets={}/{}/{} | transport={}",
             env!("CARGO_PKG_VERSION"),
             cfg.effective_speech_mode(),
             cfg.coordinator.harness,
@@ -316,8 +300,7 @@ async fn run_doctor(
             } else {
                 "missing-pocket"
             },
-            sip_pw_ok,
-            DiscordDaveTransport::is_ready()
+            cfg.transport.mode
         );
     }
     Ok(())
@@ -446,7 +429,7 @@ fn run_enroll(
             .or_else(|| store.profiles.values().next())
             .with_context(|| {
                 format!(
-                    "No enrolled voiceprint found at {}; run `pace enroll --from-wavs ...` or Discord `/enroll` first",
+                    "No enrolled voiceprint found at {}; run `pace enroll --from-wavs ...` or enroll in the PACE Android app first",
                     vp_path.display()
                 )
             })?;
@@ -516,11 +499,12 @@ fn run_enroll(
     println!("    pace enroll --test probe.wav");
     println!("  Remove an enrolled voiceprint:");
     println!("    pace enroll --reset");
-    println!("  Live voice enrollment in Discord:");
-    println!("    Join your PACE voice channel and run `/enroll`");
+    println!("  Live voice enrollment in the PACE Android app:");
+    println!("    Connect the PACE Android app and start voiceprint enrollment");
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn init_voice_pipeline(
     cfg: &AppConfig,
     assets: &AssetPaths,
@@ -728,8 +712,8 @@ async fn run_start(
     approval_policy: Option<&str>,
     ack_policy: Option<&str>,
     listening_mode: Option<&str>,
-    assets: &AssetPaths,
-    verbose: bool,
+    _assets: &AssetPaths,
+    _verbose: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load(
         config,
@@ -749,200 +733,8 @@ async fn run_start(
         cfg.transport.mode = t.to_string();
     }
     match cfg.transport.mode.as_str() {
-        "sip" => {
-            let secrets = cfg.secrets_map()?;
-            let password =
-                resolve_secret(&cfg.sip.password_env, cfg.sip.password.as_deref(), &secrets)
-                    .with_context(|| {
-                        format!(
-                            "Set {} before starting the SIP/RTP daemon",
-                            cfg.sip.password_env
-                        )
-                    })?;
-            let (deps, backend, actual_dev) =
-                init_voice_pipeline(&cfg, assets, &secrets, verbose).await?;
-
-            let shutdown = CancellationToken::new();
-            let sd_ctrl = shutdown.clone();
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                sd_ctrl.cancel();
-            });
-
-            let (in_tx, in_rx) = mpsc::unbounded_channel::<IngressAudio>();
-            let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<OutboundTurn>();
-            let (sip_out_tx, sip_out_rx) =
-                mpsc::unbounded_channel::<(Vec<u8>, CancellationToken)>();
-            let (call_started_tx, call_started_rx) = mpsc::unbounded_channel::<()>();
-            let (_control_tx, control_rx) = mpsc::unbounded_channel::<PipelineControl>();
-
-            let sd_bridge = shutdown.clone();
-            let bridge_task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = sd_bridge.cancelled() => break,
-                        maybe_turn = turn_rx.recv() => {
-                            let Some(turn) = maybe_turn else { break };
-                            let tx = sip_out_tx.clone();
-                            tokio::spawn(async move {
-                                let cancel = turn.cancel;
-                                let sr = turn.sample_rate;
-                                let mut reader = turn.pipe_reader;
-                                let pcmu = tokio::task::spawn_blocking(move || {
-                                    use std::io::Read;
-                                    let mut raw_f32 = Vec::new();
-                                    let mut buf = [0u8; 4096];
-                                    loop {
-                                        match reader.read(&mut buf) {
-                                            Ok(0) | Err(_) => break,
-                                            Ok(n) => raw_f32.extend_from_slice(&buf[..n]),
-                                        }
-                                    }
-                                    let samples_i16: Vec<i16> = raw_f32
-                                        .as_chunks::<4>()
-                                        .0
-                                        .iter()
-                                        .map(|&c| {
-                                            let f = f32::from_le_bytes(c);
-                                            (f * 32_767.0).clamp(-32_768.0, 32_767.0) as i16
-                                        })
-                                        .collect();
-                                    if sr == 24_000 {
-                                        sip_rtp::pcm16_24k_to_pcmu_8k(&samples_i16)
-                                    } else {
-                                        let step = (sr / 8_000).max(1) as usize;
-                                        samples_i16
-                                            .iter()
-                                            .step_by(step)
-                                            .map(|&s| sip_rtp::linear_to_ulaw(s))
-                                            .collect()
-                                    }
-                                })
-                                .await
-                                .unwrap_or_default();
-                                if !pcmu.is_empty() && !cancel.is_cancelled() {
-                                    let _ = tx.send((pcmu, cancel));
-                                }
-                            });
-                        }
-                    }
-                }
-            });
-
-            let loop_task = tokio::spawn(run_voice_pipeline(
-                deps,
-                shutdown.clone(),
-                in_rx,
-                call_started_rx,
-                control_rx,
-                turn_tx,
-            ));
-
-            println!(
-                "PACE SIP/RTP daemon listening on {} (rtp={}:{}, codec=PCMU/8000, harness={}, speech={}, approval={}, ack={}, device={})",
-                cfg.sip.bind_addr,
-                cfg.sip.advertise_ip,
-                cfg.sip.rtp_port,
-                cfg.coordinator.harness,
-                cfg.speech_backend_label(),
-                cfg.approval_policy,
-                cfg.ack_policy,
-                actual_dev
-            );
-            let res = sip_rtp::serve_sip_daemon(
-                cfg.sip,
-                password,
-                shutdown,
-                in_tx,
-                sip_out_rx,
-                Some(call_started_tx),
-                verbose,
-            )
-            .await;
-            bridge_task.abort();
-            loop_task.abort();
-            drop(_control_tx);
-            let _ = backend.disconnect().await;
-            res
-        }
-        "discord" => {
-            #[cfg(feature = "discord-dave")]
-            {
-                let secrets = cfg.secrets_map()?;
-                let bot_token = resolve_secret(
-                    &cfg.discord.bot_token_env,
-                    cfg.discord.bot_token.as_deref(),
-                    &secrets,
-                )
-                .with_context(|| {
-                    format!(
-                        "Set {} (or run `pace setup`) before starting Discord voice mode",
-                        cfg.discord.bot_token_env
-                    )
-                })?;
-                if cfg.discord.allowed_user_ids.is_empty() {
-                    bail!(
-                        "discord.allowed_user_ids is empty; refusing to start Discord voice daemon without an owner allowlist"
-                    );
-                }
-                let (deps, backend, actual_dev) =
-                    init_voice_pipeline(&cfg, assets, &secrets, verbose).await?;
-
-                let shutdown = CancellationToken::new();
-                let sd_ctrl = shutdown.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    sd_ctrl.cancel();
-                });
-
-                let (in_tx, in_rx) = mpsc::unbounded_channel::<IngressAudio>();
-                let (turn_tx, turn_rx) = mpsc::unbounded_channel::<OutboundTurn>();
-                let (call_started_tx, call_started_rx) = mpsc::unbounded_channel::<()>();
-                let (control_tx, control_rx) = mpsc::unbounded_channel::<PipelineControl>();
-
-                let loop_task = tokio::spawn(run_voice_pipeline(
-                    deps,
-                    shutdown.clone(),
-                    in_rx,
-                    call_started_rx,
-                    control_rx,
-                    turn_tx,
-                ));
-
-                println!(
-                    "PACE Discord Voice DAVE daemon starting (harness={}, speech={}, listening={}, approval={}, ack={}, device={}, allowed_users={})",
-                    cfg.coordinator.harness,
-                    cfg.speech_backend_label(),
-                    cfg.listening.mode,
-                    cfg.approval_policy,
-                    cfg.ack_policy,
-                    actual_dev,
-                    cfg.discord.allowed_user_ids.len()
-                );
-                let res = transport::discord_dave::serve_discord_daemon(
-                    cfg.discord,
-                    bot_token,
-                    shutdown,
-                    in_tx,
-                    turn_rx,
-                    call_started_tx,
-                    control_tx,
-                    cfg.listening.unmute_opens_window,
-                    backend.clone(),
-                    verbose,
-                )
-                .await;
-                loop_task.abort();
-                let _ = backend.disconnect().await;
-                res
-            }
-            #[cfg(not(feature = "discord-dave"))]
-            {
-                bail!(
-                    "Discord DAVE transport is not compiled into this build (discord_dave_ready=false). Rebuild with default features or use --transport sip."
-                );
-            }
+        "app" => {
+            bail!("PACE app transport not wired yet");
         }
         "sim" => {
             bail!("Use `pace sim --sim-port <port>` to drive the simulator suite.");
@@ -1144,36 +936,6 @@ async fn main() -> Result<()> {
                 out: out.as_deref(),
             })
             .await
-        }
-        Commands::SipSelftest { json } => {
-            let rep = sip_rtp::run_loopback_selftest().await?;
-            let payload = json!({
-                "sip_selftest_ok": true,
-                "disallowed_caller_403": rep.disallowed_caller_403,
-                "unauth_ack_rejected_403": rep.unauth_ack_rejected_403,
-                "unauth_bye_rejected_481": rep.unauth_bye_rejected_481,
-                "options_200_ok": rep.options_200_ok,
-                "unauth_challenge_401": rep.unauth_challenge_401,
-                "registered": rep.registered,
-                "invite_200_ok": rep.invite_200_ok,
-                "ack_received": rep.ack_received,
-                "rtp_packets_sent": rep.rtp_packets_sent,
-                "rtp_packets_received": rep.rtp_packets_received,
-                "codec_negotiated": rep.codec_negotiated,
-                "no_g722_advertised": rep.no_g722_advertised,
-                "bye_200_ok": rep.bye_200_ok,
-                "roundtrip_ms": round2(rep.roundtrip_ms),
-            });
-            if json {
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                println!(
-                    "sip_selftest_ok=true codec={} roundtrip_ms={}",
-                    rep.codec_negotiated,
-                    round2(rep.roundtrip_ms)
-                );
-            }
-            Ok(())
         }
     }
 }

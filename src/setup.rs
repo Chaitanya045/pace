@@ -18,14 +18,11 @@ use crate::skill::{canonical_skill_path, install_pace_voice_skill};
 use crate::speech::{
     init_ort, ort_dylib_filename, tts::PocketTtsServer, turn::SmartTurnDetector, vad::SileroVad,
 };
-use crate::transport::discord_dave::build_discord_invite_url;
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -100,133 +97,23 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
 
     // Step 1/5: Transport
     let transport = if let Some(t) = args.transport {
-        t.to_string()
-    } else if interactive {
-        cliclack::select("Step 1/5: How will you talk to PACE from your phone?")
-            .item(
-                "discord",
-                "Discord Voice (Recommended)",
-                "$0 on iOS + Android, 48 kHz Opus + Krisp, zero Tailscale/UFW",
-            )
-            .item(
-                "sip",
-                "SIP / Linphone over Tailscale",
-                "100% self-hosted private WireGuard mesh",
-            )
-            .interact()?
-            .to_string()
+        let normalized = t.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "app" | "sim" => normalized,
+            other => bail!(
+                "Unsupported transport '{other}': PACE uses the 'app' transport for the PACE Android app (pass --transport app or --transport sim)."
+            ),
+        }
     } else {
-        "discord".to_string()
+        if interactive {
+            cliclack::note(
+                "Step 1/5: Transport",
+                "Using PACE App transport (Iroh QUIC) for the PACE Android app.",
+            )?;
+        }
+        "app".to_string()
     };
-    cfg.transport.mode = transport.clone();
-
-    if transport == "discord" {
-        if interactive {
-            cliclack::note(
-                "Discord bot quick steps (no privileged intents needed)",
-                "1. Open https://discord.com/developers/applications -> New Application -> PACE\n\
-                 2. Bot -> Reset Token -> copy token (optional: turn Public Bot OFF)\n\
-                 3. Paste token below; PACE auto-discovers your Application ID and User ID",
-            )?;
-            let existing = std::env::var("DISCORD_BOT_TOKEN")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .or_else(|| secrets.get("DISCORD_BOT_TOKEN").cloned());
-            let token_in: String = if let Some(tok) = existing {
-                let use_existing = cliclack::confirm("Use existing DISCORD_BOT_TOKEN?")
-                    .initial_value(true)
-                    .interact()?;
-                if use_existing {
-                    tok
-                } else {
-                    cliclack::password("Discord Bot Token")
-                        .mask('*')
-                        .interact()?
-                }
-            } else {
-                cliclack::password("Discord Bot Token")
-                    .mask('*')
-                    .interact()?
-            };
-            secrets.insert("DISCORD_BOT_TOKEN".to_string(), token_in.clone());
-
-            if let Ok(app_info) = fetch_discord_app_info(&http, &token_in).await {
-                if let Some(app_id) = app_info["id"].as_str().and_then(|s| s.parse::<u64>().ok()) {
-                    cliclack::note("Invite URL", build_discord_invite_url(app_id))?;
-                }
-                if let Some(owner_id) = app_info["owner"]["id"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    cfg.discord.allowed_user_ids = vec![owner_id];
-                    cliclack::log::success(format!("Auto-detected owner User ID: {owner_id}"))?;
-                }
-            }
-            if cfg.discord.allowed_user_ids.is_empty() {
-                let uid_str: String =
-                    cliclack::input("Allowed Discord User ID (strict owner allowlist)")
-                        .interact()?;
-                let uid: u64 = uid_str.trim().parse().context("Invalid Discord User ID")?;
-                cfg.discord.allowed_user_ids = vec![uid];
-            }
-            if let Ok(guilds) = fetch_discord_guilds(&http, &token_in).await
-                && !guilds.is_empty()
-            {
-                let mut g_sel = cliclack::select("Select your Discord server:");
-                for (id, name) in &guilds {
-                    g_sel = g_sel.item(*id, name.as_str(), "");
-                }
-                let gid = g_sel.interact()?;
-                cfg.discord.guild_id = Some(gid);
-                if let Ok(chans) = fetch_discord_channels(&http, &token_in, gid).await {
-                    let voice_chans: Vec<_> =
-                        chans.iter().filter(|(_, _, kind)| *kind == 2).collect();
-                    if !voice_chans.is_empty() {
-                        let mut vc_sel = cliclack::select("Select voice channel for auto-join:");
-                        for (cid, name, _) in voice_chans {
-                            vc_sel = vc_sel.item(*cid, name.as_str(), "");
-                        }
-                        cfg.discord.voice_channel_id = Some(vc_sel.interact()?);
-                    }
-                    let text_chans: Vec<_> =
-                        chans.iter().filter(|(_, _, kind)| *kind == 0).collect();
-                    if !text_chans.is_empty() {
-                        let mut tc_sel = cliclack::select(
-                            "Select companion text channel (status & approval cards):",
-                        );
-                        tc_sel = tc_sel.item(0u64, "Use voice channel chat", "");
-                        for (cid, name, _) in text_chans {
-                            tc_sel = tc_sel.item(*cid, name.as_str(), "");
-                        }
-                        let chosen = tc_sel.interact()?;
-                        if chosen != 0 {
-                            cfg.discord.companion_text_channel_id = Some(chosen);
-                        }
-                    }
-                }
-            }
-        }
-    } else if transport == "sip" {
-        if let Some(ip) = detect_tailscale_ipv4() {
-            cfg.sip.advertise_ip = ip.clone();
-            cfg.sip.bind_addr = format!("{ip}:5060");
-        }
-        if !secrets.contains_key(&cfg.sip.password_env) {
-            let pw = format!("pace-{}", uuid::Uuid::new_v4().simple());
-            secrets.insert(cfg.sip.password_env.clone(), pw);
-        }
-        if interactive {
-            cliclack::note(
-                "Linphone SIP fields",
-                format!(
-                    "Domain: {}\nUsername: {}\nTransport: UDP\nPassword saved in {} (0600)",
-                    cfg.sip.bind_addr,
-                    cfg.sip.username,
-                    secrets_path.display()
-                ),
-            )?;
-        }
-    }
+    cfg.transport.mode = transport;
 
     // Step 2/5: Speech stack (local or cloud including OpenRouter) + ack chime
     let preset = if let Some(p) = args.preset {
@@ -528,7 +415,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
                 .item(
                     "notify-only",
                     "Notify Only (Recommended)",
-                    "Speak hydrated command aloud; approve via Discord buttons or T3 UI",
+                    "Speak hydrated command aloud; approve via the PACE Android app or T3 UI",
                 )
                 .item(
                     "voice-strict",
@@ -641,7 +528,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
             }
         }
         cliclack::outro(format!(
-            "All set! Config saved to {}. Run `pace start --config {}` to start walking.\nTip: Enroll your voiceprint via `/enroll` in Discord or `pace enroll --from-wavs clip1.wav clip2.wav clip3.wav clip4.wav clip5.wav`.",
+            "All set! Config saved to {}. Run `pace start --config {}` to start walking.\nTip: Enroll your voiceprint in the PACE Android app or via `pace enroll --from-wavs clip1.wav clip2.wav clip3.wav clip4.wav clip5.wav`.",
             cfg_path.display(),
             cfg_path.display()
         ))?;
@@ -664,7 +551,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
             skill_summary
         );
         println!(
-            "Tip: Enroll your voiceprint via `/enroll` in Discord or `pace enroll --from-wavs <wavs...>`."
+            "Tip: Enroll your voiceprint in the PACE Android app or via `pace enroll --from-wavs <wavs...>`."
         );
     }
 
@@ -819,81 +706,12 @@ async fn run_local_smoke_checks(cfg: &AppConfig, data_dir: &Path, interactive: b
     Ok(())
 }
 
-async fn fetch_discord_app_info(http: &Client, token: &str) -> Result<Value> {
-    Ok(http
-        .get("https://discord.com/api/v10/oauth2/applications/@me")
-        .header("Authorization", format!("Bot {token}"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
-}
-
-async fn fetch_discord_guilds(http: &Client, token: &str) -> Result<Vec<(u64, String)>> {
-    let arr: Vec<Value> = http
-        .get("https://discord.com/api/v10/users/@me/guilds")
-        .header("Authorization", format!("Bot {token}"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    Ok(arr
-        .into_iter()
-        .filter_map(|g| {
-            let id = g["id"].as_str()?.parse::<u64>().ok()?;
-            let name = g["name"].as_str()?.to_string();
-            Some((id, name))
-        })
-        .collect())
-}
-
-async fn fetch_discord_channels(
-    http: &Client,
-    token: &str,
-    guild_id: u64,
-) -> Result<Vec<(u64, String, u64)>> {
-    let arr: Vec<Value> = http
-        .get(format!(
-            "https://discord.com/api/v10/guilds/{guild_id}/channels"
-        ))
-        .header("Authorization", format!("Bot {token}"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    Ok(arr
-        .into_iter()
-        .filter_map(|c| {
-            let id = c["id"].as_str()?.parse::<u64>().ok()?;
-            let name = c["name"].as_str()?.to_string();
-            let kind = c["type"].as_u64()?;
-            Some((id, name, kind))
-        })
-        .collect())
-}
-
 async fn probe_http_ok(http: &Client, url: &str) -> bool {
     http.get(url)
         .timeout(Duration::from_millis(500))
         .send()
         .await
         .is_ok()
-}
-
-fn detect_tailscale_ipv4() -> Option<String> {
-    let out = Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let ip = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .to_string();
-    if ip.is_empty() { None } else { Some(ip) }
 }
 
 fn xml_escape(s: &str) -> String {
