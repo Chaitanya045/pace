@@ -15,7 +15,11 @@ mod transport;
 mod voice_loop;
 
 use anyhow::{Context, Result, bail};
-use assets::resolve_silero_vad_path;
+use assets::{
+    default_config_path, default_data_dir, default_secrets_path, missing_assets_for_config,
+    resolve_silero_vad_path,
+};
+use async_trait::async_trait;
 use audio::{FRAME_SAMPLES, WavAudio};
 use backend::{
     ConversationBackend, build_conversation_backend,
@@ -23,30 +27,46 @@ use backend::{
     t3code::probe_ws_handshake,
 };
 use clap::Parser;
-use cli::{Cli, Commands};
+use cli::{Cli, Commands, DevicesAction};
 use config::{
-    AppConfig, CliOverrides, ListeningMode, resolve_secret, stt_api_key_env, tts_api_key_env,
+    AppConfig, CliOverrides, HostDenoiserMode, ListeningMode, expand_tilde, load_secrets_map,
+    resolve_secret, stt_api_key_env, tts_api_key_env,
 };
+use control_plane::{ActivePipelineHandle, ControlPlane, ControlPlaneInit, PipelineStarter};
+use pairing::{DeviceRegistry, HostIdentity, default_devices_path, default_identity_path};
 use serde_json::json;
 use sim::{AssetPaths, SimRunArgs, run_sim};
 use speech::{
     backchannel::BackchannelDetector,
     cloud::{CloudSttClient, CloudTtsClient},
     ddsd::DdsdGate,
+    denoise::GtcrnDenoiser,
     init_ort,
     kws::Zipformer2Kws,
     ort_dylib_filename,
-    speaker::{SpeakerVerifier, VoiceprintStore, cosine_similarity, evaluate_sv_score},
+    speaker::{
+        SpeakerVerifier, VoiceprintProfile, VoiceprintStore, cosine_similarity, evaluate_sv_score,
+    },
     stt::load_local_stt,
     t3_audio_cpp::T3AudioCppAdapter,
     tts::{PhononTtsSidecar, PocketTtsServer},
     turn::SmartTurnDetector,
     vad::{IngressAudio, SIREN_PEAK_BIN_CONC_MAX, SileroVad},
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use voice_loop::{LiveStt, LiveTts, VoicePipelineDeps};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use transport::iroh_app::{
+    IrohAppServerConfig, IrohAppSessionChannels, run_app_selftest_with_dispatcher,
+    spawn_iroh_app_daemon,
+};
+use voice_loop::{
+    LiveStt, LiveTts, OutboundTurn, PipelineControl, PipelineUiEvent, VoicePipelineDeps,
+    run_voice_pipeline_with_events,
+};
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -102,6 +122,7 @@ async fn run_doctor(
         .join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx")
         .is_file();
     let backchannel_ok = assets.models_dir.join("backchannel-fp32.onnx").is_file();
+    let gtcrn_ok = assets.models_dir.join("gtcrn_simple.onnx").is_file();
     let kws_ok = assets.models_dir.join("kws-zh-en-3m/tokens.txt").is_file();
     let turn_ok = assets.models_dir.join("smart-turn-v3.2-cpu.onnx").is_file();
     let moonshine_ok = assets
@@ -201,6 +222,29 @@ async fn run_doctor(
         };
     let ddsd_openrouter_ready = cfg.listening.ddsd.enabled && has_env("OPENROUTER_API_KEY");
 
+    let devices_path = cfg
+        .app
+        .devices_file
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(default_devices_path);
+    let identity_path = cfg
+        .app
+        .identity_file
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(default_identity_path);
+    let paired_devices_count = DeviceRegistry::load(&devices_path)
+        .map(|reg| reg.active_devices().len())
+        .unwrap_or(0);
+    let host_endpoint_id = if identity_path.is_file() {
+        HostIdentity::load(&identity_path)
+            .ok()
+            .map(|id| id.endpoint_id().to_string())
+    } else {
+        None
+    };
+
     #[cfg(target_arch = "x86_64")]
     let avx2_ok = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
@@ -213,6 +257,9 @@ async fn run_doctor(
         "cpu_avx2": avx2_ok,
         "speech_mode": cfg.effective_speech_mode(),
         "speech_backend_label": cfg.speech_backend_label(),
+        "audio": {
+            "host_denoiser": cfg.audio.host_denoiser
+        },
         "listening": {
             "mode": cfg.listening.mode.to_string(),
             "effective_mode": effective_listening_mode.to_string(),
@@ -248,6 +295,7 @@ async fn run_doctor(
             "silero_vad_16k_op15_onnx": silero_op15_ok,
             "campplus_sv_onnx": campplus_ok,
             "backchannel_fp32_onnx": backchannel_ok,
+            "gtcrn_simple_onnx": gtcrn_ok,
             "kws_zipformer_zh_en": kws_ok,
             "smart_turn_v3_2_onnx": turn_ok,
             "moonshine_tiny_en_int8": moonshine_ok,
@@ -271,7 +319,10 @@ async fn run_doctor(
         },
         "transports": {
             "sim": true,
-            "app": true
+            "app": true,
+            "app_iroh_ready": true,
+            "paired_devices_count": paired_devices_count,
+            "host_endpoint_id": host_endpoint_id
         },
         "t3_voice_probe": t3_probe
     });
@@ -279,10 +330,16 @@ async fn run_doctor(
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
+        let denoiser_label = match cfg.audio.host_denoiser {
+            HostDenoiserMode::Gtcrn if gtcrn_ok => "gtcrn",
+            HostDenoiserMode::Gtcrn => "gtcrn(missing)",
+            HostDenoiserMode::Off => "off",
+        };
         println!(
-            "PACE {} | speech={} | harness={} (ready={}, skill={}) | approval={} ack={} | local_assets={}/{}/{} | transport={}",
+            "PACE {} | speech={} | denoiser={} | harness={} (ready={}, skill={}) | approval={} ack={} | local_assets={}/{}/{} | transport={} (paired={})",
             env!("CARGO_PKG_VERSION"),
             cfg.effective_speech_mode(),
+            denoiser_label,
             cfg.coordinator.harness,
             harness_ready,
             skill_installed,
@@ -302,7 +359,8 @@ async fn run_doctor(
             } else {
                 "missing-pocket"
             },
-            cfg.transport.mode
+            cfg.transport.mode,
+            paired_devices_count
         );
     }
     Ok(())
@@ -506,24 +564,42 @@ fn run_enroll(
     Ok(())
 }
 
-#[allow(dead_code)]
-async fn init_voice_pipeline(
+fn load_vad_with_optional_denoiser(cfg: &AppConfig, assets: &AssetPaths) -> Result<SileroVad> {
+    let vad_path = resolve_silero_vad_path(&assets.models_dir);
+    let denoiser = if cfg.audio.host_denoiser == HostDenoiserMode::Gtcrn {
+        let gtcrn_path = assets.models_dir.join("gtcrn_simple.onnx");
+        if gtcrn_path.is_file() {
+            match GtcrnDenoiser::load(&gtcrn_path) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    eprintln!(
+                        "[pace] failed to load GTCRN denoiser from {}: {e}; continuing with raw 80 Hz HPF VAD",
+                        gtcrn_path.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            eprintln!(
+                "[pace] GTCRN denoiser model not found at {}; continuing with raw 80 Hz HPF VAD",
+                gtcrn_path.display()
+            );
+            None
+        }
+    } else {
+        None
+    };
+    SileroVad::with_denoiser(&vad_path, denoiser)
+}
+
+async fn load_speaker_verifier_and_voiceprint(
     cfg: &AppConfig,
     assets: &AssetPaths,
-    secrets: &std::collections::HashMap<String, String>,
-    verbose: bool,
-) -> Result<(VoicePipelineDeps, Arc<dyn ConversationBackend>, String)> {
-    let ort_lib = assets.lib_dir.join(ort_dylib_filename());
-    let ort_dev = init_ort(&ort_lib, cfg.requested_device())
-        .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
-    let vad = SileroVad::load(&resolve_silero_vad_path(&assets.models_dir))?;
-    let turn = SmartTurnDetector::load(
-        &assets.models_dir.join("smart-turn-v3.2-cpu.onnx"),
-        cfg.speech.turn.probe_ms,
-        cfg.speech.turn.fast_commit_ms,
-        cfg.speech.turn.walking_hold_ms,
-    )?;
-
+) -> Result<(
+    Option<Arc<Mutex<SpeakerVerifier>>>,
+    Option<VoiceprintProfile>,
+    PathBuf,
+)> {
     let sv_path = assets
         .models_dir
         .join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx");
@@ -571,17 +647,18 @@ async fn init_voice_pipeline(
         None
     };
 
-    let bc_path = assets.models_dir.join("backchannel-fp32.onnx");
-    let backchannel = if cfg.listening.backchannel.enabled && bc_path.is_file() {
-        Some(BackchannelDetector::load(&bc_path)?)
-    } else {
-        None
-    };
+    Ok((speaker_verifier, voiceprint, voiceprint_path))
+}
 
+fn load_optional_kws(
+    cfg: &AppConfig,
+    assets: &AssetPaths,
+    has_voiceprint: bool,
+) -> Option<Zipformer2Kws> {
     let kws_dir = assets.models_dir.join("kws-zh-en-3m");
     let need_kws = cfg.listening.mode == ListeningMode::WakeWindow
-        || (cfg.listening.mode == ListeningMode::VoiceprintSmart && voiceprint.is_none());
-    let kws = if need_kws && kws_dir.join("tokens.txt").is_file() {
+        || (cfg.listening.mode == ListeningMode::VoiceprintSmart && !has_voiceprint);
+    if need_kws && kws_dir.join("tokens.txt").is_file() {
         match Zipformer2Kws::load(&kws_dir, &cfg.listening.wake_keywords) {
             Ok(engine) => Some(engine),
             Err(e) => {
@@ -594,16 +671,15 @@ async fn init_voice_pipeline(
         }
     } else {
         None
-    };
+    }
+}
 
-    let ddsd = Arc::new(DdsdGate::new(
-        cfg.listening.ddsd.clone(),
-        resolve_secret("OPENROUTER_API_KEY", None, secrets),
-        None,
-    ));
-
-    let (backend, _session_label) = build_conversation_backend(cfg, secrets, None, verbose).await?;
-
+async fn build_live_stt_and_tts(
+    cfg: &AppConfig,
+    assets: &AssetPaths,
+    secrets: &HashMap<String, String>,
+    ort_actual_device: &str,
+) -> Result<(LiveStt, LiveTts)> {
     let t3_token = cfg
         .backends
         .iter()
@@ -631,7 +707,7 @@ async fn init_voice_pipeline(
         LiveStt::Local(load_local_stt(
             &cfg.speech.stt.provider,
             &assets.models_dir,
-            ort_dev.actual.clone(),
+            ort_actual_device.to_string(),
             cfg.speech.stt.language.as_deref(),
         )?)
     } else {
@@ -678,6 +754,47 @@ async fn init_voice_pipeline(
         ))
     };
 
+    Ok((stt, tts))
+}
+
+async fn init_voice_pipeline(
+    cfg: &AppConfig,
+    assets: &AssetPaths,
+    secrets: &HashMap<String, String>,
+    verbose: bool,
+) -> Result<(VoicePipelineDeps, Arc<dyn ConversationBackend>, String)> {
+    let ort_lib = assets.lib_dir.join(ort_dylib_filename());
+    let ort_dev = init_ort(&ort_lib, cfg.requested_device())
+        .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
+    let vad = load_vad_with_optional_denoiser(cfg, assets)?;
+    let turn = SmartTurnDetector::load(
+        &assets.models_dir.join("smart-turn-v3.2-cpu.onnx"),
+        cfg.speech.turn.probe_ms,
+        cfg.speech.turn.fast_commit_ms,
+        cfg.speech.turn.walking_hold_ms,
+    )?;
+
+    let (speaker_verifier, voiceprint, voiceprint_path) =
+        load_speaker_verifier_and_voiceprint(cfg, assets).await?;
+
+    let bc_path = assets.models_dir.join("backchannel-fp32.onnx");
+    let backchannel = if cfg.listening.backchannel.enabled && bc_path.is_file() {
+        Some(BackchannelDetector::load(&bc_path)?)
+    } else {
+        None
+    };
+
+    let kws = load_optional_kws(cfg, assets, voiceprint.is_some());
+
+    let ddsd = Arc::new(DdsdGate::new(
+        cfg.listening.ddsd.clone(),
+        resolve_secret("OPENROUTER_API_KEY", None, secrets),
+        None,
+    ));
+
+    let (backend, _session_label) = build_conversation_backend(cfg, secrets, None, verbose).await?;
+    let (stt, tts) = build_live_stt_and_tts(cfg, assets, secrets, &ort_dev.actual).await?;
+
     let deps = VoicePipelineDeps {
         backend: backend.clone(),
         vad,
@@ -702,6 +819,194 @@ async fn init_voice_pipeline(
     Ok((deps, backend, ort_dev.actual))
 }
 
+struct InitialPipelineChannels {
+    in_rx: mpsc::UnboundedReceiver<IngressAudio>,
+    call_started_rx: mpsc::UnboundedReceiver<()>,
+}
+
+struct PipelineSupervisor {
+    shutdown: CancellationToken,
+    turn_tx: mpsc::UnboundedSender<OutboundTurn>,
+    ui_event_tx: broadcast::Sender<PipelineUiEvent>,
+    boot_lock: Mutex<()>,
+    initial_channels: Mutex<Option<InitialPipelineChannels>>,
+    active_handle: Arc<RwLock<Option<ActivePipelineHandle>>>,
+    last_client_ns_active: Arc<std::sync::Mutex<Option<bool>>>,
+    pipeline_task: Mutex<Option<JoinHandle<()>>>,
+    verbose: bool,
+}
+
+impl PipelineSupervisor {
+    fn new(
+        shutdown: CancellationToken,
+        in_rx: mpsc::UnboundedReceiver<IngressAudio>,
+        call_started_rx: mpsc::UnboundedReceiver<()>,
+        turn_tx: mpsc::UnboundedSender<OutboundTurn>,
+        ui_event_tx: broadcast::Sender<PipelineUiEvent>,
+        verbose: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            shutdown,
+            turn_tx,
+            ui_event_tx,
+            boot_lock: Mutex::new(()),
+            initial_channels: Mutex::new(Some(InitialPipelineChannels {
+                in_rx,
+                call_started_rx,
+            })),
+            active_handle: Arc::new(RwLock::new(None)),
+            last_client_ns_active: Arc::new(std::sync::Mutex::new(None)),
+            pipeline_task: Mutex::new(None),
+            verbose,
+        })
+    }
+
+    async fn boot_pipeline(
+        &self,
+        cfg: &AppConfig,
+        secrets: &HashMap<String, String>,
+        assets: &AssetPaths,
+    ) -> Result<ActivePipelineHandle> {
+        let _boot_guard = self.boot_lock.lock().await;
+        if let Some(existing) = self.active_handle.read().await.clone() {
+            return Ok(existing);
+        }
+
+        let (deps, backend, _ort_actual) =
+            init_voice_pipeline(cfg, assets, secrets, self.verbose).await?;
+        if self.shutdown.is_cancelled() {
+            let _ = backend.disconnect().await;
+            anyhow::bail!("Daemon shutting down before voice pipeline boot completed");
+        }
+
+        let initial = self.initial_channels.lock().await.take().ok_or_else(|| {
+            anyhow::anyhow!("Voice pipeline channels were already consumed by an active pipeline")
+        })?;
+
+        let (pipe_ctrl_tx, pipe_ctrl_rx) = mpsc::unbounded_channel::<PipelineControl>();
+        let mut active_guard = self.active_handle.write().await;
+        if let Some(ns_active) = *self.last_client_ns_active.lock().unwrap() {
+            let _ = pipe_ctrl_tx.send(PipelineControl::SetClientNsActive(ns_active));
+        }
+
+        let task = tokio::spawn(run_voice_pipeline_with_events(
+            deps,
+            self.shutdown.clone(),
+            initial.in_rx,
+            initial.call_started_rx,
+            pipe_ctrl_rx,
+            self.turn_tx.clone(),
+            Some(self.ui_event_tx.clone()),
+        ));
+
+        let handle = ActivePipelineHandle {
+            control_tx: pipe_ctrl_tx,
+            backend,
+        };
+        *active_guard = Some(handle.clone());
+        drop(active_guard);
+        *self.pipeline_task.lock().await = Some(task);
+        Ok(handle)
+    }
+
+    async fn shutdown(&self) {
+        let task = self.pipeline_task.lock().await.take();
+        if let Some(handle) = task {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let active = self.active_handle.write().await.take();
+        if let Some(handle) = active {
+            let _ = handle.backend.disconnect().await;
+        }
+    }
+}
+
+#[async_trait]
+impl PipelineStarter for PipelineSupervisor {
+    async fn start_or_reload_speech(
+        &self,
+        cfg: &AppConfig,
+        secrets: &HashMap<String, String>,
+        assets: &AssetPaths,
+        current: Option<&ActivePipelineHandle>,
+    ) -> Result<Option<ActivePipelineHandle>> {
+        let Some(handle) = current else {
+            let booted = self.boot_pipeline(cfg, secrets, assets).await?;
+            return Ok(Some(booted));
+        };
+
+        let ort_lib = assets.lib_dir.join(ort_dylib_filename());
+        let ort_dev = init_ort(&ort_lib, cfg.requested_device())
+            .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
+        let (new_stt, new_tts) =
+            build_live_stt_and_tts(cfg, assets, secrets, &ort_dev.actual).await?;
+        let (new_sv, new_vp, _) = load_speaker_verifier_and_voiceprint(cfg, assets).await?;
+        let new_kws = load_optional_kws(cfg, assets, new_vp.is_some());
+        let new_ddsd = Arc::new(DdsdGate::new(
+            cfg.listening.ddsd.clone(),
+            resolve_secret("OPENROUTER_API_KEY", None, secrets),
+            None,
+        ));
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .control_tx
+            .send(PipelineControl::ReloadSpeech {
+                stt: Arc::new(Mutex::new(new_stt)),
+                tts: Arc::new(new_tts),
+                ddsd: new_ddsd,
+                kws: new_kws,
+                speaker_verifier: new_sv,
+                voiceprint: new_vp,
+                listening: cfg.listening.clone(),
+                ack_policy: cfg.ack_policy,
+                hotwords_enabled: cfg.speech.stt.hotwords_enabled.unwrap_or(true),
+                reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("Voice pipeline control channel closed"))?;
+        reply_rx
+            .await
+            .context("Voice pipeline dropped ReloadSpeech reply")??;
+        Ok(Some(handle.clone()))
+    }
+
+    async fn start_or_reload_backend(
+        &self,
+        cfg: &AppConfig,
+        secrets: &HashMap<String, String>,
+        assets: &AssetPaths,
+        current: Option<&ActivePipelineHandle>,
+    ) -> Result<Option<ActivePipelineHandle>> {
+        let Some(handle) = current else {
+            let booted = self.boot_pipeline(cfg, secrets, assets).await?;
+            return Ok(Some(booted));
+        };
+
+        let (new_backend, _session_label) =
+            build_conversation_backend(cfg, secrets, None, self.verbose).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .control_tx
+            .send(PipelineControl::ReloadBackend {
+                backend: new_backend.clone(),
+                approval_policy: cfg.approval_policy,
+                reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("Voice pipeline control channel closed"))?;
+        reply_rx
+            .await
+            .context("Voice pipeline dropped ReloadBackend reply")??;
+
+        let updated = ActivePipelineHandle {
+            control_tx: handle.control_tx.clone(),
+            backend: new_backend,
+        };
+        *self.active_handle.write().await = Some(updated.clone());
+        Ok(Some(updated))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_start(
     config: Option<&Path>,
@@ -714,35 +1019,418 @@ async fn run_start(
     approval_policy: Option<&str>,
     ack_policy: Option<&str>,
     listening_mode: Option<&str>,
-    _assets: &AssetPaths,
-    _verbose: bool,
+    assets: &AssetPaths,
+    verbose: bool,
+    force_pair_mode: bool,
 ) -> Result<()> {
-    let mut cfg = AppConfig::load(
-        config,
-        CliOverrides {
-            harness,
-            workspace,
-            model,
-            thread_id,
-            project,
-            approval_policy,
-            ack_policy,
-            listening_mode,
-            ..Default::default()
-        },
-    )?;
+    let overrides = CliOverrides {
+        harness,
+        workspace,
+        model,
+        thread_id,
+        project,
+        approval_policy,
+        ack_policy,
+        listening_mode,
+        ..Default::default()
+    };
+
+    let default_cfg_path = default_config_path();
+    let (config_path, mut cfg) = if let Some(explicit) = config {
+        let path = expand_tilde(explicit);
+        let loaded = AppConfig::load(Some(&path), overrides)?;
+        (path, loaded)
+    } else if default_cfg_path.is_file() {
+        let loaded = AppConfig::load(Some(&default_cfg_path), overrides)?;
+        (default_cfg_path, loaded)
+    } else {
+        let mut bootstrapped = AppConfig::load(None, overrides)?;
+        bootstrapped.transport.mode = "app".to_string();
+        if bootstrapped.coordinator.workspace_dir.is_none() {
+            bootstrapped.coordinator.workspace_dir = std::env::current_dir().ok();
+        }
+        (default_cfg_path, bootstrapped)
+    };
+
     if let Some(t) = transport_override {
         cfg.transport.mode = t.to_string();
     }
+
     match cfg.transport.mode.as_str() {
-        "app" => {
-            bail!("PACE app transport not wired yet");
-        }
+        "app" => {}
         "sim" => {
             bail!("Use `pace sim --sim-port <port>` to drive the simulator suite.");
         }
         other => bail!("Unsupported transport mode '{other}'"),
     }
+
+    let secrets_path = cfg
+        .secrets_file
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(|| {
+            if config.is_some() {
+                config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join("secrets.json"))
+                    .unwrap_or_else(default_secrets_path)
+            } else {
+                default_secrets_path()
+            }
+        });
+    let stored_secrets = if secrets_path.is_file() {
+        load_secrets_map(&secrets_path)?
+    } else {
+        HashMap::new()
+    };
+
+    let devices_path = cfg
+        .app
+        .devices_file
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(default_devices_path);
+    let identity_path = cfg
+        .app
+        .identity_file
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(default_identity_path);
+    let data_dir = assets
+        .models_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_data_dir);
+
+    let identity = HostIdentity::load_or_create(&identity_path)?;
+    let host_endpoint_id = identity.endpoint_id().to_string();
+    let registry = DeviceRegistry::load(&devices_path)?;
+    let paired_count = registry.active_devices().len();
+
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<IngressAudio>();
+    let (turn_tx, turn_rx) = mpsc::unbounded_channel::<OutboundTurn>();
+    let (call_started_tx, call_started_rx) = mpsc::unbounded_channel::<()>();
+    let (app_ctrl_tx, mut app_ctrl_rx) = mpsc::unbounded_channel::<PipelineControl>();
+    let (ui_event_tx, _) = broadcast::channel::<PipelineUiEvent>(128);
+    let shutdown = CancellationToken::new();
+
+    let supervisor = PipelineSupervisor::new(
+        shutdown.clone(),
+        in_rx,
+        call_started_rx,
+        turn_tx,
+        ui_event_tx.clone(),
+        verbose,
+    );
+
+    // ControlPlane and the Iroh endpoint start before ONNX model loading so QR pairing is immediate.
+    let control_plane = ControlPlane::new(ControlPlaneInit {
+        host_name: identity.host_name.clone(),
+        host_endpoint_id: host_endpoint_id.clone(),
+        config_path,
+        secrets_path,
+        devices_path: devices_path.clone(),
+        data_dir: data_dir.clone(),
+        cfg: cfg.clone(),
+        secrets: stored_secrets.clone(),
+        assets_paths: assets.clone(),
+        pipeline_handle: None,
+        pipeline_starter: supervisor.clone(),
+        validation_base_urls: HashMap::new(),
+    });
+
+    let mut ui_rx = ui_event_tx.subscribe();
+    let ui_cp = control_plane.clone();
+    let ui_shutdown = shutdown.clone();
+    let ui_forward_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = ui_shutdown.cancelled() => break,
+                res = ui_rx.recv() => {
+                    match res {
+                        Ok(ev) => ui_cp.emit_pipeline_event(ev),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    // Proxy transport-level PipelineControl messages (e.g. SetClientNsActive) into whichever
+    // pipeline handle is currently active, even if the pipeline boots later out of setup_pending.
+    let proxy_handle = supervisor.active_handle.clone();
+    let proxy_last_ns = supervisor.last_client_ns_active.clone();
+    let proxy_shutdown = shutdown.clone();
+    let ctrl_proxy_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = proxy_shutdown.cancelled() => break,
+                maybe_cmd = app_ctrl_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break };
+                    if let PipelineControl::SetClientNsActive(active) = cmd {
+                        *proxy_last_ns.lock().unwrap() = Some(active);
+                    }
+                    if let Some(active) = proxy_handle.read().await.as_ref() {
+                        let _ = active.control_tx.send(cmd);
+                    }
+                }
+            }
+        }
+    });
+
+    let sig_shutdown = shutdown.clone();
+    let sig_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        sig_shutdown.cancel();
+    });
+
+    eprintln!(
+        "[pace] host='{}' endpoint={} paired_devices={} pair_mode={}",
+        identity.host_name,
+        host_endpoint_id,
+        paired_count,
+        force_pair_mode || paired_count == 0
+    );
+
+    let server_cfg = IrohAppServerConfig {
+        identity,
+        devices_path,
+        relay_url: cfg.app.relay_url.clone(),
+        force_pair_mode,
+        loopback_only: false,
+        print_qr: true,
+    };
+    let channels = IrohAppSessionChannels {
+        in_tx,
+        turn_rx,
+        call_started_tx,
+        control_tx: app_ctrl_tx,
+    };
+
+    let daemon_start_res = spawn_iroh_app_daemon(
+        server_cfg,
+        control_plane.clone(),
+        channels,
+        shutdown.clone(),
+        verbose,
+    )
+    .await;
+
+    let daemon_res = match daemon_start_res {
+        Ok(started) => {
+            let missing_assets = missing_assets_for_config(&cfg, &data_dir);
+            let boot_task = if missing_assets.is_empty() {
+                let boot_sup = supervisor.clone();
+                let boot_cp = control_plane.clone();
+                let boot_cfg = cfg.clone();
+                let boot_secrets = stored_secrets.clone();
+                let boot_assets = assets.clone();
+                let boot_shutdown = shutdown.clone();
+                Some(tokio::spawn(async move {
+                    match boot_sup
+                        .boot_pipeline(&boot_cfg, &boot_secrets, &boot_assets)
+                        .await
+                    {
+                        Ok(handle) => {
+                            if !boot_shutdown.is_cancelled() {
+                                boot_cp.set_pipeline_handle(handle).await;
+                                eprintln!(
+                                    "[pace] voice pipeline ready (speech={}, harness={})",
+                                    boot_cfg.effective_speech_mode(),
+                                    boot_cfg.coordinator.harness
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if !boot_shutdown.is_cancelled() {
+                                eprintln!(
+                                    "[pace] voice pipeline deferred (setup_pending): {e}; pair the PACE Android app to finish setup"
+                                );
+                            }
+                        }
+                    }
+                }))
+            } else {
+                eprintln!(
+                    "[pace] missing {} runtime asset(s); starting in setup_pending mode (pair the PACE Android app to download & configure)",
+                    missing_assets.len()
+                );
+                None
+            };
+
+            let res = match started.join_handle.await {
+                Ok(inner) => inner,
+                Err(e) if e.is_cancelled() => Ok(()),
+                Err(e) => Err(anyhow::anyhow!("Iroh app daemon task panicked: {e}")),
+            };
+            if let Some(bt) = boot_task {
+                bt.abort();
+                let _ = bt.await;
+            }
+            res
+        }
+        Err(e) => Err(e),
+    };
+
+    shutdown.cancel();
+    sig_task.abort();
+    ui_forward_task.abort();
+    ctrl_proxy_task.abort();
+    let _ = sig_task.await;
+    let _ = ui_forward_task.await;
+    let _ = ctrl_proxy_task.await;
+    supervisor.shutdown().await;
+
+    daemon_res
+}
+
+fn run_devices(action: DevicesAction, config: Option<&Path>) -> Result<()> {
+    let devices_path = if let Some(p) = config {
+        let cfg = AppConfig::load(Some(&expand_tilde(p)), CliOverrides::default())?;
+        cfg.app
+            .devices_file
+            .as_deref()
+            .map(expand_tilde)
+            .unwrap_or_else(default_devices_path)
+    } else {
+        let default_cfg = default_config_path();
+        if default_cfg.is_file() {
+            AppConfig::load(Some(&default_cfg), CliOverrides::default())
+                .ok()
+                .and_then(|cfg| cfg.app.devices_file)
+                .map(|p| expand_tilde(&p))
+                .unwrap_or_else(default_devices_path)
+        } else {
+            default_devices_path()
+        }
+    };
+    let mut reg = DeviceRegistry::load(&devices_path)?;
+
+    match action {
+        DevicesAction::List { json } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "devices_path": devices_path,
+                        "active_count": reg.active_devices().len(),
+                        "devices": reg.devices,
+                    }))?
+                );
+            } else if reg.devices.is_empty() {
+                println!("No paired devices ({})", devices_path.display());
+            } else {
+                println!(
+                    "{:<22} {:<24} {:<10} {:<10} {:<12} {:<12}",
+                    "DEVICE_ID", "NAME", "PLATFORM", "STATUS", "PAIRED_AT", "LAST_SEEN"
+                );
+                for dev in &reg.devices {
+                    let status = if dev.revoked_at_unix.is_some() {
+                        "revoked"
+                    } else {
+                        "active"
+                    };
+                    println!(
+                        "{:<22} {:<24} {:<10} {:<10} {:<12} {:<12}",
+                        dev.device_id,
+                        dev.name,
+                        dev.platform,
+                        status,
+                        dev.paired_at_unix,
+                        dev.last_seen_unix
+                    );
+                }
+            }
+            Ok(())
+        }
+        DevicesAction::Revoke { device_id } => {
+            if !reg.revoke(&device_id) {
+                bail!(
+                    "Device '{device_id}' not found or already revoked in {}",
+                    devices_path.display()
+                );
+            }
+            reg.save_0600(&devices_path)?;
+            println!("Revoked device {device_id}");
+            Ok(())
+        }
+        DevicesAction::RevokeAll => {
+            let count = reg.revoke_all();
+            if count > 0 || devices_path.exists() {
+                reg.save_0600(&devices_path)?;
+            }
+            println!("Revoked {count} device(s)");
+            Ok(())
+        }
+    }
+}
+
+async fn run_app_selftest(as_json: bool) -> Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pace-app-selftest-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&temp_dir)
+        .with_context(|| format!("Failed to create temp dir {}", temp_dir.display()))?;
+    let devices_path = temp_dir.join("devices.json");
+    let cp = ControlPlane::for_selftest(
+        &temp_dir,
+        "pace-selftest".to_string(),
+        "selftest-endpoint".to_string(),
+    );
+    let res = run_app_selftest_with_dispatcher(cp, devices_path).await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let report = res?;
+
+    let all_ok = report.unauthorized_rejected
+        && report.qr_pairing_ok
+        && report.token_replay_rejected
+        && report.paired_reconnect_and_rpc_ok
+        && report.opus_datagram_roundtrip_ok
+        && report.revoked_device_rejected;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "PACE app-selftest: passed={all_ok} unauthorized_rejected={} qr_pairing_ok={} token_replay_rejected={} paired_reconnect_and_rpc_ok={} opus_datagram_roundtrip_ok={} revoked_device_rejected={} roundtrip_ms={:.2}",
+            report.unauthorized_rejected,
+            report.qr_pairing_ok,
+            report.token_replay_rejected,
+            report.paired_reconnect_and_rpc_ok,
+            report.opus_datagram_roundtrip_ok,
+            report.revoked_device_rejected,
+            report.roundtrip_ms
+        );
+    }
+
+    if !all_ok {
+        bail!("PACE app-selftest failed: one or more transport checks returned false");
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -750,7 +1438,24 @@ async fn main() -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
-    match cli.command {
+    let command = cli.command.unwrap_or(Commands::Start {
+        config: None,
+        transport: None,
+        harness: None,
+        workspace: None,
+        model: None,
+        thread_id: None,
+        project: None,
+        approval_policy: None,
+        ack_policy: None,
+        listening_mode: None,
+        assets_dir: None,
+        models_dir: None,
+        bin_dir: None,
+        lib_dir: None,
+        verbose: false,
+    });
+    match command {
         Commands::Setup {
             non_interactive,
             transport,
@@ -867,9 +1572,45 @@ async fn main() -> Result<()> {
                 listening_mode.as_deref(),
                 &assets,
                 verbose,
+                false,
             )
             .await
         }
+        Commands::Pair {
+            config,
+            assets_dir,
+            models_dir,
+            bin_dir,
+            lib_dir,
+            verbose,
+        } => {
+            let assets = AssetPaths::resolve(
+                assets_dir.as_deref(),
+                models_dir.as_deref(),
+                bin_dir.as_deref(),
+                lib_dir.as_deref(),
+                None,
+                None,
+            );
+            run_start(
+                config.as_deref(),
+                Some("app"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &assets,
+                verbose,
+                true,
+            )
+            .await
+        }
+        Commands::Devices { action, config } => run_devices(action, config.as_deref()),
+        Commands::AppSelftest { json } => run_app_selftest(json).await,
         Commands::Repl {
             config,
             sim_port,

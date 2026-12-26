@@ -54,6 +54,10 @@ jobs:
         run: cargo test --locked
       - name: Package crate (no-verify)
         run: cargo package --locked --no-verify
+      - name: Build release
+        run: cargo build --locked --release
+      - name: Run app transport selftest
+        run: ./target/release/pace app-selftest
       - name: Check for hardcoded personal paths
         shell: bash
         run: |
@@ -97,6 +101,7 @@ jobs:
           BIN="target/${{ matrix.target }}/release/pace"
           "$BIN" --version
           "$BIN" doctor --json >/dev/null
+          "$BIN" app-selftest >/dev/null
       - name: Verify macOS ad-hoc signature
         if: runner.os == 'macOS'
         run: codesign --verify --verbose "target/${{ matrix.target }}/release/pace"

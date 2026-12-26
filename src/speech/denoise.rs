@@ -17,18 +17,13 @@ pub const GTCRN_HOP: usize = 256;
 pub const GTCRN_N_BINS: usize = 257;
 
 const CONV_CACHE_SHAPE: [usize; 5] = [2, 1, 16, 16, 33];
-#[allow(dead_code)]
 const CONV_CACHE_LEN: usize = 2 * 16 * 16 * 33;
 const TRA_CACHE_SHAPE: [usize; 5] = [2, 3, 1, 1, 16];
-#[allow(dead_code)]
 const TRA_CACHE_LEN: usize = 2 * 3 * 16;
 const INTER_CACHE_SHAPE: [usize; 4] = [2, 1, 33, 16];
-#[allow(dead_code)]
 const INTER_CACHE_LEN: usize = 2 * 33 * 16;
 
-#[allow(dead_code)]
 const EXPECTED_INPUTS: [&str; 4] = ["mix", "conv_cache", "tra_cache", "inter_cache"];
-#[allow(dead_code)]
 const EXPECTED_OUTPUTS: [&str; 4] = ["enh", "conv_cache_out", "tra_cache_out", "inter_cache_out"];
 
 /// Pure-Rust 512-point / 256-hop periodic sqrt-Hann STFT/ISTFT processor.
@@ -153,7 +148,6 @@ pub struct GtcrnDenoiser {
 }
 
 impl GtcrnDenoiser {
-    #[allow(dead_code)]
     pub fn load(model_path: &Path) -> Result<Self> {
         let session = load_session(model_path, 1)?;
         validate_gtcrn_io(&session, model_path)?;
@@ -253,7 +247,6 @@ impl GtcrnDenoiser {
     }
 }
 
-#[allow(dead_code)]
 fn validate_gtcrn_io(session: &Session, model_path: &Path) -> Result<()> {
     let input_names: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
     for expected in EXPECTED_INPUTS {

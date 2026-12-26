@@ -132,7 +132,6 @@ impl LiveTts {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", content = "data")]
 pub enum PipelineUiEvent {
@@ -186,7 +185,7 @@ fn emit_ui(tx: &Option<broadcast::Sender<PipelineUiEvent>>, ev: PipelineUiEvent)
     }
 }
 
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)]
 pub enum PipelineControl {
     SetMode(ListeningMode),
     OpenActiveWindow,
@@ -233,7 +232,6 @@ pub enum CompanionNotice {
     },
 }
 
-#[allow(dead_code)]
 pub struct OutboundTurn {
     pub sample_rate: u32,
     pub pipe_reader: PipeMediaSource,
@@ -242,6 +240,7 @@ pub struct OutboundTurn {
     pub cancel: CancellationToken,
     pub volume_rx: watch::Receiver<f32>,
     pub telemetry: Arc<PlaybackTelemetry>,
+    #[allow(dead_code)]
     pub companion_note_rx: tokio::sync::oneshot::Receiver<Option<CompanionNotice>>,
 }
 
@@ -1198,7 +1197,6 @@ pub async fn run_voice_pipeline(
 }
 
 /// Same as `run_voice_pipeline`, with an optional broadcast channel for structured `PipelineUiEvent`s.
-#[allow(dead_code)]
 pub async fn run_voice_pipeline_with_events(
     deps: VoicePipelineDeps,
     shutdown: CancellationToken,

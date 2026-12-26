@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::assets::{default_config_dir, write_bytes_0600};
 use crate::config::check_secret_file_mode;
 use anyhow::{Context, Result, bail};

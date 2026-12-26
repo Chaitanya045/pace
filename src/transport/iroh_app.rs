@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::pairing::{
     DevicePlatform, DeviceRegistry, HostIdentity, PairingManager, build_pairing_uri,
     parse_pairing_uri, render_terminal_qr,
@@ -318,6 +316,7 @@ impl DownlinkOpusEncoder {
     }
 
     /// Encodes a 20 ms (`480`-sample) 24 kHz mono PCM16 frame.
+    #[allow(dead_code)]
     pub fn encode_pcm16(&mut self, pcm16: &[i16]) -> Result<Vec<u8>> {
         if pcm16.len() != DOWNLINK_FRAME_SAMPLES_24K {
             bail!(
@@ -431,6 +430,7 @@ impl SilenceFeeder {
         self.exhausted = false;
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.last_live_at = None;
         self.last_emitted_at = None;
@@ -807,18 +807,6 @@ pub async fn spawn_iroh_app_daemon(
         pairing_uri,
         join_handle,
     })
-}
-
-/// Runs the Iroh app daemon until `shutdown` is cancelled.
-pub async fn serve_iroh_app_daemon(
-    cfg: IrohAppServerConfig,
-    dispatcher: Arc<dyn ControlDispatcher>,
-    channels: IrohAppSessionChannels,
-    shutdown: CancellationToken,
-    verbose: bool,
-) -> Result<()> {
-    let prepared = prepare_iroh_app_daemon(cfg, dispatcher, channels, verbose).await?;
-    run_prepared_daemon(prepared, shutdown).await
 }
 
 async fn send_error_and_close(

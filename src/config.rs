@@ -330,13 +330,10 @@ impl Default for TransportConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppTransportConfig {
     #[serde(default)]
-    #[allow(dead_code)]
     pub relay_url: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub identity_file: Option<PathBuf>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub devices_file: Option<PathBuf>,
 }
 
@@ -351,7 +348,6 @@ pub enum HostDenoiserMode {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AudioConfig {
     #[serde(default)]
-    #[allow(dead_code)]
     pub host_denoiser: HostDenoiserMode,
 }
 

@@ -427,7 +427,6 @@ impl SileroVad {
         Self::with_denoiser(model_path, None)
     }
 
-    #[allow(dead_code)]
     pub fn with_denoiser(model_path: &Path, denoiser: Option<GtcrnDenoiser>) -> Result<Self> {
         let session = load_session(model_path, 1)?;
         let mut vad = Self {
@@ -498,7 +497,6 @@ impl SileroVad {
 
     /// Toggles denoiser bypass cleanly, flushing delay/FIFO buffers and resetting denoiser
     /// caches on transition so Tap A and Tap B never misalign.
-    #[allow(dead_code)]
     pub fn set_denoiser_bypass(&mut self, bypass: bool) {
         if self.denoiser.is_none() {
             self.denoiser_bypass = bypass;

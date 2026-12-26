@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::assets::{
     AssetReadiness, AssetSpec, DownloadProgressEvent, ProgressCallback, asset_readiness_snapshot,
     download_verified_asset_with_progress, download_verified_kws_zh_en_with_progress,

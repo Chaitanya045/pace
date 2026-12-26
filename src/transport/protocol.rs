@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::pairing::DevicePlatform;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
