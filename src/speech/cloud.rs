@@ -1925,4 +1925,151 @@ mod tests {
 
         server.await.unwrap();
     }
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                for line in hdr_str.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        buf
+    }
+
+    #[tokio::test]
+    async fn groq_and_openai_normalize_bcp47_language_to_iso639() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let raw = read_http_request(&mut sock).await;
+                captured.push(String::from_utf8_lossy(&raw).into_owned());
+                let body = r#"{"text":"ok","duration":1.0}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let pcm = vec![120i16; 1600];
+        let cases = [
+            ("groq", Some("en-IN"), "sk-groq"),
+            ("groq", Some("multi"), "sk-groq"),
+            ("openai", Some("en-IN"), "sk-openai"),
+            ("openai", Some("auto"), "sk-openai"),
+        ];
+        for (provider, lang, key) in cases {
+            let client = CloudSttClient::new(
+                provider.to_string(),
+                None,
+                lang.map(str::to_string),
+                Some(format!("http://{addr}/v1")),
+                Some(key.to_string()),
+                None,
+            );
+            let tr = client.transcribe_detailed(&pcm, &[], None).await.unwrap();
+            assert_eq!(tr.text, "ok");
+        }
+
+        let captured = server.await.unwrap();
+        assert!(
+            captured[0].contains("name=\"language\"\r\n\r\nen\r\n"),
+            "Groq must normalize en-IN to ISO-639-1 'en', got:\n{}",
+            captured[0]
+        );
+        assert!(
+            !captured[0].contains("en-IN"),
+            "Groq request must not contain raw BCP-47 region tag 'en-IN'"
+        );
+        assert!(
+            !captured[1].contains("name=\"language\""),
+            "Groq must omit language for 'multi', got:\n{}",
+            captured[1]
+        );
+        assert!(
+            captured[2].contains("name=\"language\"\r\n\r\nen\r\n"),
+            "OpenAI must normalize en-IN to ISO-639-1 'en', got:\n{}",
+            captured[2]
+        );
+        assert!(
+            !captured[3].contains("name=\"language\""),
+            "OpenAI must omit language for 'auto', got:\n{}",
+            captured[3]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_stt_preserves_http_error_body_in_error() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let body = r#"{"error":{"message":"unsupported language: en-IN","code":"invalid_language"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let pcm = vec![120i16; 1600];
+        let client = CloudSttClient::new(
+            "groq".to_string(),
+            None,
+            Some("en".to_string()),
+            Some(format!("http://{addr}/v1")),
+            Some("sk-groq".to_string()),
+            None,
+        );
+        let err = client
+            .transcribe_detailed(&pcm, &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        server.await.unwrap();
+
+        assert!(err.contains("400"), "expected status 400 in error: {err}");
+        assert!(
+            err.contains("unsupported language: en-IN"),
+            "expected response body in error: {err}"
+        );
+    }
 }
