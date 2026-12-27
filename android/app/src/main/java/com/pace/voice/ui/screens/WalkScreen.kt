@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pace.voice.data.AssetDownloadState
 import com.pace.voice.data.AudioRoute
+import com.pace.voice.data.CallSessionState
 import com.pace.voice.data.NoticeBanner
 import com.pace.voice.data.PaceUiState
 import com.pace.voice.data.VoicePhase
@@ -70,7 +71,8 @@ fun WalkScreen(
     onToggleMute: () -> Unit,
     onPrimaryAction: () -> Unit,
     onOpenModels: () -> Unit,
-    onReconnect: () -> Unit,
+    onJoinCall: () -> Unit,
+    onLeaveCall: () -> Unit,
     onPairAgain: () -> Unit,
     onCancelAssetDownload: () -> Unit,
     onOpenSetup: () -> Unit,
@@ -80,10 +82,12 @@ fun WalkScreen(
 ) {
     val haptics = rememberPaceHaptics()
 
-    val isMeterActive = state.voicePhase == VoicePhase.LISTENING ||
-        state.voicePhase == VoicePhase.ACTIVE ||
-        state.voicePhase == VoicePhase.SPEAKING ||
-        state.voicePhase == VoicePhase.ENROLLING
+    val isMeterActive = state.isCallActive && (
+        state.voicePhase == VoicePhase.LISTENING ||
+            state.voicePhase == VoicePhase.ACTIVE ||
+            state.voicePhase == VoicePhase.SPEAKING ||
+            state.voicePhase == VoicePhase.ENROLLING
+        )
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.turns.size) {
@@ -106,10 +110,14 @@ fun WalkScreen(
             workspaceName = state.shortWorkspaceName,
             audioRoute = state.audioRoute,
             statusDotColor = resolveStatusDotColor(state),
+            onOpenModels = {
+                haptics.sheetDetent()
+                onOpenModels()
+            },
         )
 
         WalkStatusHeadlineRow(
-            headline = resolveVoicePhaseHeadline(state.voicePhase),
+            headline = resolveHeadline(state),
             dbReadout = if (isMeterActive) {
                 "${state.acousticTape.currentDb.roundToInt()} dB"
             } else {
@@ -126,7 +134,6 @@ fun WalkScreen(
 
         WalkConditionalBanner(
             state = state,
-            onReconnect = onReconnect,
             onPairAgain = onPairAgain,
             onCancelAssetDownload = onCancelAssetDownload,
             onOpenSetup = onOpenSetup,
@@ -138,6 +145,11 @@ fun WalkScreen(
             turns = state.turns,
             activeModelSlug = state.activeModelSlug,
             nowMs = nowMs,
+            emptyMessage = if (state.callSession == CallSessionState.IDLE) {
+                "Tap Join to start a call"
+            } else {
+                "Ready when you are"
+            },
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
@@ -159,9 +171,13 @@ fun WalkScreen(
                 }
                 onPrimaryAction()
             },
-            onOpenModels = {
-                haptics.sheetDetent()
-                onOpenModels()
+            onJoinCall = {
+                haptics.confirm()
+                onJoinCall()
+            },
+            onLeaveCall = {
+                haptics.bargeInStop()
+                onLeaveCall()
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -175,6 +191,7 @@ private fun WalkTopBar(
     workspaceName: String,
     audioRoute: AudioRoute,
     statusDotColor: Color,
+    onOpenModels: () -> Unit,
 ) {
     val routeIcon = when (audioRoute) {
         AudioRoute.BUDS -> PaceIcons.Headphones
@@ -232,6 +249,29 @@ private fun WalkTopBar(
                 color = statusDotColor,
                 size = 8.dp,
             )
+
+            Spacer(modifier = Modifier.width(PaceSpacing.Xxs))
+
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(PaceRadius.Control))
+                    .semantics { contentDescription = "Models & audio" }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        role = Role.Button,
+                        onClick = onOpenModels,
+                    ),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Icon(
+                    imageVector = PaceIcons.Sliders,
+                    contentDescription = null,
+                    tint = PaceColors.InkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }
@@ -277,7 +317,6 @@ private fun WalkStatusHeadlineRow(
 @Composable
 private fun WalkConditionalBanner(
     state: PaceUiState,
-    onReconnect: () -> Unit,
     onPairAgain: () -> Unit,
     onCancelAssetDownload: () -> Unit,
     onOpenSetup: () -> Unit,
@@ -295,15 +334,6 @@ private fun WalkConditionalBanner(
             borderColor = PaceColors.Negative.copy(alpha = 0.45f),
             messageColor = PaceColors.Negative,
             onAction = onPairAgain,
-            modifier = bannerModifier,
-        )
-
-        state.voicePhase == VoicePhase.DISCONNECTED && state.pairedHost != null -> ActionInlineBanner(
-            message = "Disconnected from ${state.hostName.ifBlank { "host" }}",
-            actionLabel = "Reconnect",
-            borderColor = PaceColors.Hairline,
-            messageColor = PaceColors.InkSecondary,
-            onAction = onReconnect,
             modifier = bannerModifier,
         )
 
@@ -565,13 +595,17 @@ private fun WalkThumbDock(
     state: PaceUiState,
     onToggleMute: () -> Unit,
     onPrimaryAction: () -> Unit,
-    onOpenModels: () -> Unit,
+    onJoinCall: () -> Unit,
+    onLeaveCall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val dockShape = RoundedCornerShape(PaceRadius.Dock)
     val buttonShape = RoundedCornerShape(PaceRadius.Control)
     val isMuted = state.muted || state.voicePhase == VoicePhase.MUTED
-    val controlsActive = state.isConnected && !state.isRevoked && state.voicePhase != VoicePhase.SETUP_NEEDED
+    val controlsActive = state.isCallActive &&
+        state.isConnected &&
+        !state.isRevoked &&
+        state.voicePhase != VoicePhase.SETUP_NEEDED
 
     val (primaryIcon, primaryLabel) = when (state.voicePhase) {
         VoicePhase.SPEAKING -> PaceIcons.Square to "Stop"
@@ -588,86 +622,157 @@ private fun WalkThumbDock(
         horizontalArrangement = Arrangement.spacedBy(PaceSpacing.Xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PressScaleButton(
-            onClick = onToggleMute,
-            enabled = controlsActive,
-            containerColor = PaceColors.Raised,
-            contentColor = PaceColors.Ink,
-            borderColor = if (isMuted) PaceColors.Accent.copy(alpha = 0.45f) else PaceColors.Hairline,
-            shape = buttonShape,
-            minHeight = 48.dp,
-            contentPadding = PaddingValues(horizontal = PaceSpacing.Xs),
-            modifier = Modifier.weight(1f),
-        ) {
-            Icon(
-                imageVector = PaceIcons.MicOff,
-                contentDescription = null,
-                tint = if (isMuted) PaceColors.Accent else PaceColors.Ink,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(PaceSpacing.Xxs))
-            Text(
-                text = if (isMuted) "Unmute" else "Mute",
-                style = PaceTypography.label,
-                color = PaceColors.Ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        when (state.callSession) {
+            CallSessionState.IDLE -> {
+                PressScaleButton(
+                    onClick = onJoinCall,
+                    enabled = !state.isRevoked && state.pairedHost != null,
+                    containerColor = PaceColors.Ink,
+                    contentColor = PaceColors.CtaInk,
+                    borderColor = null,
+                    shape = buttonShape,
+                    minHeight = 48.dp,
+                    contentPadding = PaddingValues(horizontal = PaceSpacing.Sm),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = PaceIcons.Phone,
+                        contentDescription = null,
+                        tint = PaceColors.CtaInk,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(PaceSpacing.Xs))
+                    Text(
+                        text = "Join",
+                        style = PaceTypography.label,
+                        color = PaceColors.CtaInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
 
-        PressScaleButton(
-            onClick = onPrimaryAction,
-            enabled = controlsActive,
-            containerColor = PaceColors.Ink,
-            contentColor = PaceColors.CtaInk,
-            borderColor = null,
-            shape = buttonShape,
-            minHeight = 48.dp,
-            contentPadding = PaddingValues(horizontal = PaceSpacing.Xs),
-            modifier = Modifier.weight(1.1f),
-        ) {
-            Icon(
-                imageVector = primaryIcon,
-                contentDescription = null,
-                tint = PaceColors.CtaInk,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(PaceSpacing.Xxs))
-            Text(
-                text = primaryLabel,
-                style = PaceTypography.label,
-                color = PaceColors.CtaInk,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+            CallSessionState.JOINING,
+            CallSessionState.RECONNECTING,
+            -> {
+                PressScaleButton(
+                    onClick = onLeaveCall,
+                    containerColor = PaceColors.Deep,
+                    contentColor = PaceColors.Negative,
+                    borderColor = PaceColors.Negative.copy(alpha = 0.45f),
+                    shape = buttonShape,
+                    minHeight = 48.dp,
+                    contentPadding = PaddingValues(horizontal = PaceSpacing.Sm),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = PaceIcons.PhoneOff,
+                        contentDescription = null,
+                        tint = PaceColors.Negative,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(PaceSpacing.Xs))
+                    Text(
+                        text = "Leave",
+                        style = PaceTypography.label,
+                        color = PaceColors.Negative,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
 
-        PressScaleButton(
-            onClick = onOpenModels,
-            containerColor = PaceColors.Raised,
-            contentColor = PaceColors.Ink,
-            borderColor = PaceColors.Hairline,
-            shape = buttonShape,
-            minHeight = 48.dp,
-            contentPadding = PaddingValues(horizontal = PaceSpacing.Xs),
-            modifier = Modifier.weight(1f),
-        ) {
-            Icon(
-                imageVector = PaceIcons.Sliders,
-                contentDescription = null,
-                tint = PaceColors.Ink,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(PaceSpacing.Xxs))
-            Text(
-                text = "Models",
-                style = PaceTypography.label,
-                color = PaceColors.Ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            CallSessionState.ACTIVE -> {
+                PressScaleButton(
+                    onClick = onToggleMute,
+                    enabled = controlsActive,
+                    containerColor = PaceColors.Raised,
+                    contentColor = PaceColors.Ink,
+                    borderColor = if (isMuted) PaceColors.Accent.copy(alpha = 0.45f) else PaceColors.Hairline,
+                    shape = buttonShape,
+                    minHeight = 48.dp,
+                    contentPadding = PaddingValues(horizontal = PaceSpacing.Xs),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = PaceIcons.MicOff,
+                        contentDescription = null,
+                        tint = if (isMuted) PaceColors.Accent else PaceColors.Ink,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(PaceSpacing.Xxs))
+                    Text(
+                        text = if (isMuted) "Unmute" else "Mute",
+                        style = PaceTypography.label,
+                        color = PaceColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                PressScaleButton(
+                    onClick = onPrimaryAction,
+                    enabled = controlsActive,
+                    containerColor = PaceColors.Ink,
+                    contentColor = PaceColors.CtaInk,
+                    borderColor = null,
+                    shape = buttonShape,
+                    minHeight = 48.dp,
+                    contentPadding = PaddingValues(horizontal = PaceSpacing.Xs),
+                    modifier = Modifier.weight(1.1f),
+                ) {
+                    Icon(
+                        imageVector = primaryIcon,
+                        contentDescription = null,
+                        tint = PaceColors.CtaInk,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(PaceSpacing.Xxs))
+                    Text(
+                        text = primaryLabel,
+                        style = PaceTypography.label,
+                        color = PaceColors.CtaInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                PressScaleButton(
+                    onClick = onLeaveCall,
+                    containerColor = PaceColors.Deep,
+                    contentColor = PaceColors.Negative,
+                    borderColor = PaceColors.Negative.copy(alpha = 0.45f),
+                    shape = buttonShape,
+                    minHeight = 48.dp,
+                    contentPadding = PaddingValues(horizontal = PaceSpacing.Xs),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = PaceIcons.PhoneOff,
+                        contentDescription = null,
+                        tint = PaceColors.Negative,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(PaceSpacing.Xxs))
+                    Text(
+                        text = "Leave",
+                        style = PaceTypography.label,
+                        color = PaceColors.Negative,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
+}
+
+private fun resolveHeadline(state: PaceUiState): String = when {
+    state.isRevoked -> "Access revoked"
+    state.callSession == CallSessionState.IDLE -> "Ready"
+    state.callSession == CallSessionState.JOINING -> "Joining"
+    state.callSession == CallSessionState.RECONNECTING -> "Reconnecting"
+    else -> resolveVoicePhaseHeadline(state.voicePhase)
 }
 
 private fun resolveVoicePhaseHeadline(phase: VoicePhase): String = when (phase) {
@@ -687,13 +792,14 @@ private fun resolveVoicePhaseHeadline(phase: VoicePhase): String = when (phase) 
 
 private fun resolveStatusDotColor(state: PaceUiState): Color = when {
     state.isRevoked -> PaceColors.Negative
-    state.isConnected && (
+    state.callSession == CallSessionState.ACTIVE && (
         state.voicePhase == VoicePhase.LISTENING ||
             state.voicePhase == VoicePhase.ACTIVE ||
             state.voicePhase == VoicePhase.SPEAKING
         ) -> PaceColors.Positive
-    state.voicePhase == VoicePhase.ENROLLING ||
-        state.voicePhase == VoicePhase.CONNECTING ||
+    state.callSession == CallSessionState.JOINING ||
+        state.callSession == CallSessionState.RECONNECTING ||
+        state.voicePhase == VoicePhase.ENROLLING ||
         state.voicePhase == VoicePhase.THINKING -> PaceColors.Accent
     else -> PaceColors.InkMuted
 }

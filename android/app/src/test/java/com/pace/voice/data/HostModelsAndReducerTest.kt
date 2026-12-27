@@ -616,6 +616,9 @@ class HostModelsAndReducerTest {
         assertEquals(state, reduceEventJson(state, "voice.state", "{broken json"))
 
         // Revoking another device removes it without revoking current session.
+        state = state.copy(callSession = CallSessionState.ACTIVE)
+        assertTrue(state.isInCall)
+        assertTrue(state.isCallActive)
         state = reduceEventJson(
             state = state,
             eventName = "devices.revoked",
@@ -623,8 +626,9 @@ class HostModelsAndReducerTest {
         )
         assertEquals(1, state.devices.size)
         assertFalse(state.isRevoked)
+        assertEquals(CallSessionState.ACTIVE, state.callSession)
 
-        // Revoking current device transitions state to REVOKED.
+        // Revoking current device transitions state to REVOKED and clears callSession to IDLE.
         state = reduceEventJson(
             state = state,
             eventName = "devices.revoked",
@@ -632,8 +636,47 @@ class HostModelsAndReducerTest {
         )
         assertTrue(state.devices.isEmpty())
         assertTrue(state.isRevoked)
+        assertEquals(CallSessionState.IDLE, state.callSession)
+        assertFalse(state.isInCall)
+        assertFalse(state.isCallActive)
         assertEquals(GatewayConnectionState.REVOKED, state.connectionState)
         assertEquals(VoicePhase.REVOKED, state.voicePhase)
+    }
+
+    @Test
+    fun callSessionHelpersAndRevokedConnectionReducerTransitionCleanly() {
+        val idle = PaceUiState()
+        assertEquals(CallSessionState.IDLE, idle.callSession)
+        assertFalse(idle.isInCall)
+        assertFalse(idle.isCallActive)
+
+        val joining = idle.copy(callSession = CallSessionState.JOINING)
+        assertTrue(joining.isInCall)
+        assertFalse(joining.isCallActive)
+
+        val active = idle.copy(
+            callSession = CallSessionState.ACTIVE,
+            connectionState = GatewayConnectionState.CONNECTED,
+            voicePhase = VoicePhase.LISTENING,
+        )
+        assertTrue(active.isInCall)
+        assertTrue(active.isCallActive)
+
+        val reconnecting = active.copy(callSession = CallSessionState.RECONNECTING)
+        assertTrue(reconnecting.isInCall)
+        assertFalse(reconnecting.isCallActive)
+
+        // Pure reduceConnectionState preserves callSession on normal transitions,
+        // and resets callSession to IDLE on REVOKED.
+        val disconnected = reduceConnectionState(active, GatewayConnectionState.DISCONNECTED)
+        assertEquals(CallSessionState.ACTIVE, disconnected.callSession)
+        assertEquals(VoicePhase.DISCONNECTED, disconnected.voicePhase)
+
+        val revoked = reduceConnectionState(active, GatewayConnectionState.REVOKED)
+        assertEquals(CallSessionState.IDLE, revoked.callSession)
+        assertEquals(GatewayConnectionState.REVOKED, revoked.connectionState)
+        assertEquals(VoicePhase.REVOKED, revoked.voicePhase)
+        assertFalse(revoked.isInCall)
     }
 
     @Test

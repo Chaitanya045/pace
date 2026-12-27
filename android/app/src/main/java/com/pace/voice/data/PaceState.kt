@@ -9,6 +9,13 @@ enum class AppRoute {
     WALK,
 }
 
+enum class CallSessionState {
+    IDLE,
+    JOINING,
+    ACTIVE,
+    RECONNECTING,
+}
+
 enum class SheetTab {
     AUDIO,
     SETTINGS,
@@ -122,6 +129,7 @@ data class NoticeBanner(
 
 data class PaceUiState(
     val route: AppRoute = AppRoute.PAIR,
+    val callSession: CallSessionState = CallSessionState.IDLE,
     val connectionState: GatewayConnectionState = GatewayConnectionState.DISCONNECTED,
     val pairedHost: StoredPairedHost? = null,
     val hostName: String = "",
@@ -159,6 +167,12 @@ data class PaceUiState(
 ) {
     val isConnected: Boolean
         get() = connectionState == GatewayConnectionState.CONNECTED
+
+    val isInCall: Boolean
+        get() = callSession != CallSessionState.IDLE
+
+    val isCallActive: Boolean
+        get() = callSession == CallSessionState.ACTIVE
 
     val isRevoked: Boolean
         get() = connectionState == GatewayConnectionState.REVOKED || voicePhase == VoicePhase.REVOKED
@@ -264,6 +278,11 @@ fun reduceConnectionState(
         }
     }
     return state.copy(
+        callSession = if (connectionState == GatewayConnectionState.REVOKED) {
+            CallSessionState.IDLE
+        } else {
+            state.callSession
+        },
         connectionState = connectionState,
         voicePhase = nextPhase,
     )
@@ -671,6 +690,7 @@ private fun reduceDevicesRevokedEvent(
     return if (isCurrentDeviceRevoked) {
         state.copy(
             devices = remainingDevices,
+            callSession = CallSessionState.IDLE,
             connectionState = GatewayConnectionState.REVOKED,
             voicePhase = VoicePhase.REVOKED,
         )

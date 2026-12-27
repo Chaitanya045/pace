@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelStore
 import com.pace.voice.data.AcousticTapeState
 import com.pace.voice.data.AppRoute
 import com.pace.voice.data.AudioRoute
+import com.pace.voice.data.CallSessionState
 import com.pace.voice.data.GatewayAudioStats
 import com.pace.voice.data.GatewayConnectionState
 import com.pace.voice.data.GatewayEventListener
@@ -21,6 +22,7 @@ import com.pace.voice.data.SheetTab
 import com.pace.voice.data.StoredPairedHost
 import com.pace.voice.data.TurnRole
 import com.pace.voice.data.VoicePhase
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -76,11 +78,49 @@ class PaceViewModelTest {
 
         val state = vm.uiState.value
         assertEquals(AppRoute.PAIR, state.route)
+        assertEquals(CallSessionState.IDLE, state.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, state.connectionState)
         assertEquals(VoicePhase.DISCONNECTED, state.voicePhase)
         assertNull(state.pairedHost)
         assertTrue(gateways.isEmpty())
         assertEquals(TEST_SECRET_KEY, vault.loadOrCreateSecretKeyHex { "unused" })
+    }
+
+    @Test
+    fun initializeWithSavedHostStaysIdleWithoutConnectingAndIgnoresNetworkChanges() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+            clientNsActive = true,
+        )
+        val gateways = mutableListOf<FakePaceClientGateway>()
+        val vm = createViewModel(vault = vault, createdGateways = gateways)
+
+        vm.initialize()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals(AppRoute.WALK, state.route)
+        assertEquals(CallSessionState.IDLE, state.callSession)
+        assertFalse(state.isInCall)
+        assertFalse(state.isCallActive)
+        assertEquals(GatewayConnectionState.DISCONNECTED, state.connectionState)
+        assertEquals(VoicePhase.DISCONNECTED, state.voicePhase)
+        assertEquals("pace-host", state.hostName)
+        assertNotNull(state.pairedHost)
+        assertTrue(state.clientNsActive)
+        assertNull(state.lastError)
+        assertNull(vm.activeGateway.value)
+        assertTrue(gateways.isEmpty())
+
+        // Network changes while IDLE must be a no-op.
+        vm.onNetworkChanged()
+        advanceUntilIdle()
+        assertTrue(gateways.isEmpty())
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
     }
 
     @Test
@@ -107,9 +147,12 @@ class PaceViewModelTest {
         assertEquals(1, gw.snapshotCalls)
         assertEquals(listOf(false), gw.catalogRefreshFlags)
         assertNotNull(vault.loadPairedHost())
+        assertSame(gw, vm.activeGateway.value)
+        assertEquals(0, gw.closeCount)
 
         val state = vm.uiState.value
         assertEquals(AppRoute.SETUP_KEYS, state.route)
+        assertEquals(CallSessionState.IDLE, state.callSession)
         assertEquals(GatewayConnectionState.CONNECTED, state.connectionState)
         assertTrue(state.setupPending)
         assertEquals("pace-host", state.hostName)
@@ -120,7 +163,7 @@ class PaceViewModelTest {
     }
 
     @Test
-    fun pairWithQrUriRoutesToWalkWhenSetupPendingFalse() = runTest(testDispatcher) {
+    fun pairWithQrUriRoutesToIdleWalkAndDisconnectsTemporaryGatewayWhenSetupPendingFalse() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault()
         val gateways = mutableListOf<FakePaceClientGateway>()
         val vm = createViewModel(
@@ -134,12 +177,26 @@ class PaceViewModelTest {
         vm.pairWithInput("pace://p1?e=ep_host_ready&t=ReadyToken")
         advanceUntilIdle()
 
+        val gw = gateways.single()
+        assertTrue(gw.disconnectCount >= 1)
+        assertEquals(1, gw.closeCount)
+        assertNull(vm.activeGateway.value)
+
         val state = vm.uiState.value
         assertEquals(AppRoute.WALK, state.route)
-        assertEquals(GatewayConnectionState.CONNECTED, state.connectionState)
+        assertEquals(CallSessionState.IDLE, state.callSession)
+        assertEquals(GatewayConnectionState.DISCONNECTED, state.connectionState)
+        assertEquals(VoicePhase.DISCONNECTED, state.voicePhase)
         assertFalse(state.setupPending)
+        assertNotNull(state.pairedHost)
+        assertEquals("pace-host", state.hostName)
         assertEquals("work/pace", state.shortWorkspaceName)
         assertEquals("sonnet-4.5", state.activeModelSlug)
+        assertNotNull(state.catalog)
+        assertEquals(2, state.devices.size)
+        assertTrue(state.keys.isNotEmpty())
+        assertTrue(state.voiceprint.enrolled)
+        assertTrue(state.harnesses.isNotEmpty())
     }
 
     @Test
@@ -162,6 +219,7 @@ class PaceViewModelTest {
         assertEquals(listOf(expectedUri), gw.parsedUris)
         assertEquals(listOf(expectedUri to "Pixel Test"), gw.pairCalls)
         assertEquals(AppRoute.WALK, vm.uiState.value.route)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals("ep_host_01", vault.loadPairedHost()?.hostEndpointId)
     }
 
@@ -365,6 +423,7 @@ class PaceViewModelTest {
         )
 
         vm.initialize()
+        vm.joinCall()
         advanceUntilIdle()
 
         val gw = gateways.single()
@@ -433,12 +492,12 @@ class PaceViewModelTest {
             },
         )
 
-        // Toggle to Host GTCRN while disconnected, then reconnect to a host still configured "off".
+        // Toggle to Host GTCRN while disconnected, then join a host still configured "off".
         vm.setNoiseSuppression(clientNsActive = false)
         advanceUntilIdle()
         assertFalse(vault.loadClientNsActive())
 
-        vm.reconnect()
+        vm.joinCall()
         advanceUntilIdle()
 
         val gw = gateways.single()
@@ -479,7 +538,7 @@ class PaceViewModelTest {
         vm.setNoiseSuppression(clientNsActive = false)
         advanceUntilIdle()
 
-        vm.reconnect()
+        vm.joinCall()
         advanceUntilIdle()
 
         val gw = gateways.single()
@@ -690,8 +749,14 @@ class PaceViewModelTest {
 
         vm.initialize()
         runCurrent()
+        assertTrue(gateways.isEmpty())
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+
+        vm.joinCall()
+        runCurrent()
 
         val gw = gateways.single()
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
         assertEquals(3.5, vm.uiState.value.audioStats.jitterMs, 0.001)
 
         gw.audioStatsValue = GatewayAudioStats(jitterMs = 6.2, packetsReceived = 200L)
@@ -699,9 +764,13 @@ class PaceViewModelTest {
         runCurrent()
         assertEquals(6.2, vm.uiState.value.audioStats.jitterMs, 0.001)
 
-        vm.disconnect()
-        runCurrent()
+        vm.leaveCall()
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
+        assertNull(vm.activeGateway.value)
+        runCurrent()
+        assertTrue(gw.disconnectCount >= 1)
+        assertEquals(1, gw.closeCount)
 
         // Further time advance should not poll again.
         val pollsAtDisconnect = gw.audioStatsCalls
@@ -718,6 +787,7 @@ class PaceViewModelTest {
         if (BuildConfig.DEBUG) {
             val walk = vm.uiState.value
             assertEquals(AppRoute.WALK, walk.route)
+            assertEquals(CallSessionState.ACTIVE, walk.callSession)
             assertEquals("pace", walk.hostName)
             assertEquals("work/pace", walk.shortWorkspaceName)
             assertEquals(VoicePhase.LISTENING, walk.voicePhase)
@@ -725,21 +795,35 @@ class PaceViewModelTest {
             assertEquals(3, walk.turns.size)
             assertFalse(vm.isSheetOpen.value)
 
+            vm.loadDebugPreviewState("idle")
+            val idle = vm.uiState.value
+            assertEquals(AppRoute.WALK, idle.route)
+            assertEquals(CallSessionState.IDLE, idle.callSession)
+            assertEquals(GatewayConnectionState.DISCONNECTED, idle.connectionState)
+            assertEquals(VoicePhase.DISCONNECTED, idle.voicePhase)
+            assertNull(idle.rttMs)
+            assertTrue(idle.turns.isEmpty())
+            assertFalse(vm.isSheetOpen.value)
+
             vm.loadDebugPreviewState("sheet")
             assertTrue(vm.isSheetOpen.value)
+            assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
             assertEquals(SheetTab.AUDIO, vm.uiState.value.activeSheetTab)
             assertEquals(ModelCategory.AGENT, vm.uiState.value.activeModelCategory)
 
             vm.loadDebugPreviewState("settings")
             assertTrue(vm.isSheetOpen.value)
+            assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
             assertEquals(SheetTab.SETTINGS, vm.uiState.value.activeSheetTab)
 
             vm.loadDebugPreviewState("keys")
             assertFalse(vm.isSheetOpen.value)
             assertEquals(AppRoute.SETUP_KEYS, vm.uiState.value.route)
+            assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
 
             vm.loadDebugPreviewState("pair")
             assertEquals(AppRoute.PAIR, vm.uiState.value.route)
+            assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         }
     }
 
@@ -748,7 +832,7 @@ class PaceViewModelTest {
     // -----------------------------------------------------------------------
 
     @Test
-    fun initializeIsIdempotentAndPreservesActiveSessionAndExplicitDisconnect() = runTest(testDispatcher) {
+    fun initializeAndJoinAndLeaveAreIdempotentAndPreserveSessionLifecycle() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault(
             pairedHost = StoredPairedHost(
                 hostEndpointId = "ep_host_01",
@@ -761,12 +845,28 @@ class PaceViewModelTest {
 
         vm.initialize()
         advanceUntilIdle()
+        assertTrue(gateways.isEmpty())
+        assertEquals(AppRoute.WALK, vm.uiState.value.route)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+
+        // Calling joinCall() twice back-to-back creates only one gateway and one connect call.
+        vm.joinCall()
+        vm.joinCall()
+        advanceUntilIdle()
 
         assertEquals(1, gateways.size)
         val firstGw = gateways.single()
         assertSame(firstGw, vm.activeGateway.value)
         assertEquals(1, firstGw.connectCalls.size)
         assertEquals(0, firstGw.closeCount)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
+
+        // Calling joinCall() again while ACTIVE is a no-op.
+        vm.joinCall()
+        advanceUntilIdle()
+        assertEquals(1, gateways.size)
+        assertSame(firstGw, vm.activeGateway.value)
+        assertEquals(1, firstGw.connectCalls.size)
 
         // Second initialize() (e.g. Activity rotation) must not tear down or reconnect.
         vm.initialize()
@@ -777,17 +877,24 @@ class PaceViewModelTest {
         assertEquals(1, firstGw.connectCalls.size)
         assertEquals(0, firstGw.closeCount)
         assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
 
-        // Explicit disconnect followed by initialize() must stay disconnected.
-        vm.disconnect()
-        advanceUntilIdle()
+        // Explicit leaveCall() is idempotent and stays IDLE even after initialize().
+        vm.leaveCall()
+        vm.leaveCall()
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
+        assertNull(vm.activeGateway.value)
+        advanceUntilIdle()
+        assertEquals(1, firstGw.disconnectCount)
+        assertEquals(1, firstGw.closeCount)
 
         vm.initialize()
         advanceUntilIdle()
 
         assertEquals(1, gateways.size)
         assertEquals(1, firstGw.connectCalls.size)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
 
         // unpairAndReset() resets initialization guard so initialize() can run again.
@@ -798,41 +905,55 @@ class PaceViewModelTest {
         vm.initialize()
         advanceUntilIdle()
         assertEquals(AppRoute.PAIR, vm.uiState.value.route)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
     }
 
     @Test
-    fun activeGatewayStateFlowEmitsOnConnectPairUnpairAndSelfRevoked() = runTest(testDispatcher) {
+    fun activeGatewayStateFlowEmitsOnJoinLeavePairUnpairAndSelfRevoked() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault()
         val gateways = mutableListOf<FakePaceClientGateway>()
         val vm = createViewModel(vault = vault, createdGateways = gateways)
 
         assertNull(vm.activeGateway.value)
 
-        // Pairing emits non-null activeGateway.
+        // Pairing when setupPending=false disconnects temporary gateway and lands IDLE on WALK.
         vm.pairWithInput("pace://p1?e=ep_host_ready&t=ReadyToken")
         advanceUntilIdle()
         assertEquals(1, gateways.size)
-        val firstGw = gateways[0]
-        assertSame(firstGw, vm.activeGateway.value)
+        val pairGw = gateways[0]
+        assertNull(vm.activeGateway.value)
+        assertEquals(1, pairGw.closeCount)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+
+        // joinCall() emits non-null activeGateway.
+        vm.joinCall()
+        advanceUntilIdle()
+        assertEquals(2, gateways.size)
+        val joinedGw = gateways[1]
+        assertSame(joinedGw, vm.activeGateway.value)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
 
         // unpairAndReset() emits null and closes gateway.
         vm.unpairAndReset()
         advanceUntilIdle()
         assertNull(vm.activeGateway.value)
-        assertEquals(1, firstGw.closeCount)
+        assertEquals(1, joinedGw.closeCount)
 
-        // Re-pair emits new non-null activeGateway.
+        // Re-pair + joinCall() emits new non-null activeGateway.
         vm.pairWithInput("pace://p1?e=ep_host_ready&t=ReadyToken2")
         advanceUntilIdle()
-        assertEquals(2, gateways.size)
-        val secondGw = gateways[1]
-        assertSame(secondGw, vm.activeGateway.value)
+        vm.joinCall()
+        advanceUntilIdle()
+        assertEquals(4, gateways.size)
+        val secondCallGw = gateways[3]
+        assertSame(secondCallGw, vm.activeGateway.value)
 
-        // Self-revocation detaches & closes gateway and keeps REVOKED state.
+        // Self-revocation detaches & closes gateway and keeps REVOKED + IDLE state.
         vm.revokeDevice("dev_me")
         advanceUntilIdle()
         assertNull(vm.activeGateway.value)
-        assertEquals(1, secondGw.closeCount)
+        assertEquals(1, secondCallGw.closeCount)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.REVOKED, vm.uiState.value.connectionState)
         assertEquals(VoicePhase.REVOKED, vm.uiState.value.voicePhase)
     }
@@ -856,6 +977,7 @@ class PaceViewModelTest {
         val vm = ViewModelProvider(store, factory)[PaceViewModel::class.java]
 
         vm.initialize()
+        vm.joinCall()
         advanceUntilIdle()
 
         val gw = gateways.single()
@@ -964,7 +1086,7 @@ class PaceViewModelTest {
     }
 
     @Test
-    fun reconnectRestoresSavedHostAndRoutesToPairWhenVaultEmpty() = runTest(testDispatcher) {
+    fun joinCallRestoresSavedHostAndRoutesToPairWhenVaultEmpty() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault(
             pairedHost = StoredPairedHost(
                 hostEndpointId = "ep_host_01",
@@ -977,33 +1099,92 @@ class PaceViewModelTest {
 
         vm.initialize()
         advanceUntilIdle()
+        assertTrue(gateways.isEmpty())
+
+        vm.joinCall()
+        advanceUntilIdle()
         val firstGw = gateways.single()
         assertSame(firstGw, vm.activeGateway.value)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
 
-        vm.disconnect()
+        vm.leaveCall()
         advanceUntilIdle()
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
+        assertNull(vm.activeGateway.value)
+        assertEquals(1, firstGw.closeCount)
 
-        vm.reconnect()
+        vm.joinCall()
         advanceUntilIdle()
 
         assertEquals(2, gateways.size)
         val secondGw = gateways[1]
-        assertEquals(1, firstGw.closeCount)
         assertSame(secondGw, vm.activeGateway.value)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
 
-        // Empty vault reconnect routes back to PAIR with descriptive error.
+        // Empty vault joinCall routes back to PAIR with descriptive error.
         val emptyVm = createViewModel(vault = InMemoryPaceVault())
-        emptyVm.reconnect()
+        emptyVm.joinCall()
         advanceUntilIdle()
         assertEquals(AppRoute.PAIR, emptyVm.uiState.value.route)
+        assertEquals(CallSessionState.IDLE, emptyVm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, emptyVm.uiState.value.connectionState)
         assertNotNull(emptyVm.uiState.value.lastError)
     }
 
     @Test
-    fun finishSetupAndWalkRefreshesSnapshotRoutesToWalkAndStartsListening() = runTest(testDispatcher) {
+    fun leaveCallWhileJoiningCancelsInFlightJoinAndClosesGatewayWithoutLeaking() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+        )
+        val connectGate = CompletableDeferred<Unit>()
+        val gateways = mutableListOf<FakePaceClientGateway>()
+        val vm = createViewModel(
+            vault = vault,
+            createdGateways = gateways,
+            configureGateway = { gw ->
+                gw.connectGate = connectGate
+            },
+        )
+
+        vm.initialize()
+        advanceUntilIdle()
+
+        vm.joinCall()
+        runCurrent()
+
+        assertEquals(1, gateways.size)
+        val inFlightGw = gateways.single()
+        assertEquals(CallSessionState.JOINING, vm.uiState.value.callSession)
+        assertEquals(GatewayConnectionState.CONNECTING, vm.uiState.value.connectionState)
+        assertEquals(1, inFlightGw.connectCalls.size)
+
+        // User leaves while join is still in flight.
+        vm.leaveCall()
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+        assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
+        assertEquals(VoicePhase.DISCONNECTED, vm.uiState.value.voicePhase)
+        assertNull(vm.activeGateway.value)
+        assertFalse(vm.uiState.value.isBusy)
+
+        connectGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+        assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
+        assertNull(vm.activeGateway.value)
+        assertTrue(inFlightGw.disconnectCount >= 1)
+        assertEquals(1, inFlightGw.closeCount)
+        assertEquals(0, inFlightGw.snapshotCalls)
+    }
+
+    @Test
+    fun finishSetupAndWalkRefreshesSnapshotRoutesToWalkAndActivatesCall() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault()
         val gateways = mutableListOf<FakePaceClientGateway>()
         val vm = createViewModel(
@@ -1017,6 +1198,7 @@ class PaceViewModelTest {
         vm.pairWithInput("pace://p1?e=ep_host_setup&t=SetupToken")
         advanceUntilIdle()
         assertEquals(AppRoute.SETUP_KEYS, vm.uiState.value.route)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
 
         val gw = gateways.single()
         gw.snapshotJson = buildSnapshotJson(setupPending = false, onboardingComplete = true)
@@ -1025,6 +1207,7 @@ class PaceViewModelTest {
         advanceUntilIdle()
 
         assertEquals(AppRoute.WALK, vm.uiState.value.route)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
         assertFalse(vm.uiState.value.setupPending)
         assertEquals(GatewayVoiceAction.LISTEN, gw.voiceActions.last())
         assertEquals(VoicePhase.LISTENING, vm.uiState.value.voicePhase)
@@ -1033,7 +1216,7 @@ class PaceViewModelTest {
     }
 
     @Test
-    fun connectSnapshotFailureClosesGatewayAndMatchesDisconnectedUiState() = runTest(testDispatcher) {
+    fun connectSnapshotFailureClosesGatewayReturnsIdleWithoutAutoReconnect() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault(
             pairedHost = StoredPairedHost(
                 hostEndpointId = "ep_host_01",
@@ -1045,20 +1228,29 @@ class PaceViewModelTest {
         val vm = createViewModel(
             vault = vault,
             createdGateways = gateways,
+            reconnectBackoffMs = listOf(1_000L, 2_000L),
             configureGateway = { gw ->
                 gw.nextSnapshotError = GatewayException.Transport("Snapshot timed out")
             },
         )
 
         vm.initialize()
+        vm.joinCall()
         advanceUntilIdle()
 
         val gw = gateways.single()
         assertNull(vm.activeGateway.value)
         assertEquals(1, gw.closeCount)
         assertTrue(gw.disconnectCount >= 1)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
         assertEquals("Snapshot timed out", vm.uiState.value.lastError)
+
+        // No auto-reconnect retries after initial join failure.
+        advanceTimeBy(10_000L)
+        advanceUntilIdle()
+        assertEquals(1, gateways.size)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
     }
 
     // -----------------------------------------------------------------------
@@ -1091,13 +1283,16 @@ class PaceViewModelTest {
         )
 
         vm.initialize()
+        vm.joinCall()
         advanceUntilIdle()
         assertEquals(1, gateways.size)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
         assertEquals(AppRoute.WALK, vm.uiState.value.route)
 
         // Simulate unexpected transport drop mid-walk.
         gateways[0].emitConnectionState(GatewayConnectionState.DISCONNECTED)
+        assertEquals(CallSessionState.RECONNECTING, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
 
         // First backoff step (1_000 ms) must not fire early.
@@ -1105,10 +1300,11 @@ class PaceViewModelTest {
         runCurrent()
         assertEquals(1, gateways.size)
 
-        // Attempt 1 fires at 1_000 ms and fails.
+        // Attempt 1 fires at 1_000 ms and fails -> remains RECONNECTING.
         advanceTimeBy(1L)
         runCurrent()
         assertEquals(2, gateways.size)
+        assertEquals(CallSessionState.RECONNECTING, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
 
         // Second backoff step (2_000 ms) must not fire early.
@@ -1116,10 +1312,11 @@ class PaceViewModelTest {
         runCurrent()
         assertEquals(2, gateways.size)
 
-        // Attempt 2 fires at +2_000 ms, succeeds, and preserves AppRoute.WALK even when setupPending is true.
+        // Attempt 2 fires at +2_000 ms, succeeds, recovers to ACTIVE, and preserves AppRoute.WALK.
         advanceTimeBy(1L)
         runCurrent()
         assertEquals(3, gateways.size)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
         assertEquals(AppRoute.WALK, vm.uiState.value.route)
         assertSame(gateways[2], vm.activeGateway.value)
@@ -1130,7 +1327,7 @@ class PaceViewModelTest {
     }
 
     @Test
-    fun explicitDisconnectDisarmsAutoReconnectAndIgnoresNetworkChanges() = runTest(testDispatcher) {
+    fun leaveCallDuringReconnectingCancelsBackoffAndReturnsIdle() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault(
             pairedHost = StoredPairedHost(
                 hostEndpointId = "ep_host_01",
@@ -1146,19 +1343,112 @@ class PaceViewModelTest {
         )
 
         vm.initialize()
+        vm.joinCall()
+        advanceUntilIdle()
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
+
+        gateways[0].emitConnectionState(GatewayConnectionState.DISCONNECTED)
+        assertEquals(CallSessionState.RECONNECTING, vm.uiState.value.callSession)
+
+        advanceTimeBy(500L)
+        runCurrent()
+        vm.leaveCall()
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+        assertNull(vm.activeGateway.value)
+
+        // Backoff timer must not fire after leaveCall().
+        advanceTimeBy(10_000L)
         advanceUntilIdle()
         assertEquals(1, gateways.size)
-        assertEquals(1, gateways.single().connectCalls.size)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+    }
 
-        vm.disconnect()
+    @Test
+    fun exhaustingReconnectRetriesReturnsCleanlyToIdle() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+        )
+        val gateways = mutableListOf<FakePaceClientGateway>()
+        var createdCount = 0
+        val vm = createViewModel(
+            vault = vault,
+            createdGateways = gateways,
+            reconnectBackoffMs = listOf(1_000L, 2_000L),
+            configureGateway = { gw ->
+                createdCount += 1
+                if (createdCount >= 2) {
+                    gw.nextConnectError = GatewayException.Transport("Host offline")
+                }
+            },
+        )
+
+        vm.initialize()
+        vm.joinCall()
         advanceUntilIdle()
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
+
+        gateways[0].emitConnectionState(GatewayConnectionState.DISCONNECTED)
+        assertEquals(CallSessionState.RECONNECTING, vm.uiState.value.callSession)
+
+        // Exhaust both retries (1s + 2s).
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(2, gateways.size)
+        assertEquals(CallSessionState.RECONNECTING, vm.uiState.value.callSession)
+
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(3, gateways.size)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
-        assertEquals(1, gateways.size)
-        assertEquals(1, gateways.single().connectCalls.size)
+        assertNull(vm.activeGateway.value)
 
-        // Network changes after explicit disconnect must not reconnect.
+        // Subsequent network change must NOT auto-reconnect once back in IDLE.
         vm.onNetworkChanged()
         advanceUntilIdle()
+        assertEquals(3, gateways.size)
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+    }
+
+    @Test
+    fun leaveCallDisarmsAutoReconnectAndIgnoresNetworkChanges() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+        )
+        val gateways = mutableListOf<FakePaceClientGateway>()
+        val vm = createViewModel(
+            vault = vault,
+            createdGateways = gateways,
+            reconnectBackoffMs = listOf(1_000L, 2_000L),
+        )
+
+        vm.initialize()
+        vm.joinCall()
+        advanceUntilIdle()
+        assertEquals(1, gateways.size)
+        assertEquals(1, gateways.single().connectCalls.size)
+
+        vm.leaveCall()
+        advanceUntilIdle()
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
+        assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
+        assertNull(vm.activeGateway.value)
+        assertEquals(1, gateways.size)
+        assertEquals(1, gateways.single().connectCalls.size)
+        assertEquals(1, gateways.single().closeCount)
+
+        // Network changes after leaveCall must not reconnect.
+        vm.onNetworkChanged()
+        advanceUntilIdle()
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
         assertEquals(1, gateways.size)
         assertEquals(1, gateways.single().connectCalls.size)
@@ -1182,6 +1472,7 @@ class PaceViewModelTest {
         )
 
         vm.initialize()
+        vm.joinCall()
         advanceUntilIdle()
         val gw = gateways.single()
         assertEquals(1, gw.connectCalls.size)
@@ -1190,6 +1481,7 @@ class PaceViewModelTest {
         gw.emitConnectionState(GatewayConnectionState.DISCONNECTED)
         advanceUntilIdle()
 
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.REVOKED, vm.uiState.value.connectionState)
         assertEquals(1, gateways.size)
         assertEquals(1, gw.connectCalls.size)
@@ -1197,6 +1489,7 @@ class PaceViewModelTest {
         vm.onNetworkChanged()
         advanceUntilIdle()
 
+        assertEquals(CallSessionState.IDLE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.REVOKED, vm.uiState.value.connectionState)
         assertEquals(1, gateways.size)
         assertEquals(1, gw.connectCalls.size)
@@ -1204,7 +1497,7 @@ class PaceViewModelTest {
     }
 
     @Test
-    fun onNetworkChangedNotifiesWhenConnectedAndReconnectsImmediatelyWhenDisconnected() = runTest(testDispatcher) {
+    fun onNetworkChangedNotifiesWhenActiveAndReconnectsImmediatelyOnlyWhenReconnecting() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault(
             pairedHost = StoredPairedHost(
                 hostEndpointId = "ep_host_01",
@@ -1221,10 +1514,18 @@ class PaceViewModelTest {
 
         vm.initialize()
         advanceUntilIdle()
+        // While IDLE: no-op.
+        vm.onNetworkChanged()
+        runCurrent()
+        assertTrue(gateways.isEmpty())
+
+        vm.joinCall()
+        advanceUntilIdle()
         val firstGw = gateways.single()
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
 
-        // While CONNECTED: notifyNetworkChanged() is called in-place without disconnecting.
+        // While ACTIVE + CONNECTED: notifyNetworkChanged() is called in-place without disconnecting.
         vm.onNetworkChanged()
         runCurrent()
         assertEquals(1, firstGw.networkChangeCalls)
@@ -1232,9 +1533,10 @@ class PaceViewModelTest {
         assertEquals(1, gateways.size)
         assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
 
-        // Unexpected DISCONNECTED schedules 10s backoff, but onNetworkChanged() triggers immediate reconnect.
+        // Unexpected DISCONNECTED transitions to RECONNECTING with 10s backoff; onNetworkChanged() reconnects immediately.
         firstGw.emitConnectionState(GatewayConnectionState.DISCONNECTED)
         runCurrent()
+        assertEquals(CallSessionState.RECONNECTING, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.DISCONNECTED, vm.uiState.value.connectionState)
         assertEquals(1, gateways.size)
 
@@ -1242,6 +1544,7 @@ class PaceViewModelTest {
         runCurrent()
         assertEquals(2, gateways.size)
         assertSame(gateways[1], vm.activeGateway.value)
+        assertEquals(CallSessionState.ACTIVE, vm.uiState.value.callSession)
         assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
         assertEquals(AppRoute.WALK, vm.uiState.value.route)
 
@@ -1269,6 +1572,7 @@ class PaceViewModelTest {
         )
 
         vm.initialize()
+        vm.joinCall()
         runCurrent()
         val gw = gateways.single()
         assertEquals(3.5, vm.uiState.value.audioStats.jitterMs, 0.001)
@@ -1295,7 +1599,7 @@ class PaceViewModelTest {
         runCurrent()
         assertEquals(pollsAtBackground + 2, gw.audioStatsCalls)
 
-        vm.disconnect()
+        vm.leaveCall()
         runCurrent()
     }
 
@@ -1342,6 +1646,7 @@ class PaceViewModelTest {
             configureGateway = configureGateway,
         )
         vm.initialize()
+        vm.joinCall()
         advanceUntilIdle()
         return vm to gateways.single()
     }
@@ -1396,6 +1701,7 @@ class PaceViewModelTest {
         var nextRevokeError: GatewayException? = null
         var nextSnapshotError: GatewayException? = null
         var nextConnectError: GatewayException? = null
+        var connectGate: CompletableDeferred<Unit>? = null
 
         fun emitConnectionState(state: GatewayConnectionState) {
             currentState = state
@@ -1458,6 +1764,7 @@ class PaceViewModelTest {
 
         override suspend fun connect(host: StoredPairedHost, clientNsActive: Boolean) {
             connectCalls += host to clientNsActive
+            connectGate?.await()
             nextConnectError?.let { err ->
                 nextConnectError = null
                 throw err
