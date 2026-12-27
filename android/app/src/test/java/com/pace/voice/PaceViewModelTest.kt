@@ -366,12 +366,30 @@ class PaceViewModelTest {
             wsPatch["coordinator"]!!.jsonObject["workspace_dir"]?.jsonPrimitive?.content,
         )
 
-        // startEnrollment & cancelEnrollment
+        // startEnrollment while muted unmutes optimistically, and rolls back mute on error.
+        gw.emitEvent(
+            "voice.state",
+            """{"listening_state":"muted","mode":"voiceprint-smart","effective_mode":"wake-window","muted":true}""",
+        )
+        assertTrue(vm.uiState.value.muted)
+        assertEquals(VoicePhase.MUTED, vm.uiState.value.voicePhase)
+
+        gw.nextStartEnrollmentError = GatewayException.Rpc("ENROLL_FAILED", "CAM++ missing")
         vm.startEnrollment(profile = "owner")
+        assertFalse(vm.uiState.value.muted)
+        assertEquals(VoicePhase.ENROLLING, vm.uiState.value.voicePhase)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.muted)
+        assertEquals(VoicePhase.MUTED, vm.uiState.value.voicePhase)
+        assertFalse(vm.uiState.value.enrollment.active)
+
+        // startEnrollment while muted succeeds -> stays unmuted in ENROLLING, then cancelEnrollment.
+        vm.startEnrollment(profile = "owner")
+        assertFalse(vm.uiState.value.muted)
         assertEquals(VoicePhase.ENROLLING, vm.uiState.value.voicePhase)
         assertTrue(vm.uiState.value.enrollment.active)
         advanceUntilIdle()
-        assertEquals(listOf("owner"), gw.enrollStartProfiles)
+        assertEquals(listOf("owner", "owner"), gw.enrollStartProfiles)
 
         vm.cancelEnrollment()
         advanceUntilIdle()
@@ -1223,6 +1241,7 @@ class PaceViewModelTest {
         var nextSetListeningModeError: GatewayException? = null
         var nextApplyConfigError: GatewayException? = null
         var nextSetApiKeyError: GatewayException? = null
+        var nextStartEnrollmentError: GatewayException? = null
         var nextRevokeError: GatewayException? = null
         var nextSnapshotError: GatewayException? = null
         var nextConnectError: GatewayException? = null
@@ -1429,6 +1448,10 @@ class PaceViewModelTest {
 
         override suspend fun startEnrollmentJson(profile: String?): String {
             enrollStartProfiles += profile
+            nextStartEnrollmentError?.let { err ->
+                nextStartEnrollmentError = null
+                throw err
+            }
             return """{"started":true}"""
         }
 

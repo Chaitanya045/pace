@@ -969,9 +969,11 @@ class PaceViewModel(
         val gen = gatewayGeneration.get()
         val previousEnrollment = _uiState.value.enrollment
         val previousPhase = _uiState.value.voicePhase
+        val previousMuted = _uiState.value.muted
         _uiState.update {
             it.copy(
                 voicePhase = VoicePhase.ENROLLING,
+                muted = false,
                 enrollment = EnrollmentUiState(
                     active = true,
                     status = "starting",
@@ -990,6 +992,7 @@ class PaceViewModel(
                 _uiState.update {
                     it.copy(
                         voicePhase = previousPhase,
+                        muted = previousMuted,
                         enrollment = previousEnrollment,
                         lastError = GatewayException.NotConnected().message,
                     )
@@ -1005,6 +1008,7 @@ class PaceViewModel(
                 _uiState.update {
                     it.copy(
                         voicePhase = previousPhase,
+                        muted = previousMuted,
                         enrollment = previousEnrollment,
                         lastError = e.message,
                     )
@@ -1014,6 +1018,7 @@ class PaceViewModel(
                 _uiState.update {
                     it.copy(
                         voicePhase = previousPhase,
+                        muted = previousMuted,
                         enrollment = previousEnrollment,
                         lastError = e.message ?: "Failed to start voiceprint enrollment.",
                     )

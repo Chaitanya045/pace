@@ -431,18 +431,16 @@ fn run_enroll(
 
     if reset {
         let mut store = VoiceprintStore::load(&vp_path)?;
-        let removed = store.profiles.remove(&profile_name).is_some();
-        if store.profiles.is_empty() && vp_path.exists() {
-            std::fs::remove_file(&vp_path)
-                .with_context(|| format!("Failed to remove {}", vp_path.display()))?;
-        } else if removed {
-            store.save_0600(&vp_path)?;
+        let target_profile = profile.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let removed = store.remove_profile(target_profile) > 0;
+        if removed || (store.profiles.is_empty() && vp_path.exists()) {
+            store.save_or_remove_0600(&vp_path)?;
         }
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "action": "reset",
-                "profile": profile_name,
+                "profile": target_profile.unwrap_or("all"),
                 "removed": removed,
                 "path": vp_path
             }))?
@@ -472,7 +470,7 @@ fn run_enroll(
         }
         let vp = sv.enroll_from_voiced_clips(&profile_name, &voiced_clips)?;
         let mut store = VoiceprintStore::load(&vp_path)?;
-        store.profiles.insert(vp.name.clone(), vp.clone());
+        store.upsert_active(vp.clone());
         store.save_0600(&vp_path)?;
         println!(
             "{}",
@@ -492,10 +490,10 @@ fn run_enroll(
 
     if let Some(test_wav) = test {
         let store = VoiceprintStore::load(&vp_path)?;
-        let vp = store
-            .profiles
-            .get(&profile_name)
-            .or_else(|| store.profiles.values().next())
+        let explicit_profile = profile.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let vp = explicit_profile
+            .and_then(|name| store.profiles.get(name))
+            .or_else(|| store.active_voiceprint())
             .with_context(|| {
                 format!(
                     "No enrolled voiceprint found at {}; run `pace enroll --from-wavs ...` or enroll in the PACE Android app first",
@@ -612,7 +610,6 @@ async fn load_speaker_verifier_and_voiceprint(
 ) -> Result<(
     Option<Arc<Mutex<SpeakerVerifier>>>,
     Option<VoiceprintProfile>,
-    PathBuf,
 )> {
     let sv_path = assets
         .models_dir
@@ -627,11 +624,7 @@ async fn load_speaker_verifier_and_voiceprint(
     let voiceprint = if speaker_verifier.is_some() && voiceprint_path.is_file() {
         match VoiceprintStore::load(&voiceprint_path) {
             Ok(store) => {
-                let candidate = store
-                    .profiles
-                    .get("default")
-                    .or_else(|| store.profiles.values().next())
-                    .cloned();
+                let candidate = store.active_voiceprint().cloned();
                 match (candidate, &speaker_verifier) {
                     (Some(vp), Some(sv_arc)) => {
                         let expected_sha = sv_arc.lock().await.model_sha256().to_string();
@@ -661,7 +654,7 @@ async fn load_speaker_verifier_and_voiceprint(
         None
     };
 
-    Ok((speaker_verifier, voiceprint, voiceprint_path))
+    Ok((speaker_verifier, voiceprint))
 }
 
 fn load_optional_kws(
@@ -793,8 +786,7 @@ async fn init_voice_pipeline(
         cfg.speech.turn.walking_hold_ms,
     )?;
 
-    let (speaker_verifier, voiceprint, voiceprint_path) =
-        load_speaker_verifier_and_voiceprint(cfg, assets).await?;
+    let (speaker_verifier, voiceprint) = load_speaker_verifier_and_voiceprint(cfg, assets).await?;
 
     let bc_path = assets.models_dir.join("backchannel-fp32.onnx");
     let backchannel = if cfg.listening.backchannel.enabled && bc_path.is_file() {
@@ -831,7 +823,6 @@ async fn init_voice_pipeline(
         listening: cfg.listening.clone(),
         speaker_verifier,
         voiceprint,
-        voiceprint_path,
         backchannel,
         kws,
         ddsd,
@@ -949,7 +940,7 @@ impl PipelineSupervisor {
             .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
         let (new_stt, new_tts) =
             build_live_stt_and_tts(cfg, assets, secrets, &ort_dev.actual).await?;
-        let (new_sv, new_vp, _) = load_speaker_verifier_and_voiceprint(cfg, assets).await?;
+        let (new_sv, new_vp) = load_speaker_verifier_and_voiceprint(cfg, assets).await?;
         let new_kws = load_optional_kws(cfg, assets, new_vp.is_some());
         let new_ddsd = Arc::new(DdsdGate::new(
             cfg.listening.ddsd.clone(),

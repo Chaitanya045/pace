@@ -17,7 +17,7 @@ use crate::config::{
 use crate::pairing::DeviceRegistry;
 use crate::sim::AssetPaths;
 use crate::skill::resolve_home_dir;
-use crate::speech::speaker::VoiceprintStore;
+use crate::speech::speaker::{VoiceprintProfile, VoiceprintStore};
 use crate::transport::protocol::{ControlDispatcher, RpcEvent, RpcRequest, RpcResponse};
 use crate::voice_loop::{PipelineControl, PipelineUiEvent};
 use anyhow::{Context, Result};
@@ -151,7 +151,7 @@ pub struct ControlPlane {
     devices_lock: Arc<tokio::sync::Mutex<()>>,
     // Serializes read-modify-write mutations to secrets.json, pace.json, voiceprint.json, and ControlState.
     // Always released BEFORE awaiting reload_mutex, download_mutex, or network I/O.
-    mutation_mutex: tokio::sync::Mutex<()>,
+    mutation_mutex: Arc<tokio::sync::Mutex<()>>,
     // Serializes `.part` HTTP Range downloads and manifest.lock read/write operations.
     download_mutex: Arc<tokio::sync::Mutex<()>>,
     // Serializes pipeline boots and reloads across boot_initial_pipeline, config.apply, and post-download reloads.
@@ -454,6 +454,81 @@ fn write_config_atomic(path: &Path, cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+fn voiceprint_profiles_json(store: &VoiceprintStore) -> Vec<Value> {
+    store
+        .profiles
+        .values()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "clip_count": p.clip_count,
+                "enrolled_at_unix": p.enrolled_at_unix,
+                "t_base": p.t_base,
+                "t_strict": p.t_strict,
+            })
+        })
+        .collect()
+}
+
+fn voiceprint_updated_payload(store: &VoiceprintStore) -> Value {
+    let profiles = voiceprint_profiles_json(store);
+    let remaining_profiles: Vec<String> = store.profiles.keys().cloned().collect();
+    let active_profile = store.active_voiceprint().map(|p| p.name.clone());
+    json!({
+        "enrolled": !profiles.is_empty(),
+        "active_profile": active_profile,
+        "remaining_profiles": remaining_profiles,
+        "profiles": profiles,
+    })
+}
+
+async fn persist_completed_enrollment(
+    mutation_mutex: &Arc<tokio::sync::Mutex<()>>,
+    state: &Arc<RwLock<ControlState>>,
+    config_path: &Path,
+    event_tx: &broadcast::Sender<RpcEvent>,
+    vp: VoiceprintProfile,
+) -> Result<Value> {
+    let (safe_cfg, vp_payload, vp_path_display) = {
+        let _mut_guard = mutation_mutex.lock().await;
+        let mut candidate = {
+            let guard = state.read().expect("control plane state lock poisoned");
+            guard.cfg.clone()
+        };
+        let vp_path = candidate.effective_voiceprint_path();
+        let mut store = VoiceprintStore::load(&vp_path)?;
+        store.upsert_active(vp.clone());
+        store.save_0600(&vp_path)?;
+
+        candidate.listening.mode = ListeningMode::VoiceprintSmart;
+        write_config_atomic(config_path, &candidate)?;
+        {
+            let mut guard = state.write().expect("control plane state lock poisoned");
+            guard.cfg.listening.mode = ListeningMode::VoiceprintSmart;
+        }
+        (
+            redacted_config(&candidate),
+            voiceprint_updated_payload(&store),
+            vp_path.display().to_string(),
+        )
+    };
+
+    let _ = event_tx.send(RpcEvent::new(
+        "config.updated",
+        json!({ "active_config": safe_cfg }),
+    ));
+    let _ = event_tx.send(RpcEvent::new("voice.voiceprint.updated", vp_payload));
+
+    Ok(json!({
+        "profile": vp.name,
+        "clip_count": vp.clip_count,
+        "loo_mean": vp.loo_mean,
+        "t_base": vp.t_base,
+        "t_strict": vp.t_strict,
+        "path": vp_path_display,
+    }))
+}
+
 fn map_pipeline_event_name(raw_tag: &str) -> String {
     match raw_tag {
         "VoiceState" => "voice.state".to_string(),
@@ -650,7 +725,7 @@ impl ControlPlane {
             })),
             download_jobs: Arc::new(Mutex::new(HashMap::new())),
             devices_lock: init.devices_lock,
-            mutation_mutex: tokio::sync::Mutex::new(()),
+            mutation_mutex: Arc::new(tokio::sync::Mutex::new(())),
             download_mutex: Arc::new(tokio::sync::Mutex::new(())),
             reload_mutex: Arc::new(tokio::sync::Mutex::new(())),
             config_generation: Arc::new(AtomicU64::new(0)),
@@ -870,21 +945,11 @@ impl ControlPlane {
     fn voiceprint_summary(&self, cfg: &AppConfig) -> Value {
         let vp_path = cfg.effective_voiceprint_path();
         let store = VoiceprintStore::load(&vp_path).unwrap_or_default();
-        let profiles: Vec<Value> = store
-            .profiles
-            .values()
-            .map(|p| {
-                json!({
-                    "name": p.name,
-                    "clip_count": p.clip_count,
-                    "enrolled_at_unix": p.enrolled_at_unix,
-                    "t_base": p.t_base,
-                    "t_strict": p.t_strict,
-                })
-            })
-            .collect();
+        let profiles = voiceprint_profiles_json(&store);
+        let active_profile = store.active_voiceprint().map(|p| p.name.clone());
         json!({
             "enrolled": !profiles.is_empty(),
+            "active_profile": active_profile,
             "path": vp_path.to_string_lossy(),
             "profiles": profiles,
         })
@@ -1882,6 +1947,47 @@ impl ControlPlane {
             speech_changed = true;
         }
 
+        if let Some(sv_val) = patch.get("speaker_verif") {
+            let Some(sv_obj) = sv_val.as_object() else {
+                return RpcResponse::err(
+                    req_id,
+                    "INVALID_CONFIG",
+                    "'speaker_verif' must be an object",
+                );
+            };
+            if let Some(enabled) = sv_obj.get("enabled") {
+                let Some(b) = enabled.as_bool() else {
+                    return RpcResponse::err(
+                        req_id,
+                        "INVALID_CONFIG",
+                        "'speaker_verif.enabled' must be a boolean",
+                    );
+                };
+                candidate.listening.speaker_verif.enabled = b;
+            }
+            if let Some(min_floor) = sv_obj.get("min_score_floor") {
+                let Some(v) = min_floor.as_f64().filter(|n| n.is_finite()) else {
+                    return RpcResponse::err(
+                        req_id,
+                        "INVALID_CONFIG",
+                        "'speaker_verif.min_score_floor' must be a finite number",
+                    );
+                };
+                candidate.listening.speaker_verif.min_score_floor = v as f32;
+            }
+            if let Some(strict_floor) = sv_obj.get("strict_floor") {
+                let Some(v) = strict_floor.as_f64().filter(|n| n.is_finite()) else {
+                    return RpcResponse::err(
+                        req_id,
+                        "INVALID_CONFIG",
+                        "'speaker_verif.strict_floor' must be a finite number",
+                    );
+                };
+                candidate.listening.speaker_verif.strict_floor = v as f32;
+            }
+            speech_changed = true;
+        }
+
         if let Some(coord_val) = patch.get("coordinator") {
             let Some(coord_obj) = coord_val.as_object() else {
                 return RpcResponse::err(
@@ -2488,9 +2594,9 @@ impl ControlPlane {
             Err(e) => return RpcResponse::err(req_id, "INVALID_PARAMS", e.to_string()),
         };
 
-        {
+        let safe_cfg = {
             let _mut_guard = self.mutation_mutex.lock().await;
-            let (_, _, _, handle) = self.snapshot_state();
+            let (mut candidate, _, _, handle) = self.snapshot_state();
             let Some(handle) = handle else {
                 return RpcResponse::err(
                     req_id,
@@ -2498,6 +2604,11 @@ impl ControlPlane {
                     "Voice pipeline is not active yet; complete setup first",
                 );
             };
+
+            candidate.listening.mode = mode;
+            if let Err(e) = write_config_atomic(&self.config_path, &candidate) {
+                return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
+            }
 
             if handle
                 .control_tx
@@ -2516,7 +2627,10 @@ impl ControlPlane {
                 .write()
                 .expect("control plane state lock poisoned");
             guard.cfg.listening.mode = mode;
-        }
+            redacted_config(&candidate)
+        };
+
+        self.publish_event("config.updated", json!({ "active_config": safe_cfg }));
 
         RpcResponse::ok(req_id, json!({ "ok": true, "mode": mode.to_string() }))
     }
@@ -2546,7 +2660,7 @@ impl ControlPlane {
             );
         };
 
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         if handle
             .control_tx
             .send(PipelineControl::StartEnrollment {
@@ -2563,18 +2677,57 @@ impl ControlPlane {
         }
 
         // Catch immediate rejections (e.g. CAM++ model missing) without blocking on 5 spoken clips.
-        match tokio::time::timeout(Duration::from_millis(50), reply_rx).await {
+        match tokio::time::timeout(Duration::from_millis(50), &mut reply_rx).await {
             Ok(Ok(Err(e))) => RpcResponse::err(req_id, "ENROLL_FAILED", e.to_string()),
             Ok(Err(_)) => RpcResponse::err(
                 req_id,
                 "ENROLL_FAILED",
                 "Enrollment request cancelled before start",
             ),
-            Ok(Ok(Ok(summary))) => RpcResponse::ok(
-                req_id,
-                json!({ "started": true, "profile": profile, "summary": summary }),
-            ),
-            Err(_) => RpcResponse::ok(req_id, json!({ "started": true, "profile": profile })),
+            Ok(Ok(Ok(vp))) => {
+                match persist_completed_enrollment(
+                    &self.mutation_mutex,
+                    &self.state,
+                    &self.config_path,
+                    &self.event_tx,
+                    vp,
+                )
+                .await
+                {
+                    Ok(summary) => RpcResponse::ok(
+                        req_id,
+                        json!({ "started": true, "profile": profile, "summary": summary }),
+                    ),
+                    Err(e) => RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string()),
+                }
+            }
+            Err(_) => {
+                let mutation_mutex = Arc::clone(&self.mutation_mutex);
+                let state = Arc::clone(&self.state);
+                let config_path = self.config_path.clone();
+                let event_tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok(vp)) = reply_rx.await
+                        && let Err(e) = persist_completed_enrollment(
+                            &mutation_mutex,
+                            &state,
+                            &config_path,
+                            &event_tx,
+                            vp,
+                        )
+                        .await
+                    {
+                        let _ = event_tx.send(RpcEvent::new(
+                            "notice",
+                            json!({
+                                "title": "Voiceprint save failed",
+                                "body": e.to_string(),
+                            }),
+                        ));
+                    }
+                });
+                RpcResponse::ok(req_id, json!({ "started": true, "profile": profile }))
+            }
         }
     }
 
@@ -2609,7 +2762,7 @@ impl ControlPlane {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let (removed_count, enrolled, remaining_profiles) = {
+        let (removed_count, enrolled, vp_payload) = {
             let _mut_guard = self.mutation_mutex.lock().await;
             let (cfg, _, _, handle) = self.snapshot_state();
             let vp_path = cfg.effective_voiceprint_path();
@@ -2618,23 +2771,12 @@ impl ControlPlane {
                 Err(e) => return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string()),
             };
 
-            let removed_count = if let Some(name) = profile {
-                usize::from(store.profiles.remove(&name).is_some())
-            } else {
-                let n = store.profiles.len();
-                store.profiles.clear();
-                n
-            };
-
-            if let Err(e) = store.save_0600(&vp_path) {
+            let removed_count = store.remove_profile(profile.as_deref());
+            if let Err(e) = store.save_or_remove_0600(&vp_path) {
                 return RpcResponse::err(req_id, "INTERNAL_ERROR", e.to_string());
             }
 
-            let next_voiceprint = store
-                .profiles
-                .get("default")
-                .or_else(|| store.profiles.values().next())
-                .cloned();
+            let next_voiceprint = store.active_voiceprint().cloned();
             if let Some(h) = handle {
                 let _ = h
                     .control_tx
@@ -2642,17 +2784,11 @@ impl ControlPlane {
             }
 
             let enrolled = !store.profiles.is_empty();
-            let remaining_profiles: Vec<String> = store.profiles.keys().cloned().collect();
-            (removed_count, enrolled, remaining_profiles)
+            let vp_payload = voiceprint_updated_payload(&store);
+            (removed_count, enrolled, vp_payload)
         };
 
-        self.publish_event(
-            "voice.voiceprint.updated",
-            json!({
-                "enrolled": enrolled,
-                "remaining_profiles": remaining_profiles,
-            }),
-        );
+        self.publish_event("voice.voiceprint.updated", vp_payload);
 
         RpcResponse::ok(
             req_id,
@@ -4162,6 +4298,226 @@ mod tests {
             matches!(ctrl, PipelineControl::UpdateVoiceprint(None)),
             "expected UpdateVoiceprint(None)"
         );
+        assert!(
+            !vp_path.exists(),
+            "voice.enroll.reset must delete empty voiceprint.json file"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_set_mode_persists_to_disk_and_publishes_config_updated() {
+        let dir = temp_test_dir("voice-set-mode");
+        let cp = ControlPlane::for_selftest(&dir, "host".to_string(), "ep".to_string());
+        let mut events = cp.subscribe_events();
+
+        let backend = MockBackend::new();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        cp.set_pipeline_handle(ActivePipelineHandle {
+            control_tx,
+            backend,
+        })
+        .await;
+
+        let resp = cp
+            .handle_request(
+                "dev_1",
+                rpc("vsm1", "voice.set_mode", json!({ "mode": "wake-window" })),
+            )
+            .await;
+        assert!(resp.ok, "voice.set_mode failed: {:?}", resp.error);
+
+        let ctrl = control_rx.try_recv().expect("expected SetMode control msg");
+        assert!(matches!(
+            ctrl,
+            PipelineControl::SetMode(ListeningMode::WakeWindow)
+        ));
+
+        let persisted: AppConfig =
+            serde_json::from_str(&fs::read_to_string(dir.join("pace.json")).unwrap()).unwrap();
+        assert_eq!(persisted.listening.mode, ListeningMode::WakeWindow);
+
+        let ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("expected config.updated event")
+            .unwrap();
+        assert_eq!(ev.event, "config.updated");
+        assert_eq!(ev.data["active_config"]["listening"]["mode"], "wake-window");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_enroll_completion_persists_voiceprint_mode_and_publishes_profiles() {
+        let dir = temp_test_dir("vp-enroll-complete");
+        let cp = ControlPlane::for_selftest(&dir, "host".to_string(), "ep".to_string());
+        let vp_path = dir.join("voiceprint.json");
+
+        // Pre-seed a "default" profile so we verify custom active_profile wins after reload.
+        let mut initial_store = VoiceprintStore::default();
+        initial_store.upsert_active(VoiceprintProfile {
+            name: "default".to_string(),
+            model_sha256: "sha_default".to_string(),
+            centroid: vec![0.0, 1.0],
+            loo_min: 0.7,
+            loo_mean: 0.8,
+            loo_max: 0.9,
+            t_base: 0.50,
+            t_strict: 0.55,
+            clip_count: 5,
+            enrolled_at_unix: 1_700_000_000,
+        });
+        initial_store.save_0600(&vp_path).unwrap();
+
+        let backend = MockBackend::new();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        cp.set_pipeline_handle(ActivePipelineHandle {
+            control_tx,
+            backend,
+        })
+        .await;
+
+        // Put host into wake-window first so we verify enrollment flips and persists voiceprint-smart.
+        let mode_resp = cp
+            .handle_request(
+                "dev_1",
+                rpc("m1", "voice.set_mode", json!({ "mode": "wake-window" })),
+            )
+            .await;
+        assert!(mode_resp.ok);
+        let _ = control_rx.try_recv();
+
+        let mut events = cp.subscribe_events();
+
+        // Simulate pipeline completing enrollment asynchronously (> 50ms timeout path).
+        let responder = tokio::spawn(async move {
+            let cmd = control_rx.recv().await.expect("expected StartEnrollment");
+            match cmd {
+                PipelineControl::StartEnrollment { profile, reply_tx } => {
+                    assert_eq!(profile, "owner");
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let _ = reply_tx.send(Ok(VoiceprintProfile {
+                        name: profile,
+                        model_sha256: "sha_owner".to_string(),
+                        centroid: vec![1.0, 0.0],
+                        loo_min: 0.72,
+                        loo_mean: 0.81,
+                        loo_max: 0.88,
+                        t_base: 0.52,
+                        t_strict: 0.57,
+                        clip_count: 5,
+                        enrolled_at_unix: 1_735_200_000,
+                    }));
+                }
+                _ => panic!("expected StartEnrollment"),
+            }
+        });
+
+        let start_resp = cp
+            .handle_request(
+                "dev_1",
+                rpc("e1", "voice.enroll.start", json!({ "profile": "owner" })),
+            )
+            .await;
+        assert!(
+            start_resp.ok,
+            "voice.enroll.start failed: {:?}",
+            start_resp.error
+        );
+        responder.await.unwrap();
+
+        let mut saw_config_updated = false;
+        let mut saw_vp_updated = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !(saw_config_updated && saw_vp_updated) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(remaining, events.recv())
+                .await
+                .expect("timed out waiting for enrollment persistence events")
+                .unwrap();
+            if ev.event == "config.updated" {
+                assert_eq!(
+                    ev.data["active_config"]["listening"]["mode"],
+                    "voiceprint-smart"
+                );
+                saw_config_updated = true;
+            } else if ev.event == "voice.voiceprint.updated" {
+                assert_eq!(ev.data["enrolled"], true);
+                assert_eq!(ev.data["active_profile"], "owner");
+                let profiles = ev.data["profiles"]
+                    .as_array()
+                    .expect("voice.voiceprint.updated must include full profiles array");
+                assert_eq!(profiles.len(), 2);
+                let owner = profiles
+                    .iter()
+                    .find(|p| p["name"] == "owner")
+                    .expect("expected owner profile metadata");
+                assert_eq!(owner["clip_count"], 5);
+                saw_vp_updated = true;
+            }
+        }
+
+        let persisted_cfg: AppConfig =
+            serde_json::from_str(&fs::read_to_string(dir.join("pace.json")).unwrap()).unwrap();
+        assert_eq!(persisted_cfg.listening.mode, ListeningMode::VoiceprintSmart);
+
+        let persisted_store = VoiceprintStore::load(&vp_path).unwrap();
+        assert_eq!(persisted_store.active_profile.as_deref(), Some("owner"));
+        assert_eq!(persisted_store.active_voiceprint().unwrap().name, "owner");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn config_apply_updates_and_validates_speaker_verif() {
+        let dir = temp_test_dir("cfg-speaker-verif");
+        let cp = ControlPlane::for_selftest(&dir, "host".to_string(), "ep".to_string());
+
+        let resp = cp
+            .handle_request(
+                "dev_1",
+                rpc(
+                    "sv1",
+                    "config.apply",
+                    json!({
+                        "speaker_verif": {
+                            "enabled": false,
+                            "min_score_floor": 0.40,
+                            "strict_floor": 0.55
+                        }
+                    }),
+                ),
+            )
+            .await;
+        assert!(
+            resp.ok,
+            "config.apply speaker_verif failed: {:?}",
+            resp.error
+        );
+
+        let persisted: AppConfig =
+            serde_json::from_str(&fs::read_to_string(dir.join("pace.json")).unwrap()).unwrap();
+        assert!(!persisted.listening.speaker_verif.enabled);
+        assert!((persisted.listening.speaker_verif.min_score_floor - 0.40).abs() < 1e-6);
+        assert!((persisted.listening.speaker_verif.strict_floor - 0.55).abs() < 1e-6);
+
+        let bad_resp = cp
+            .handle_request(
+                "dev_1",
+                rpc(
+                    "sv2",
+                    "config.apply",
+                    json!({
+                        "speaker_verif": {
+                            "strict_floor": 0.99
+                        }
+                    }),
+                ),
+            )
+            .await;
+        assert!(!bad_resp.ok);
+        assert_eq!(bad_resp.error.unwrap().code, "INVALID_CONFIG");
 
         let _ = fs::remove_dir_all(&dir);
     }
