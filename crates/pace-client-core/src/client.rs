@@ -1,7 +1,9 @@
 //! High-level PACE Android client core: Iroh QUIC transport, QR pairing,
 //! authenticated control RPC/events, and real-time Opus/APM audio streaming.
 
-use crate::audio_dsp::{AndroidAudioProcessor, ClientOpusDownlink, ClientOpusUplink};
+use crate::audio_dsp::{
+    AndroidAudioProcessor, ClientOpusDownlink, ClientOpusUplink, HardwareDspState,
+};
 use crate::identity::{ClientIdentity, PairedHostRecord, ParsedPairingUri};
 use crate::jitter::{AdaptiveJitterBuffer, JitterPop};
 use crate::protocol::{
@@ -135,6 +137,9 @@ pub struct AudioStatsSnapshot {
     pub uplink_frames_sent: u64,
     pub downlink_frames_received: u64,
     pub client_ns_active: bool,
+    pub software_aec_active: bool,
+    pub software_agc_active: bool,
+    pub software_ns_active: bool,
     pub stream_delay_ms: i32,
     pub capture_sample_rate_hz: u32,
 }
@@ -323,10 +328,12 @@ impl AudioEngineState {
             return Ok(());
         }
 
-        let mut processor = AndroidAudioProcessor::new(
+        let hardware_dsp = self.processor.hardware_dsp();
+        let mut processor = AndroidAudioProcessor::with_hardware_dsp(
             sample_rate_hz,
             ClientOpusDownlink::OUTPUT_SAMPLE_RATE_HZ,
             client_ns_active,
+            hardware_dsp,
         )
         .map_err(|e| ClientError::Audio(e.to_string()))?;
         if self.stream_delay_ms > 0 {
@@ -765,9 +772,13 @@ impl PaceClientCore {
                 }
             };
 
+        let effective_client_ns_active = {
+            let audio = self.audio.lock().expect("audio lock poisoned");
+            audio.processor.effective_client_ns_active()
+        };
         let auth_hello = ControlFrame::AuthHello {
             protocol_version: PROTOCOL_VERSION,
-            client_ns_active,
+            client_ns_active: effective_client_ns_active,
         };
         match tokio::time::timeout(timeout, write_control_frame(&mut send_stream, &auth_hello))
             .await
@@ -1386,7 +1397,7 @@ impl PaceClientCore {
 
         let ns_active = self.shared.client_ns_active.load(Ordering::SeqCst);
 
-        let (wire_rate_khz, encoded_frames) = {
+        let (wire_rate_khz, effective_ns_active, encoded_frames) = {
             let mut audio = self.audio.lock().expect("audio lock poisoned");
             audio.ensure_capture_rate(sample_rate_hz, ns_active)?;
 
@@ -1407,7 +1418,11 @@ impl PaceClientCore {
                     .map_err(|e| ClientError::Audio(e.to_string()))?;
                 payloads.push(opus);
             }
-            (audio.uplink.wire_sample_rate_khz(), payloads)
+            (
+                audio.uplink.wire_sample_rate_khz(),
+                audio.processor.effective_client_ns_active(),
+                payloads,
+            )
         };
 
         let Some(session) = self.shared.active_session() else {
@@ -1418,7 +1433,7 @@ impl PaceClientCore {
             });
         };
 
-        let flags = if ns_active {
+        let flags = if effective_ns_active {
             AUDIO_FLAG_CLIENT_NS_ACTIVE
         } else {
             0
@@ -1521,6 +1536,17 @@ impl PaceClientCore {
         audio.processor.set_client_ns_active(active);
     }
 
+    /// Reports which Android hardware `AudioEffect` stages are currently active so `sonora`
+    /// disables overlapping software AEC3, AGC2, or NS submodules.
+    pub fn set_hardware_dsp_active(&self, aec_active: bool, agc_active: bool, ns_active: bool) {
+        let mut audio = self.audio.lock().expect("audio lock poisoned");
+        audio.processor.set_hardware_dsp_active(HardwareDspState {
+            aec_active,
+            agc_active,
+            ns_active,
+        });
+    }
+
     /// Returns a combined snapshot of adaptive jitter buffer metrics and client audio engine stats.
     pub fn audio_stats(&self) -> AudioStatsSnapshot {
         let jb_stats = {
@@ -1531,9 +1557,21 @@ impl PaceClientCore {
                 .expect("jitter_buffer lock poisoned");
             jb.stats()
         };
-        let (stream_delay_ms, capture_sample_rate_hz) = {
+        let (
+            stream_delay_ms,
+            capture_sample_rate_hz,
+            software_aec_active,
+            software_agc_active,
+            software_ns_active,
+        ) = {
             let audio = self.audio.lock().expect("audio lock poisoned");
-            (audio.stream_delay_ms, audio.capture_sample_rate_hz)
+            (
+                audio.stream_delay_ms,
+                audio.capture_sample_rate_hz,
+                audio.processor.software_aec_active(),
+                audio.processor.software_agc_active(),
+                audio.processor.software_ns_active(),
+            )
         };
 
         AudioStatsSnapshot {
@@ -1549,6 +1587,9 @@ impl PaceClientCore {
             uplink_frames_sent: self.shared.uplink_frames_sent.load(Ordering::Relaxed),
             downlink_frames_received: self.shared.downlink_frames_received.load(Ordering::Relaxed),
             client_ns_active: self.shared.client_ns_active.load(Ordering::SeqCst),
+            software_aec_active,
+            software_agc_active,
+            software_ns_active,
             stream_delay_ms,
             capture_sample_rate_hz,
         }
@@ -2711,6 +2752,99 @@ mod tests {
         assert_eq!(client.state(), ConnectionState::Disconnected);
 
         server_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn hardware_dsp_persists_across_rate_change_and_signals_hw_ns_on_wire() {
+        ensure_rustls_crypto_provider();
+
+        let id = ClientIdentity::generate().unwrap();
+        let client = PaceClientCore::new(id, ClientConfig::local_only(), None).unwrap();
+        client.set_hardware_dsp_active(true, false, true);
+
+        let server_ep = Endpoint::builder(presets::Minimal)
+            .alpns(vec![PACE_APP_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let server_addr = server_ep.addr();
+        let (hello_tx, hello_rx) = oneshot::channel::<bool>();
+        let (flags_tx, flags_rx) = oneshot::channel::<u8>();
+
+        let server_task = tokio::spawn(async move {
+            if let Some(inc) = server_ep.accept().await
+                && let Ok(conn) = inc.await
+                && let Ok((mut send, mut recv)) = conn.accept_bi().await
+                && let Ok(ControlFrame::AuthHello {
+                    client_ns_active, ..
+                }) = read_control_frame(&mut recv).await
+            {
+                let _ = hello_tx.send(client_ns_active);
+                let _ = write_control_frame(
+                    &mut send,
+                    &ControlFrame::AuthOk {
+                        device_id: "dev_hwdsp".to_string(),
+                        host_name: "hwdsp-host".to_string(),
+                    },
+                )
+                .await;
+                if let Ok(dgram) = conn.read_datagram().await
+                    && let Ok((hdr, _)) = AudioDatagramHeader::decode(&dgram)
+                {
+                    let _ = flags_tx.send(hdr.flags);
+                }
+            }
+            server_ep.close().await;
+        });
+
+        let host = PairedHostRecord {
+            host_endpoint_id: server_addr.id.to_string(),
+            device_id: "dev_hwdsp".to_string(),
+            host_name: "hwdsp-host".to_string(),
+            relay_url: None,
+            direct_addrs: server_addr
+                .ip_addrs()
+                .filter(|a| !a.ip().is_unspecified())
+                .map(ToString::to_string)
+                .collect(),
+            paired_at_ms: now_epoch_ms(),
+        };
+
+        // Connect with client_ns_active = false while hardware NS is stuck active.
+        client.connect(&host, false).await.unwrap();
+        let seen_hello_ns = tokio::time::timeout(Duration::from_secs(2), hello_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            seen_hello_ns,
+            "AuthHello must report client_ns_active=true when hardware NS is active"
+        );
+
+        // Switch capture rate 48 kHz -> 16 kHz and verify hardware DSP state is preserved
+        // and uplink datagram carries AUDIO_FLAG_CLIENT_NS_ACTIVE.
+        let pcm16 = sine_pcm16(16_000, 440.0, 0);
+        client.push_capture_pcm16(16_000, &pcm16).unwrap();
+
+        let stats = client.audio_stats();
+        assert_eq!(stats.capture_sample_rate_hz, 16_000);
+        assert!(!stats.software_aec_active);
+        assert!(stats.software_agc_active);
+        assert!(!stats.software_ns_active);
+
+        let wire_flags = tokio::time::timeout(Duration::from_secs(2), flags_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            wire_flags & AUDIO_FLAG_CLIENT_NS_ACTIVE,
+            0,
+            "uplink datagram must carry AUDIO_FLAG_CLIENT_NS_ACTIVE when hardware NS is active"
+        );
+
+        client.disconnect().await;
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }
