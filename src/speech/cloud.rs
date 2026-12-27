@@ -21,6 +21,30 @@ use tokio_util::sync::CancellationToken;
 
 type WsConn = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+fn iso639_language_code(raw: &str) -> Option<String> {
+    let primary = raw.trim().split(['-', '_']).next()?.trim();
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let lower = primary.to_ascii_lowercase();
+    (lower != "und").then_some(lower)
+}
+
+async fn read_http_json_response(resp: reqwest::Response) -> Result<Value> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json().await?);
+    }
+    let url = resp.url().to_string();
+    let body = resp.text().await.unwrap_or_default();
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        bail!("HTTP {status} for {url}");
+    }
+    let snippet: String = trimmed.chars().take(300).collect();
+    bail!("HTTP {status} for {url}: {snippet}");
+}
+
 fn http_to_ws_url(http_url: &str) -> String {
     if let Some(rest) = http_url.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -299,12 +323,15 @@ impl CloudSttClient {
                             .mime_str("audio/wav")?,
                     )
                     .text("model", self.model.clone())
-                    .text(
-                        "language",
-                        self.language.clone().unwrap_or_else(|| "en".to_string()),
-                    )
                     .text("response_format", "verbose_json")
                     .text("temperature", "0");
+                let groq_lang = match self.language.as_deref() {
+                    Some(raw) => iso639_language_code(raw),
+                    None => Some("en".to_string()),
+                };
+                if let Some(lang) = groq_lang {
+                    form = form.text("language", lang);
+                }
                 if !prompt_vocab.is_empty() {
                     form = form.text("prompt", prompt_vocab);
                 }
@@ -320,7 +347,7 @@ impl CloudSttClient {
                         .context("Missing GROQ_API_KEY for Groq Whisper STT")?;
                     req = req.bearer_auth(key);
                 }
-                let body: Value = req.send().await?.error_for_status()?.json().await?;
+                let body = read_http_json_response(req.send().await?).await?;
                 let (text, no_speech_prob, avg_logprob) = parse_groq_metadata(&body);
                 let audio_sec = body["duration"]
                     .as_f64()
@@ -387,7 +414,7 @@ impl CloudSttClient {
                         .context("Missing OPENROUTER_API_KEY for OpenRouter STT")?;
                     req = req.bearer_auth(key);
                 }
-                let body: Value = req.send().await?.error_for_status()?.json().await?;
+                let body = read_http_json_response(req.send().await?).await?;
                 Ok(parse_openrouter_metadata(
                     &body,
                     t0.elapsed().as_secs_f64() * 1000.0,
@@ -447,7 +474,7 @@ impl CloudSttClient {
                         .context("Missing OPENCODE_API_KEY for OpenCode Go audio STT")?;
                     req = req.bearer_auth(key);
                 }
-                let body: Value = req.send().await?.error_for_status()?.json().await?;
+                let body = read_http_json_response(req.send().await?).await?;
                 let msg = &body["choices"][0]["message"];
                 let text = msg["content"]
                     .as_str()
@@ -509,7 +536,7 @@ impl CloudSttClient {
                     req = req.header("Authorization", format!("Token {key}"));
                 }
 
-                let body: Value = req.send().await?.error_for_status()?.json().await?;
+                let body = read_http_json_response(req.send().await?).await?;
                 let (text, confidence, min_word_confidence, speaker_count) =
                     parse_deepgram_metadata(&body);
                 let audio_sec = body["metadata"]["duration"]
@@ -558,7 +585,7 @@ impl CloudSttClient {
                         .context("Missing MISTRAL_API_KEY for Mistral Voxtral STT")?;
                     req = req.bearer_auth(key);
                 }
-                let body: Value = req.send().await?.error_for_status()?.json().await?;
+                let body = read_http_json_response(req.send().await?).await?;
                 let text = body["text"].as_str().unwrap_or("").trim().to_string();
                 let audio_sec = body["usage"]["seconds"].as_f64().unwrap_or(fallback_sec);
                 let cost_usd = (audio_sec / 60.0) * 0.0035;
@@ -583,10 +610,8 @@ impl CloudSttClient {
                             .mime_str("audio/wav")?,
                     )
                     .text("model", self.model.clone());
-                if let Some(lang) = &self.language
-                    && !lang.is_empty()
-                {
-                    form = form.text("language", lang.clone());
+                if let Some(lang) = self.language.as_deref().and_then(iso639_language_code) {
+                    form = form.text("language", lang);
                 }
                 if !prompt_vocab.is_empty() {
                     form = form.text("prompt", prompt_vocab);
@@ -603,7 +628,7 @@ impl CloudSttClient {
                         .context("Missing OPENAI_API_KEY for OpenAI STT")?;
                     req = req.bearer_auth(key);
                 }
-                let body: Value = req.send().await?.error_for_status()?.json().await?;
+                let body = read_http_json_response(req.send().await?).await?;
                 let text = body["text"].as_str().unwrap_or("").trim().to_string();
                 Ok(SttTranscript::simple(
                     text,
@@ -1784,48 +1809,14 @@ mod tests {
 
     #[tokio::test]
     async fn openai_stt_roundtrip_on_loopback() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut header_end = None;
-            let mut content_len = 0usize;
-            loop {
-                let n = sock.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if header_end.is_none()
-                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    let end = pos + 4;
-                    header_end = Some(end);
-                    let hdr_str = String::from_utf8_lossy(&buf[..pos]);
-                    for line in hdr_str.lines() {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("content-length")
-                        {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                if let Some(end) = header_end
-                    && buf.len() >= end + content_len
-                {
-                    break;
-                }
-            }
-            buf
-        }
+        use tokio::io::AsyncWriteExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             // 1. Production-style /audio/transcriptions request
             let (mut sock1, _) = listener.accept().await.unwrap();
-            let raw1 = read_full_http_request(&mut sock1).await;
+            let raw1 = read_http_request(&mut sock1).await;
             let req1 = String::from_utf8_lossy(&raw1);
             assert!(
                 req1.starts_with("POST /v1/audio/transcriptions HTTP/1.1\r\n"),
@@ -1853,7 +1844,7 @@ mod tests {
 
             // 2. Simulator-mode /cloud-sim/openai/stt request with X-Sim-Transcript header
             let (mut sock2, _) = listener.accept().await.unwrap();
-            let raw2 = read_full_http_request(&mut sock2).await;
+            let raw2 = read_http_request(&mut sock2).await;
             let req2 = String::from_utf8_lossy(&raw2);
             assert!(
                 req2.starts_with("POST /cloud-sim/openai/stt HTTP/1.1\r\n"),
@@ -2041,7 +2032,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let _ = read_http_request(&mut sock).await;
-            let body = r#"{"error":{"message":"unsupported language: en-IN","code":"invalid_language"}}"#;
+            let body =
+                r#"{"error":{"message":"unsupported language: en-IN","code":"invalid_language"}}"#;
             let resp = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
