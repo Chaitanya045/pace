@@ -1,0 +1,153 @@
+{
+  "host_uptime_before": "17:01:28 up 14 days,  6:56,  1 user,  load average: 9.55, 7.33, 4.54",
+  "host_nproc": 8,
+  "runs_per_side": 5,
+  "before_runs": [
+    {
+      "run": 1,
+      "cold_launch_total_ms": 1712,
+      "host_sessions_on_open": 0,
+      "walk_service_running_on_open": true,
+      "walk_service_fg_on_open": false,
+      "pss_kb_2_5s_after_open": 103365
+    },
+    {
+      "run": 2,
+      "cold_launch_total_ms": 1751,
+      "host_sessions_on_open": 1,
+      "walk_service_running_on_open": true,
+      "walk_service_fg_on_open": true,
+      "pss_kb_2_5s_after_open": 107713
+    },
+    {
+      "run": 3,
+      "cold_launch_total_ms": 1414,
+      "host_sessions_on_open": 1,
+      "walk_service_running_on_open": true,
+      "walk_service_fg_on_open": true,
+      "pss_kb_2_5s_after_open": 107287
+    },
+    {
+      "run": 4,
+      "cold_launch_total_ms": 1619,
+      "host_sessions_on_open": 0,
+      "walk_service_running_on_open": true,
+      "walk_service_fg_on_open": false,
+      "pss_kb_2_5s_after_open": 102394
+    },
+    {
+      "run": 5,
+      "cold_launch_total_ms": 2610,
+      "host_sessions_on_open": 0,
+      "walk_service_running_on_open": true,
+      "walk_service_fg_on_open": false,
+      "pss_kb_2_5s_after_open": 103572
+    }
+  ],
+  "after_runs": [
+    {
+      "run": 1,
+      "cold_launch_total_ms": 1664,
+      "host_sessions_on_open": 0,
+      "walk_service_running_on_open": false,
+      "walk_service_fg_on_open": false,
+      "pss_kb_2_5s_after_open": 84060,
+      "join_to_service_active_ms": null,
+      "leave_to_service_stopped_ms": null,
+      "walk_service_after_join": false,
+      "walk_service_after_leave": true
+    },
+    {
+      "run": 2,
+      "cold_launch_total_ms": 1597,
+      "host_sessions_on_open": 0,
+      "walk_service_running_on_open": false,
+      "walk_service_fg_on_open": false,
+      "pss_kb_2_5s_after_open": 83982,
+      "join_to_service_active_ms": 256.0,
+      "leave_to_service_stopped_ms": 304.8,
+      "walk_service_after_join": true,
+      "walk_service_after_leave": false
+    },
+    {
+      "run": 3,
+      "cold_launch_total_ms": 1329,
+      "host_sessions_on_open": 0,
+      "walk_service_running_on_open": false,
+      "walk_service_fg_on_open": false,
+      "pss_kb_2_5s_after_open": 83515,
+      "join_to_service_active_ms": 1424.1,
+      "leave_to_service_stopped_ms": 257.4,
+      "walk_service_after_join": true,
+      "walk_service_after_leave": false
+    },
+    {
+      "run": 4,
+      "cold_launch_total_ms": 2522,
+      "host_sessions_on_open": 0,
+      "walk_service_running_on_open": false,
+      "walk_service_fg_on_open": false,
+      "pss_kb_2_5s_after_open": 83628,
+      "join_to_service_active_ms": 688.0,
+      "leave_to_service_stopped_ms": 460.6,
+      "walk_service_after_join": true,
+      "walk_service_after_leave": false
+    },
+    {
+      "run": 5,
+      "cold_launch_total_ms": 2373,
+      "host_sessions_on_open": 0,
+      "walk_service_running_on_open": false,
+      "walk_service_fg_on_open": false,
+      "pss_kb_2_5s_after_open": 83471,
+      "join_to_service_active_ms": 574.4,
+      "leave_to_service_stopped_ms": 373.1,
+      "walk_service_after_join": true,
+      "walk_service_after_leave": false
+    }
+  ],
+  "errors": 1,
+  "fatal_crash_lines": [],
+  "summary": {
+    "before_cold_launch_ms": {
+      "median": 1712,
+      "min": 1414,
+      "max": 2610,
+      "n": 5
+    },
+    "after_cold_launch_ms": {
+      "median": 1664,
+      "min": 1329,
+      "max": 2522,
+      "n": 5
+    },
+    "before_pss_kb": {
+      "median": 103572,
+      "min": 102394,
+      "max": 107713,
+      "n": 5
+    },
+    "after_pss_kb": {
+      "median": 83628,
+      "min": 83471,
+      "max": 84060,
+      "n": 5
+    },
+    "before_host_sessions_on_open_total": 2,
+    "after_host_sessions_on_open_total": 0,
+    "before_walk_service_on_open_count": 5,
+    "after_walk_service_on_open_count": 0,
+    "after_join_to_service_active_ms": {
+      "median": 631.2,
+      "min": 256.0,
+      "max": 1424.1,
+      "n": 4
+    },
+    "after_leave_to_service_stopped_ms": {
+      "median": 338.95000000000005,
+      "min": 257.4,
+      "max": 460.6,
+      "n": 4
+    }
+  }
+}
