@@ -79,7 +79,13 @@ fun ModelsAudioSheet(
     onSelectListeningMode: (GatewayListeningMode) -> Unit,
     onSelectNoiseSuppression: (clientNsActive: Boolean) -> Unit,
     onRefreshCatalog: () -> Unit,
-    onSelectAgentModel: (harnessId: String, modelId: String) -> Unit,
+    onSelectAgentModel: (
+        harnessId: String,
+        modelId: String,
+        providerInstanceId: String?,
+        reasoningOptionId: String?,
+        reasoningValue: String?,
+    ) -> Unit,
     onSelectSttModel: (mode: String, provider: String, modelId: String?) -> Unit,
     onSelectTtsModel: (mode: String, provider: String, modelId: String?, voice: String?) -> Unit,
     onBrowseWorkspaces: (path: String?) -> Unit,
@@ -257,7 +263,13 @@ private fun AudioTabContent(
     onSelectListeningMode: (GatewayListeningMode) -> Unit,
     onSelectNoiseSuppression: (clientNsActive: Boolean) -> Unit,
     onRefreshCatalog: () -> Unit,
-    onSelectAgentModel: (harnessId: String, modelId: String) -> Unit,
+    onSelectAgentModel: (
+        harnessId: String,
+        modelId: String,
+        providerInstanceId: String?,
+        reasoningOptionId: String?,
+        reasoningValue: String?,
+    ) -> Unit,
     onSelectSttModel: (mode: String, provider: String, modelId: String?) -> Unit,
     onSelectTtsModel: (mode: String, provider: String, modelId: String?, voice: String?) -> Unit,
 ) {
@@ -347,9 +359,15 @@ private fun AudioTabContent(
 
     ModelCatalogList(
         state = state,
-        onSelectAgentModel = { harnessId, modelId ->
+        onSelectAgentModel = { harnessId, modelId, providerInstanceId, reasoningOptionId, reasoningValue ->
             haptics.segmentTick()
-            onSelectAgentModel(harnessId, modelId)
+            onSelectAgentModel(
+                harnessId,
+                modelId,
+                providerInstanceId,
+                reasoningOptionId,
+                reasoningValue,
+            )
         },
         onSelectSttModel = { mode, provider, modelId ->
             haptics.segmentTick()
@@ -369,7 +387,13 @@ private fun AudioTabContent(
 @Composable
 private fun ModelCatalogList(
     state: PaceUiState,
-    onSelectAgentModel: (harnessId: String, modelId: String) -> Unit,
+    onSelectAgentModel: (
+        harnessId: String,
+        modelId: String,
+        providerInstanceId: String?,
+        reasoningOptionId: String?,
+        reasoningValue: String?,
+    ) -> Unit,
     onSelectSttModel: (mode: String, provider: String, modelId: String?) -> Unit,
     onSelectTtsModel: (mode: String, provider: String, modelId: String?, voice: String?) -> Unit,
 ) {
@@ -393,29 +417,73 @@ private fun ModelCatalogList(
 
     when (state.activeModelCategory) {
         ModelCategory.AGENT -> {
-            val harnesses = resolveDisplayHarnesses(catalog.agent)
+            val activeHarness = state.activeConfig.coordinator.harness
+            val harnesses = resolveDisplayHarnesses(catalog.agent, activeHarness)
             if (harnesses.isEmpty()) {
                 EmptyCatalogRow("No agent models available")
                 return
             }
-            val showGroupLabels = harnesses.size > 1
-            val activeHarness = state.activeConfig.coordinator.harness
+            val showGroupLabels = harnesses.size > 1 || harnesses.any { !it.available }
             val activeModel = state.activeConfig.coordinator.model.orEmpty()
+            val activeSelection = state.activeConfig.coordinator.modelSelection
 
             harnesses.forEachIndexed { groupIndex, harness ->
                 if (showGroupLabels) {
-                    SectionLabel(
-                        text = harness.label.ifBlank { harness.id },
-                        modifier = Modifier.padding(
-                            top = if (groupIndex == 0) PaceSpacing.Xs else PaceSpacing.Sm,
-                            bottom = PaceSpacing.Xxs,
-                        ),
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                top = if (groupIndex == 0) PaceSpacing.Xs else PaceSpacing.Sm,
+                                bottom = PaceSpacing.Xxs,
+                            ),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SectionLabel(text = harness.label.ifBlank { harness.id })
+                        if (!harness.available) {
+                            Text(
+                                text = if (harness.id.equals("t3code", ignoreCase = true)) {
+                                    "Needs token"
+                                } else {
+                                    "Unavailable"
+                                },
+                                style = PaceTypography.caption,
+                                color = PaceColors.InkMuted,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
                 harness.models.forEachIndexed { idx, option ->
-                    val isActive = option.id.equals(activeModel, ignoreCase = true) &&
-                        (activeHarness.isBlank() || harness.id.equals(activeHarness, ignoreCase = true))
+                    val harnessMatches = activeHarness.isBlank() ||
+                        harness.id.equals(activeHarness, ignoreCase = true)
+                    val isActive = harnessMatches && if (
+                        harness.id.equals("t3code", ignoreCase = true) &&
+                        activeSelection != null &&
+                        activeSelection.model.isNotBlank()
+                    ) {
+                        option.id.equals(activeSelection.model, ignoreCase = true) &&
+                            (
+                                option.providerInstanceId.isNullOrBlank() ||
+                                    activeSelection.instanceId.isBlank() ||
+                                    option.providerInstanceId.equals(
+                                        activeSelection.instanceId,
+                                        ignoreCase = true,
+                                    )
+                                )
+                    } else {
+                        option.id.equals(activeModel, ignoreCase = true)
+                    }
+                    val reasoning = option.reasoningOption?.takeIf { it.values.isNotEmpty() }
+                    val selectedReasoningId = reasoning?.let { opt ->
+                        activeSelection?.optionValue(opt.id)?.takeIf { currentVal ->
+                            opt.values.any { it.id.equals(currentVal, ignoreCase = true) }
+                        } ?: opt.defaultValue?.takeIf { defVal ->
+                            opt.values.any { it.id.equals(defVal, ignoreCase = true) }
+                        } ?: opt.values.first().id
+                    }
                     val badge = option.badges.firstOrNull()
+                        ?: option.providerLabel?.takeIf { it.isNotBlank() }
                         ?: harness.badges.firstOrNull { it.equals("CLI", ignoreCase = true) }
 
                     ModelSelectionRow(
@@ -423,8 +491,43 @@ private fun ModelCatalogList(
                         tag = badge,
                         tagColor = PaceColors.InkMuted,
                         selected = isActive,
-                        onClick = { onSelectAgentModel(harness.id, option.id) },
+                        onClick = {
+                            onSelectAgentModel(
+                                harness.id,
+                                option.id,
+                                option.providerInstanceId,
+                                reasoning?.id,
+                                selectedReasoningId,
+                            )
+                        },
                     )
+                    if (isActive && reasoning != null && selectedReasoningId != null) {
+                        val selectedValueObj = reasoning.values.firstOrNull {
+                            it.id.equals(selectedReasoningId, ignoreCase = true)
+                        } ?: reasoning.values.first()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = PaceSpacing.Sm),
+                            verticalArrangement = Arrangement.spacedBy(PaceSpacing.Xxs),
+                        ) {
+                            SectionLabel(text = reasoning.label.ifBlank { "Reasoning" })
+                            SegmentedControl(
+                                options = reasoning.values,
+                                selected = selectedValueObj,
+                                label = { item -> item.label.ifBlank { item.id } },
+                                onSelect = { chosen ->
+                                    onSelectAgentModel(
+                                        harness.id,
+                                        option.id,
+                                        option.providerInstanceId,
+                                        reasoning.id,
+                                        chosen.id,
+                                    )
+                                },
+                            )
+                        }
+                    }
                     if (idx < harness.models.lastIndex || groupIndex < harnesses.lastIndex) {
                         HairlineDivider()
                     }
@@ -1456,12 +1559,15 @@ private fun PairedDeviceRow(
     }
 }
 
-private fun resolveDisplayHarnesses(
+internal fun resolveDisplayHarnesses(
     harnesses: List<AgentHarnessCatalogDto>,
+    activeHarness: String = "",
 ): List<AgentHarnessCatalogDto> {
     val withModels = harnesses.filter { it.models.isNotEmpty() }
-    val available = withModels.filter { it.available }
-    return if (available.isNotEmpty()) available else withModels
+    val visible = withModels.filter {
+        it.available || (activeHarness.isNotBlank() && it.id.equals(activeHarness, ignoreCase = true))
+    }
+    return if (visible.isNotEmpty()) visible else withModels
 }
 
 private fun isSttEntryActive(

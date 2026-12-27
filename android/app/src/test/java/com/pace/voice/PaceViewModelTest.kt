@@ -558,13 +558,32 @@ class PaceViewModelTest {
     fun configEnrollmentAndDeviceActionsSendExpectedPatchesAndCalls() = runTest(testDispatcher) {
         val (vm, gw) = createConnectedViewModel()
 
-        // selectAgentModel
-        vm.selectAgentModel(harnessId = "t3code", modelId = "google/gemini-2.5-pro")
+        // selectAgentModel with structured T3 model_selection + thought_level
+        vm.selectAgentModel(
+            harnessId = "t3code",
+            modelId = "gemini-4-neon",
+            providerInstanceId = "antigravity",
+            reasoningOptionId = "thought_level",
+            reasoningValue = "high",
+        )
         advanceUntilIdle()
-        val modelPatch = PaceJson.parseToJsonElement(gw.configPatches.last()).jsonObject
-        val coordObj = modelPatch["coordinator"]!!.jsonObject
-        assertEquals("t3code", coordObj["harness"]?.jsonPrimitive?.content)
-        assertEquals("google/gemini-2.5-pro", coordObj["model"]?.jsonPrimitive?.content)
+        val t3Patch = PaceJson.parseToJsonElement(gw.configPatches.last()).jsonObject
+        val t3Coord = t3Patch["coordinator"]!!.jsonObject
+        assertEquals("t3code", t3Coord["harness"]?.jsonPrimitive?.content)
+        assertEquals("gemini-4-neon", t3Coord["model"]?.jsonPrimitive?.content)
+        val selObj = t3Coord["model_selection"]!!.jsonObject
+        assertEquals("antigravity", selObj["instanceId"]?.jsonPrimitive?.content)
+        assertEquals("gemini-4-neon", selObj["model"]?.jsonPrimitive?.content)
+        assertEquals("high", selObj["options"]!!.jsonObject["thought_level"]?.jsonPrimitive?.content)
+
+        // Switching to CLI harness clears stale T3 model_selection
+        vm.selectAgentModel(harnessId = "claude", modelId = "opus")
+        advanceUntilIdle()
+        val cliPatch = PaceJson.parseToJsonElement(gw.configPatches.last()).jsonObject
+        val cliCoord = cliPatch["coordinator"]!!.jsonObject
+        assertEquals("claude", cliCoord["harness"]?.jsonPrimitive?.content)
+        assertEquals("opus", cliCoord["model"]?.jsonPrimitive?.content)
+        assertEquals("null", cliCoord["model_selection"].toString())
 
         // selectWorkspace
         vm.selectWorkspace("/workspace/work/other-repo")

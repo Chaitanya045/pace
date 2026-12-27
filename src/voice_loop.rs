@@ -199,8 +199,8 @@ pub enum PipelineControl {
         reply_tx: tokio::sync::oneshot::Sender<Result<VoiceprintProfile>>,
     },
     ReloadSpeech {
-        stt: Arc<Mutex<LiveStt>>,
-        tts: Arc<LiveTts>,
+        stt: Option<Arc<Mutex<LiveStt>>>,
+        tts: Option<Arc<LiveTts>>,
         ddsd: Arc<DdsdGate>,
         kws: Option<Zipformer2Kws>,
         speaker_verifier: Option<Arc<Mutex<SpeakerVerifier>>>,
@@ -1697,8 +1697,12 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                             host_denoiser,
                             client_ns_active,
                         ));
-                        stt = new_stt;
-                        tts = new_tts;
+                        if let Some(replacement_stt) = new_stt {
+                            stt = replacement_stt;
+                        }
+                        if let Some(replacement_tts) = new_tts {
+                            tts = replacement_tts;
+                        }
                         ddsd = new_ddsd;
                         kws = new_kws;
                         speaker_verifier = new_sv;
@@ -5212,8 +5216,8 @@ mod tests {
         let (rs_tx, rs_rx) = tokio::sync::oneshot::channel();
         ctrl_tx
             .send(PipelineControl::ReloadSpeech {
-                stt: stt2,
-                tts: tts2,
+                stt: Some(stt2),
+                tts: Some(tts2),
                 ddsd: ddsd2,
                 kws: None,
                 speaker_verifier: None,
@@ -5610,8 +5614,8 @@ mod tests {
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                 ctrl_tx
                     .send(PipelineControl::ReloadSpeech {
-                        stt: make_stub_stt(),
-                        tts,
+                        stt: Some(make_stub_stt()),
+                        tts: Some(tts),
                         ddsd,
                         kws: None,
                         speaker_verifier: None,

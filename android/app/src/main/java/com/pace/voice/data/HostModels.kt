@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
@@ -94,11 +95,26 @@ data class DdsdConfigDto(
 )
 
 @Serializable
+data class T3ModelSelectionDto(
+    @SerialName("instanceId") val instanceId: String = "",
+    @SerialName("model") val model: String = "",
+    @SerialName("options") val options: JsonObject? = null,
+) {
+    fun optionValue(optionId: String): String? =
+        options?.get(optionId)?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null }
+
+    fun firstReasoningValue(): String? =
+        listOf("thought_level", "effort", "reasoningEffort", "variant")
+            .firstNotNullOfOrNull { optionValue(it) }
+}
+
+@Serializable
 data class CoordinatorConfigDto(
     @SerialName("harness") val harness: String = "t3code",
     @SerialName("workspace_dir") val workspaceDir: String? = null,
     @SerialName("model") val model: String? = null,
     @SerialName("title") val title: String = "PACE Voice",
+    @SerialName("model_selection") val modelSelection: T3ModelSelectionDto? = null,
 )
 
 @Serializable
@@ -204,10 +220,27 @@ data class AgentHarnessCatalogDto(
 )
 
 @Serializable
+data class AgentOptionValueDto(
+    @SerialName("id") val id: String,
+    @SerialName("label") val label: String = "",
+)
+
+@Serializable
+data class AgentReasoningOptionDto(
+    @SerialName("id") val id: String,
+    @SerialName("label") val label: String = "Reasoning",
+    @SerialName("default_value") val defaultValue: String? = null,
+    @SerialName("values") val values: List<AgentOptionValueDto> = emptyList(),
+)
+
+@Serializable
 data class AgentModelOptionDto(
     @SerialName("id") val id: String,
     @SerialName("label") val label: String,
     @SerialName("badges") val badges: List<String> = emptyList(),
+    @SerialName("provider_instance_id") val providerInstanceId: String? = null,
+    @SerialName("provider_label") val providerLabel: String? = null,
+    @SerialName("reasoning_option") val reasoningOption: AgentReasoningOptionDto? = null,
 )
 
 // ---------------------------------------------------------------------------
@@ -270,6 +303,7 @@ data class PairedDeviceDto(
 data class ConfigApplyResponseDto(
     @SerialName("applied") val applied: Boolean = false,
     @SerialName("superseded") val superseded: Boolean? = null,
+    @SerialName("reloading") val reloading: Boolean = false,
     @SerialName("download_job_id") val downloadJobId: String? = null,
     @SerialName("active_config") val activeConfig: ActiveConfigDto = ActiveConfigDto(),
 )
