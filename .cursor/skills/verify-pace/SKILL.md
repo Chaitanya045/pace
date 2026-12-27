@@ -1,11 +1,11 @@
 ---
 name: verify-pace
-description: "Verify PACE v0.1.1 (pace-voice / pace CLI and native Android app) end to end: launch the isolated T3 Code v2 simulator, run read-only doctor checks, drive setup, enroll, install-skill, init, QR-first Iroh Android app transport (`app-selftest`, `pair`, `devices`), Android Jetpack Compose client build/lint/unit tests and isolated emulator verification, multi-harness backend checks, coordinator thread binding, approval hydration and policies, intentional-voice gating (S6) with dual-tap GTCRN denoising, and local/hybrid/cloud/T3 audio.cpp speech modes, capture proof artifacts, and tear down cleanly. Use when modifying PACE CLI, Android app (`android/`), `crates/pace-client-core`, setup, skills, assets, speech pipelines, intentional-voice gating, enrollment, approval rules, coordinator or CLI harness backends, pairing, control plane, or Iroh app transport."
+description: "Verify PACE v0.1.2 (pace-voice / pace CLI and native Android app) end to end: launch the isolated T3 Code v2 simulator, run read-only doctor checks, drive setup, enroll, install-skill, init, QR-first Iroh Android app transport (`app-selftest`, `pair`, `devices`), Android Jetpack Compose client build/lint/unit tests and isolated emulator verification, multi-harness backend checks, coordinator thread binding, approval hydration and policies, intentional-voice gating (S6) with dual-tap GTCRN denoising, and local/hybrid/cloud/T3 audio.cpp speech modes, capture proof artifacts, and tear down cleanly. Use when modifying PACE CLI, Android app (`android/`), `crates/pace-client-core`, setup, skills, assets, speech pipelines, intentional-voice gating, enrollment, approval rules, coordinator or CLI harness backends, pairing, control plane, or Iroh app transport."
 ---
 
 # Verify PACE
 
-PACE is a single-binary Rust CLI and voice bridge (`pace`, built from crate `pace-voice` v0.1.1) that connects hands-free audio from the PACE Android app over Iroh 1.7 QUIC (`pace/app/1`) to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or a custom CLI coding agent, guided by the portable `pace-voice` Agent Skill, dual-tap GTCRN host noise suppression, and a four-stage intentional-voice gating pipeline. Primary user surfaces are `pace` (defaults to `start`), `pace setup`, `pace pair`, `pace devices`, `pace enroll`, `pace install-skill`, `pace init`, `pace doctor`, `pace start`, `pace repl`, `pace sim`, and `pace app-selftest`.
+PACE is a single-binary Rust CLI and voice bridge (`pace`, built from crate `pace-voice` v0.1.2) that connects hands-free audio from the PACE Android app over Iroh 1.7 QUIC (`pace/app/1`) to T3 Code v2, OpenCode CLI, Claude Code CLI, Codex CLI, or a custom CLI coding agent, guided by the portable `pace-voice` Agent Skill, dual-tap GTCRN host noise suppression, and a four-stage intentional-voice gating pipeline. Primary user surfaces are `pace` (defaults to `start`), `pace setup`, `pace pair`, `pace devices`, `pace enroll`, `pace install-skill`, `pace init`, `pace doctor`, `pace start`, `pace repl`, `pace sim`, and `pace app-selftest`.
 
 ## Launch
 
@@ -28,7 +28,7 @@ Run each verification with a unique `--run-id` and `--port`. Do not drive a simu
 
 ## Doctor
 
-Run the read-only health check first whenever starting a run or investigating a failure. It confirms the recorded simulator PID is alive, `/sim/state` answers, the release binary reports `0.1.1`, and `pace doctor --json` validates config, `audio.host_denoiser`, `listening` state, coordinator settings, secrets, asset paths (including `gtcrn_simple_onnx`), and Iroh transport metadata without modifying state or printing secret values. By default `control-pace.sh doctor` probes `http://127.0.0.1:<sim_port>` instead of live `:3773`.
+Run the read-only health check first whenever starting a run or investigating a failure. It confirms the recorded simulator PID is alive, `/sim/state` answers, the release binary reports `0.1.2`, and `pace doctor --json` validates config, `audio.host_denoiser`, `listening` state, coordinator settings, secrets, asset paths (including `gtcrn_simple_onnx`), and Iroh transport metadata without modifying state or printing secret values. By default `control-pace.sh doctor` probes `http://127.0.0.1:<sim_port>` instead of live `:3773`.
 
 ```sh
 .cursor/skills/verify-pace/scripts/control-pace.sh doctor --run-id dev1 --assets-dir "$PACE_ASSETS_DIR"
