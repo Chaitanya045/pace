@@ -82,6 +82,9 @@ data class GatewayAudioStats(
     val uplinkFramesSent: Long = 0L,
     val downlinkFramesReceived: Long = 0L,
     val clientNsActive: Boolean = false,
+    val softwareAecActive: Boolean = true,
+    val softwareAgcActive: Boolean = true,
+    val softwareNsActive: Boolean = false,
     val streamDelayMs: Int = 0,
     val captureSampleRateHz: Int = 48_000,
 )
@@ -106,6 +109,7 @@ interface PaceClientGateway : AutoCloseable {
     fun pollPlaybackPcm16(): List<Short>
     fun setStreamDelayMs(delayMs: Int)
     fun setClientNsActive(active: Boolean)
+    fun setHardwareDspActive(aecActive: Boolean, agcActive: Boolean, nsActive: Boolean)
     fun audioStats(): GatewayAudioStats
 
     suspend fun pairWithQr(pairingUri: String, deviceName: String): StoredPairedHost
@@ -194,6 +198,14 @@ class RealPaceClientGateway(
 
     override fun setClientNsActive(active: Boolean) = withGatewayErrors {
         client.setClientNsActive(active)
+    }
+
+    override fun setHardwareDspActive(
+        aecActive: Boolean,
+        agcActive: Boolean,
+        nsActive: Boolean,
+    ) = withGatewayErrors {
+        client.setHardwareDspActive(aecActive, agcActive, nsActive)
     }
 
     override fun audioStats(): GatewayAudioStats = withGatewayErrors {
@@ -481,6 +493,9 @@ private fun AudioStatsFfi.toGateway(): GatewayAudioStats = GatewayAudioStats(
     uplinkFramesSent = uplinkFramesSent.toLong(),
     downlinkFramesReceived = downlinkFramesReceived.toLong(),
     clientNsActive = clientNsActive,
+    softwareAecActive = softwareAecActive,
+    softwareAgcActive = softwareAgcActive,
+    softwareNsActive = softwareNsActive,
     streamDelayMs = streamDelayMs,
     captureSampleRateHz = captureSampleRateHz.toInt(),
 )

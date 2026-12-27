@@ -55,7 +55,6 @@ class PaceAudioEngine(context: Context) {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val speakerphoneFallback = AtomicBoolean(false)
-    private val clientNsActive = AtomicBoolean(false)
     private val audioFocusPaused = AtomicBoolean(false)
 
     private val _audioRoute = MutableStateFlow(AudioRoute.PHONE)
@@ -78,6 +77,9 @@ class PaceAudioEngine(context: Context) {
 
     private val _hardwareAecActive = MutableStateFlow(false)
     val hardwareAecActive: StateFlow<Boolean> = _hardwareAecActive.asStateFlow()
+
+    private val _hardwareAgcActive = MutableStateFlow(false)
+    val hardwareAgcActive: StateFlow<Boolean> = _hardwareAgcActive.asStateFlow()
 
     private val _hardwareNsActive = MutableStateFlow(false)
     val hardwareNsActive: StateFlow<Boolean> = _hardwareNsActive.asStateFlow()
@@ -185,27 +187,6 @@ class PaceAudioEngine(context: Context) {
         if (muted) {
             _uplinkLevelDb.value = QUIET_FLOOR_DB
             publishCombinedLevel()
-        }
-    }
-
-    /**
-     * Configures whether client-side noise suppression is active. When `false` (Host GTCRN mode),
-     * hardware [NoiseSuppressor] is disabled to avoid double-denoising before GTCRN; when `true`,
-     * hardware [NoiseSuppressor] is enabled (when available) to assist client-side suppression.
-     */
-    fun setClientNsActive(active: Boolean) {
-        clientNsActive.set(active)
-        synchronized(stateLock) {
-            val ns = hardwareNs
-            if (ns != null) {
-                runCatching { ns.enabled = active }
-                    .onFailure { err ->
-                        Log.w(TAG, "Failed to update hardware NoiseSuppressor: ${err.message}")
-                    }
-                _hardwareNsActive.value = active && runCatching { ns.enabled }.getOrDefault(false)
-            } else {
-                _hardwareNsActive.value = false
-            }
         }
     }
 
@@ -337,7 +318,7 @@ class PaceAudioEngine(context: Context) {
                 isDaemon = true
             }
 
-            synchronized(stateLock) {
+            val (hwAec, hwAgc, hwNs) = synchronized(stateLock) {
                 activeGateway = gateway
                 activeSampleRateHz = sampleRateHz
                 audioRecord = record
@@ -347,6 +328,17 @@ class PaceAudioEngine(context: Context) {
                 attachAudioEffectsLocked(record.audioSessionId)
                 running.set(true)
                 _isRunning.value = true
+                Triple(_hardwareAecActive.value, _hardwareAgcActive.value, _hardwareNsActive.value)
+            }
+
+            runCatching {
+                gateway.setHardwareDspActive(
+                    aecActive = hwAec,
+                    agcActive = hwAgc,
+                    nsActive = hwNs,
+                )
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to sync hardware DSP state with core: ${err.message}")
             }
 
             capThread.start()
@@ -369,6 +361,7 @@ class PaceAudioEngine(context: Context) {
         val track: AudioTrack?
         val capThread: Thread?
         val playThread: Thread?
+        val previousGateway: PaceClientGateway?
         val wasActive: Boolean
 
         synchronized(stateLock) {
@@ -387,6 +380,7 @@ class PaceAudioEngine(context: Context) {
             track = audioTrack
             capThread = captureThread
             playThread = playbackThread
+            previousGateway = activeGateway
 
             audioRecord = null
             audioTrack = null
@@ -428,6 +422,13 @@ class PaceAudioEngine(context: Context) {
 
         synchronized(stateLock) {
             releaseAudioEffectsLocked()
+        }
+        runCatching {
+            previousGateway?.setHardwareDspActive(
+                aecActive = false,
+                agcActive = false,
+                nsActive = false,
+            )
         }
 
         if (record != null) {
@@ -937,29 +938,36 @@ class PaceAudioEngine(context: Context) {
             }
         }
 
+        // Explicitly disable legacy platform AutomaticGainControl so sonora AGC2 is the single
+        // gain controller (never double-stacked). Read back actual state in case a vendor HAL
+        // refuses disabling so sonora can yield instead of stacking.
         val agcAvailable = runCatching { AutomaticGainControl.isAvailable() }.getOrDefault(false)
         if (agcAvailable) {
             val agc = runCatching { AutomaticGainControl.create(audioSessionId) }
                 .onFailure { err -> Log.w(TAG, "AutomaticGainControl.create failed: ${err.message}") }
                 .getOrNull()
             if (agc != null) {
-                runCatching { agc.enabled = true }
+                runCatching { agc.enabled = false }
                     .onFailure { err -> Log.w(TAG, "AutomaticGainControl.enabled failed: ${err.message}") }
                 hardwareAgc = agc
+                _hardwareAgcActive.value = runCatching { agc.enabled }.getOrDefault(false)
             }
         }
 
+        // Explicitly disable platform NoiseSuppressor in both Host GTCRN and Client NS modes so
+        // sonora WebRTC High NS owns Client NS (in canonical HPF -> AEC -> NS -> AGC2 order) and
+        // Host GTCRN owns Host NS without double-denoising. Read back actual state in case a
+        // vendor HAL forces it on so core can yield and signal the host to bypass GTCRN.
         val nsAvailable = runCatching { NoiseSuppressor.isAvailable() }.getOrDefault(false)
         if (nsAvailable) {
             val ns = runCatching { NoiseSuppressor.create(audioSessionId) }
                 .onFailure { err -> Log.w(TAG, "NoiseSuppressor.create failed: ${err.message}") }
                 .getOrNull()
             if (ns != null) {
-                val enableNs = clientNsActive.get()
-                runCatching { ns.enabled = enableNs }
+                runCatching { ns.enabled = false }
                     .onFailure { err -> Log.w(TAG, "NoiseSuppressor.enabled failed: ${err.message}") }
                 hardwareNs = ns
-                _hardwareNsActive.value = enableNs && runCatching { ns.enabled }.getOrDefault(false)
+                _hardwareNsActive.value = runCatching { ns.enabled }.getOrDefault(false)
             }
         }
     }
@@ -972,6 +980,7 @@ class PaceAudioEngine(context: Context) {
         hardwareAgc?.let { effect -> runCatching { effect.release() } }
         hardwareAgc = null
         _hardwareAecActive.value = false
+        _hardwareAgcActive.value = false
         _hardwareNsActive.value = false
     }
 

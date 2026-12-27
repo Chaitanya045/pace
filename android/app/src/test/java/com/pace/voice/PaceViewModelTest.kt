@@ -341,6 +341,156 @@ class PaceViewModelTest {
         assertEquals("GTCRN", vm.uiState.value.denoiserLabel)
     }
 
+    @Test
+    fun connectReconcilesClientNsWhenHostDenoiserIsOff() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+            clientNsActive = false,
+        )
+        val gateways = mutableListOf<FakePaceClientGateway>()
+        val vm = createViewModel(
+            vault = vault,
+            createdGateways = gateways,
+            configureGateway = { gw ->
+                gw.snapshotJson = buildSnapshotJson(
+                    setupPending = false,
+                    onboardingComplete = true,
+                    hostDenoiser = "off",
+                )
+            },
+        )
+
+        vm.initialize()
+        advanceUntilIdle()
+
+        val gw = gateways.single()
+        assertTrue(vm.uiState.value.clientNsActive)
+        assertEquals("Client NS", vm.uiState.value.denoiserLabel)
+        assertTrue(vault.loadClientNsActive())
+        assertEquals(true, gw.clientNsValues.lastOrNull())
+    }
+
+    @Test
+    fun configUpdatedReconcilesClientNsWithHostDenoiser() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+            clientNsActive = false,
+        )
+        val (vm, gw) = createConnectedViewModel(vault = vault)
+        assertFalse(vm.uiState.value.clientNsActive)
+
+        gw.emitEvent(
+            "config.updated",
+            """{"active_config":{"audio":{"host_denoiser":"off"}}}""",
+        )
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.clientNsActive)
+        assertEquals("Client NS", vm.uiState.value.denoiserLabel)
+        assertTrue(vault.loadClientNsActive())
+        assertEquals(true, gw.clientNsValues.lastOrNull())
+
+        gw.emitEvent(
+            "config.updated",
+            """{"active_config":{"audio":{"host_denoiser":"gtcrn"}}}""",
+        )
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.clientNsActive)
+        assertEquals("GTCRN", vm.uiState.value.denoiserLabel)
+        assertFalse(vault.loadClientNsActive())
+        assertEquals(false, gw.clientNsValues.lastOrNull())
+    }
+
+    @Test
+    fun offlineNoiseSuppressionTogglePushesHostDenoiserOnReconnect() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+            clientNsActive = true,
+        )
+        val gateways = mutableListOf<FakePaceClientGateway>()
+        val vm = createViewModel(
+            vault = vault,
+            createdGateways = gateways,
+            configureGateway = { gw ->
+                gw.snapshotJson = buildSnapshotJson(
+                    setupPending = false,
+                    onboardingComplete = true,
+                    hostDenoiser = "off",
+                )
+            },
+        )
+
+        // Toggle to Host GTCRN while disconnected, then reconnect to a host still configured "off".
+        vm.setNoiseSuppression(clientNsActive = false)
+        advanceUntilIdle()
+        assertFalse(vault.loadClientNsActive())
+
+        vm.reconnect()
+        advanceUntilIdle()
+
+        val gw = gateways.single()
+        val appliedPatch = gw.configPatches.lastOrNull()?.let {
+            PaceJson.parseToJsonElement(it).jsonObject
+        }
+        assertNotNull(appliedPatch)
+        assertEquals("gtcrn", appliedPatch!!["host_denoiser"]?.jsonPrimitive?.content)
+        assertFalse(vm.uiState.value.clientNsActive)
+        assertEquals("gtcrn", vm.uiState.value.activeConfig.audio.hostDenoiser)
+        assertEquals("GTCRN", vm.uiState.value.denoiserLabel)
+    }
+
+    @Test
+    fun offlineNoiseSuppressionToggleFallsBackToHostDenoiserIfReconnectPatchFails() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+            clientNsActive = true,
+        )
+        val gateways = mutableListOf<FakePaceClientGateway>()
+        val vm = createViewModel(
+            vault = vault,
+            createdGateways = gateways,
+            configureGateway = { gw ->
+                gw.snapshotJson = buildSnapshotJson(
+                    setupPending = false,
+                    onboardingComplete = true,
+                    hostDenoiser = "off",
+                )
+                gw.nextApplyConfigError = GatewayException.Rpc("RELOAD_FAILED", "GTCRN unavailable")
+            },
+        )
+
+        vm.setNoiseSuppression(clientNsActive = false)
+        advanceUntilIdle()
+
+        vm.reconnect()
+        advanceUntilIdle()
+
+        val gw = gateways.single()
+        assertTrue(vm.uiState.value.clientNsActive)
+        assertEquals("off", vm.uiState.value.activeConfig.audio.hostDenoiser)
+        assertEquals("Client NS", vm.uiState.value.denoiserLabel)
+        assertTrue(vault.loadClientNsActive())
+        assertEquals(true, gw.clientNsValues.lastOrNull())
+        assertEquals("GTCRN unavailable", vm.uiState.value.lastError)
+    }
+
     // -----------------------------------------------------------------------
     // Models, workspaces, enrollment, and devices
     // -----------------------------------------------------------------------
@@ -1208,6 +1358,7 @@ class PaceViewModelTest {
         val voiceActions = mutableListOf<GatewayVoiceAction>()
         val listeningModes = mutableListOf<GatewayListeningMode>()
         val clientNsValues = mutableListOf<Boolean>()
+        val hardwareDspCalls = mutableListOf<Triple<Boolean, Boolean, Boolean>>()
         val configPatches = mutableListOf<String>()
         val setApiKeyCalls = mutableListOf<Triple<String, String, Boolean>>()
         val deleteApiKeyCalls = mutableListOf<String>()
@@ -1285,6 +1436,14 @@ class PaceViewModelTest {
 
         override fun setClientNsActive(active: Boolean) {
             clientNsValues += active
+        }
+
+        override fun setHardwareDspActive(
+            aecActive: Boolean,
+            agcActive: Boolean,
+            nsActive: Boolean,
+        ) {
+            hardwareDspCalls += Triple(aecActive, agcActive, nsActive)
         }
 
         override fun audioStats(): GatewayAudioStats {
@@ -1538,6 +1697,7 @@ class PaceViewModelTest {
             onboardingComplete: Boolean,
             openRouterConfigured: Boolean = !setupPending,
             openRouterHint: String? = if (!setupPending) "sk-or-••••1234" else null,
+            hostDenoiser: String = "gtcrn",
         ): String {
             val hintJson = openRouterHint?.let { "\"$it\"" } ?: "null"
             return """
@@ -1559,7 +1719,7 @@ class PaceViewModelTest {
                       "mode": "voiceprint-smart"
                     },
                     "audio": {
-                      "host_denoiser": "gtcrn"
+                      "host_denoiser": "$hostDenoiser"
                     }
                   },
                   "keys": [
