@@ -52,7 +52,7 @@ pub struct VisibleMessage {
     pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub id: String,
     #[serde(rename = "projectId", default)]
@@ -77,11 +77,54 @@ pub struct ThreadInfo {
     pub deleted_at: Option<String>,
     #[serde(rename = "updatedAt", default)]
     pub updated_at: Option<String>,
+    #[serde(rename = "activeRunId", default)]
+    pub active_run_id: Option<String>,
+    #[serde(rename = "pendingBackgroundTasks", default)]
+    pub pending_background_tasks: Vec<serde_json::Value>,
+    #[serde(rename = "blockedOnThreadWait", default)]
+    pub blocked_on_thread_wait: bool,
+    #[serde(rename = "waitingForInput", default)]
+    pub waiting_for_input: bool,
+    #[serde(rename = "parentThreadId", default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(rename = "relationshipToParent", default)]
+    pub relationship_to_parent: Option<String>,
 }
 
 impl ThreadInfo {
     pub fn is_active(&self) -> bool {
         self.archived_at.is_none() && self.deleted_at.is_none()
+    }
+
+    pub fn is_active_status(status: &str) -> bool {
+        matches!(
+            status,
+            "running" | "starting" | "queued" | "preparing" | "waiting"
+        )
+    }
+
+    pub fn is_terminal_status(status: &str) -> bool {
+        matches!(status, "completed" | "failed")
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        self.parent_thread_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .relationship_to_parent
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_pending_activity(&self) -> bool {
+        self.active_run_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || !self.pending_background_tasks.is_empty()
+            || self.blocked_on_thread_wait
+            || self.waiting_for_input
+            || self.pending_runtime_request.is_some()
     }
 }
 
@@ -211,6 +254,7 @@ pub enum ConversationEvent {
     ProactiveBurst {
         summary: String,
         count: usize,
+        thread_ids: Vec<String>,
     },
     VocabularyUpdated(Vec<String>),
 }
@@ -302,6 +346,10 @@ pub trait ConversationBackend: Send + Sync {
     }
     async fn pending_approvals(&self) -> Vec<HydratedApproval> {
         Vec::new()
+    }
+    async fn has_still_terminal_thread(&self, thread_ids: &[String]) -> bool {
+        let _ = thread_ids;
+        true
     }
     async fn interrupt(&self, reason: &str) -> Result<()>;
     async fn respond_approval(

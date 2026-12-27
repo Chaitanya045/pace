@@ -2,7 +2,10 @@ use crate::backend::{
     ConversationBackend, ConversationEvent, HydratedApproval, Project, ShellEvent, ThreadInfo,
     TurnOptions,
 };
-use crate::registry::{SessionRegistry, is_voice_approval_eligible, sanitize_spoken, validate_id};
+use crate::registry::{
+    SessionRegistry, format_burst_announcement, is_voice_approval_eligible, sanitize_spoken,
+    validate_id,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -223,6 +226,83 @@ pub fn parse_hydrated_approval_from_projection(
         reason: None,
         voice_eligible: false,
     }
+}
+
+pub fn projection_shows_active_work(proj: &Value) -> bool {
+    if let Some(t) = proj.get("thread").and_then(Value::as_object) {
+        if t.get("status")
+            .and_then(Value::as_str)
+            .is_some_and(ThreadInfo::is_active_status)
+        {
+            return true;
+        }
+        if t.get("activeRunId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        if t.get("pendingBackgroundTasks")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            return true;
+        }
+        if t.get("blockedOnThreadWait").and_then(Value::as_bool) == Some(true)
+            || t.get("waitingForInput").and_then(Value::as_bool) == Some(true)
+        {
+            return true;
+        }
+        if t.get("pendingRuntimeRequest").is_some_and(|v| !v.is_null()) {
+            return true;
+        }
+    }
+
+    if let Some(runs) = proj.get("runs").and_then(Value::as_array)
+        && runs.iter().any(|r| {
+            r.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(ThreadInfo::is_active_status)
+        })
+    {
+        return true;
+    }
+
+    if let Some(reqs) = proj.get("runtimeRequests").and_then(Value::as_array)
+        && reqs
+            .iter()
+            .any(|r| match r.get("status").and_then(Value::as_str) {
+                None => true,
+                Some(s) => matches!(s, "pending" | "open" | "waiting" | "running"),
+            })
+    {
+        return true;
+    }
+
+    if let Some(items) = proj.get("turnItems").and_then(Value::as_array)
+        && items.iter().any(|it| {
+            let kind = it.get("type").and_then(Value::as_str).unwrap_or("");
+            // Historical todo_list and plan snapshots stay "running" on completed T3 threads.
+            if matches!(kind, "todo_list" | "plan" | "proposed_plan") {
+                return false;
+            }
+            let streaming = it
+                .get("streaming")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let active_status = it.get("status").and_then(Value::as_str).is_some_and(|s| {
+                matches!(
+                    s,
+                    "running" | "in_progress" | "pending" | "queued" | "waiting" | "starting"
+                )
+            });
+            streaming || active_status
+        })
+    {
+        return true;
+    }
+
+    false
 }
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
@@ -1506,6 +1586,24 @@ fn apply_shell_item(
                 if let Some(ms) = patch.get("modelSelection") {
                     cur.model_selection = if ms.is_null() { None } else { Some(ms.clone()) };
                 }
+                if let Some(arid) = patch.get("activeRunId") {
+                    cur.active_run_id = arid.as_str().map(str::to_string);
+                }
+                if let Some(tasks) = patch.get("pendingBackgroundTasks") {
+                    cur.pending_background_tasks = tasks.as_array().cloned().unwrap_or_default();
+                }
+                if let Some(b) = patch.get("blockedOnThreadWait").and_then(Value::as_bool) {
+                    cur.blocked_on_thread_wait = b;
+                }
+                if let Some(w) = patch.get("waitingForInput").and_then(Value::as_bool) {
+                    cur.waiting_for_input = w;
+                }
+                if let Some(pid) = patch.get("parentThreadId") {
+                    cur.parent_thread_id = pid.as_str().map(str::to_string);
+                }
+                if let Some(rel) = patch.get("relationshipToParent") {
+                    cur.relationship_to_parent = rel.as_str().map(str::to_string);
+                }
             }
             apply_thread_update(cur, reg, coordinator_id)
         }
@@ -1874,16 +1972,71 @@ impl T3CoordinatorInner {
                             }
                         }
                         _ = burst_tick.tick() => {
-                            let burst = {
-                                let mut reg = reg_s.lock().await;
-                                if reg.burst_ready() {
-                                    reg.flush_burst_announcement()
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((summary, count)) = burst {
-                                let _ = events_s.send(ConversationEvent::ProactiveBurst { summary, count });
+                            let candidates = reg_s.lock().await.take_ready_burst_items();
+                            if !candidates.is_empty() {
+                                let client_v = client_s.clone();
+                                let reg_v = reg_s.clone();
+                                let events_v = events_s.clone();
+                                tokio::spawn(async move {
+                                    let mut verified = Vec::with_capacity(candidates.len());
+                                    for item in candidates {
+                                        if client_v.is_closed() {
+                                            return;
+                                        }
+                                        if let Ok(Ok(proj)) = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            client_v.get_thread_projection(
+                                                &item.thread_id,
+                                                &["turnItems", "runtimeRequests", "runs"],
+                                            ),
+                                        )
+                                        .await
+                                            && projection_shows_active_work(&proj)
+                                        {
+                                            if verbose {
+                                                eprintln!(
+                                                    "[pace:t3] burst suppressed thread={} reason=projection_active_work",
+                                                    item.thread_id
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        let still_terminal = reg_v
+                                            .lock()
+                                            .await
+                                            .has_still_terminal_thread(std::slice::from_ref(
+                                                &item.thread_id,
+                                            ));
+                                        if !still_terminal {
+                                            if verbose {
+                                                eprintln!(
+                                                    "[pace:t3] burst suppressed thread={} reason=resumed_during_verify",
+                                                    item.thread_id
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        verified.push(item);
+                                    }
+                                    if client_v.is_closed() {
+                                        return;
+                                    }
+                                    if let Some((summary, count)) = format_burst_announcement(&verified) {
+                                        let thread_ids: Vec<String> =
+                                            verified.iter().map(|i| i.thread_id.clone()).collect();
+                                        if verbose {
+                                            eprintln!(
+                                                "[pace:t3] burst flushed threads={:?} count={}",
+                                                thread_ids, count
+                                            );
+                                        }
+                                        let _ = events_v.send(ConversationEvent::ProactiveBurst {
+                                            summary,
+                                            count,
+                                            thread_ids,
+                                        });
+                                    }
+                                });
                             }
                         }
                     }
@@ -2095,6 +2248,14 @@ impl ConversationBackend for T3CoordinatorBackend {
             .iter()
             .cloned()
             .collect()
+    }
+
+    async fn has_still_terminal_thread(&self, thread_ids: &[String]) -> bool {
+        self.inner
+            .registry
+            .lock()
+            .await
+            .has_still_terminal_thread(thread_ids)
     }
 
     async fn interrupt(&self, reason: &str) -> Result<()> {
@@ -3447,5 +3608,109 @@ mod tests {
         backend.disconnect().await.unwrap();
         server.abort();
         let _ = fs::remove_file(&state_file);
+    }
+
+    #[test]
+    fn projection_shows_active_work_detects_live_work_and_ignores_historical_todos() {
+        assert!(projection_shows_active_work(&json!({
+            "turnItems": [
+                { "id": "ti-1", "type": "command_execution", "status": "running" }
+            ]
+        })));
+
+        assert!(!projection_shows_active_work(&json!({
+            "thread": { "status": "completed", "pendingBackgroundTasks": [] },
+            "runs": [{ "id": "r1", "status": "completed" }],
+            "runtimeRequests": [{ "id": "req-1", "status": "resolved" }],
+            "turnItems": [
+                { "id": "ti-1", "type": "command_execution", "status": "completed" },
+                { "id": "ti-2", "type": "todo_list", "status": "running" },
+                { "id": "ti-3", "type": "plan", "status": "in_progress" },
+                { "id": "ti-4", "type": "proposed_plan", "streaming": true }
+            ]
+        })));
+
+        assert!(projection_shows_active_work(&json!({
+            "runtimeRequests": [{ "id": "req-open", "status": "pending" }]
+        })));
+        assert!(projection_shows_active_work(&json!({
+            "runtimeRequests": [{ "id": "req-nostatus" }]
+        })));
+
+        assert!(projection_shows_active_work(&json!({
+            "runs": [{ "id": "r-active", "status": "running" }]
+        })));
+
+        assert!(projection_shows_active_work(&json!({
+            "thread": {
+                "status": "completed",
+                "pendingBackgroundTasks": [{ "id": "bg-1" }]
+            }
+        })));
+    }
+
+    #[test]
+    fn thread_patched_updates_pending_background_tasks_and_active_run_id() {
+        let mut reg = SessionRegistry::new(0);
+        let seq = AtomicU64::new(0);
+        apply_shell_item(
+            &json!({
+                "kind": "snapshot",
+                "snapshot": {
+                    "snapshotSequence": 1,
+                    "projects": [{ "id": "p1", "title": "web-app" }],
+                    "threads": [{
+                        "id": "t1",
+                        "projectId": "p1",
+                        "title": "Build",
+                        "status": "running",
+                        "activeRunId": "run-1",
+                        "pendingBackgroundTasks": [{ "id": "task-1" }]
+                    }]
+                }
+            }),
+            &mut reg,
+            &seq,
+            None,
+        );
+        assert!(reg.threads["t1"].has_pending_activity());
+
+        apply_shell_item(
+            &json!({
+                "kind": "thread.patched",
+                "sequence": 2,
+                "threadId": "t1",
+                "patch": {
+                    "status": "completed",
+                    "activeRunId": null
+                }
+            }),
+            &mut reg,
+            &seq,
+            None,
+        );
+        assert_eq!(reg.threads["t1"].active_run_id, None);
+        assert_eq!(reg.threads["t1"].pending_background_tasks.len(), 1);
+        assert!(reg.threads["t1"].has_pending_activity());
+        assert!(reg.flush_burst_announcement().is_none());
+
+        apply_shell_item(
+            &json!({
+                "kind": "thread.patched",
+                "sequence": 3,
+                "threadId": "t1",
+                "patch": {
+                    "pendingBackgroundTasks": [],
+                    "activeRunId": "run-2"
+                }
+            }),
+            &mut reg,
+            &seq,
+            None,
+        );
+        assert_eq!(reg.threads["t1"].active_run_id.as_deref(), Some("run-2"));
+        assert!(reg.threads["t1"].pending_background_tasks.is_empty());
+        assert!(reg.threads["t1"].has_pending_activity());
+        assert!(reg.flush_burst_announcement().is_none());
     }
 }
