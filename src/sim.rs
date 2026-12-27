@@ -841,7 +841,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
 
     let burst_opt = tokio::time::timeout(Duration::from_secs(5), async {
         while let Ok(ev) = burst_ev_rx.recv().await {
-            if let ConversationEvent::ProactiveBurst { summary, count } = ev {
+            if let ConversationEvent::ProactiveBurst { summary, count, .. } = ev {
                 return Some((summary, count));
             }
         }

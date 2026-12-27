@@ -260,6 +260,8 @@ impl SessionRegistry {
                 for t in threads {
                     self.threads.insert(t.id.clone(), t);
                 }
+                self.burst_buffer.clear();
+                self.burst_started_at = None;
             }
             ShellEvent::ThreadUpdated { thread } => {
                 let thread = *thread;
@@ -269,53 +271,73 @@ impl SessionRegistry {
                 let prev_msg_id = prev
                     .and_then(|t| t.latest_visible_message.as_ref())
                     .map(|m| m.id.as_str());
-                let next_msg_id = thread
-                    .latest_visible_message
-                    .as_ref()
-                    .map(|m| m.id.as_str());
+                let next_msg = thread.latest_visible_message.as_ref();
+                let next_msg_id = next_msg.map(|m| m.id.as_str());
+                let next_msg_is_assistant = next_msg.is_some_and(|m| m.role == "assistant");
 
-                let terminal_status = matches!(thread.status.as_str(), "completed" | "failed");
-                let transitioned = terminal_status
-                    && (prev_status != thread.status.as_str()
-                        || (next_msg_id.is_some() && next_msg_id != prev_msg_id));
+                let is_terminal = ThreadInfo::is_terminal_status(&thread.status);
+                let has_pending = thread.has_pending_activity();
 
-                if !is_coordinator && transitioned {
-                    let ptitle = self.project_title(&thread.project_id);
-                    let summary = if thread.status == "failed" {
-                        thread
-                            .last_error
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                thread
-                                    .latest_visible_message
-                                    .as_ref()
-                                    .map(|m| m.text.trim())
-                                    .filter(|s| !s.is_empty())
-                            })
-                            .unwrap_or("")
-                            .to_string()
-                    } else {
-                        thread
-                            .latest_visible_message
-                            .as_ref()
-                            .map(|m| m.text.trim())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("")
-                            .to_string()
-                    };
-                    if self.burst_started_at.is_none() {
-                        self.burst_started_at = Some(Instant::now());
+                if !is_terminal || has_pending {
+                    self.burst_buffer.retain(|b| b.thread_id != thread.id);
+                    if self.burst_buffer.is_empty() {
+                        self.burst_started_at = None;
                     }
-                    if !self.burst_buffer.iter().any(|b| b.thread_id == thread.id) {
-                        self.burst_buffer.push(CompletedBurstItem {
-                            thread_id: thread.id.clone(),
-                            thread_title: thread.title.clone(),
-                            project_title: ptitle,
-                            status: thread.status.clone(),
-                            summary,
-                        });
+                } else {
+                    let transitioned = prev.is_some()
+                        && ((prev_status != thread.status.as_str()
+                            && (ThreadInfo::is_active_status(prev_status)
+                                || thread.status == "failed"))
+                            || (prev_status == thread.status.as_str()
+                                && next_msg_is_assistant
+                                && next_msg_id.is_some()
+                                && next_msg_id != prev_msg_id));
+
+                    if !is_coordinator && !thread.is_subagent() && transitioned {
+                        let ptitle = self.project_title(&thread.project_id);
+                        let summary = if thread.status == "failed" {
+                            thread
+                                .last_error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    thread
+                                        .latest_visible_message
+                                        .as_ref()
+                                        .map(|m| m.text.trim())
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .unwrap_or("")
+                                .to_string()
+                        } else {
+                            thread
+                                .latest_visible_message
+                                .as_ref()
+                                .map(|m| m.text.trim())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        if self.burst_started_at.is_none() {
+                            self.burst_started_at = Some(Instant::now());
+                        }
+                        if let Some(existing) = self
+                            .burst_buffer
+                            .iter_mut()
+                            .find(|b| b.thread_id == thread.id)
+                        {
+                            existing.status = thread.status.clone();
+                            existing.summary = summary;
+                        } else {
+                            self.burst_buffer.push(CompletedBurstItem {
+                                thread_id: thread.id.clone(),
+                                thread_title: thread.title.clone(),
+                                project_title: ptitle,
+                                status: thread.status.clone(),
+                                summary,
+                            });
+                        }
                     }
                 }
 
@@ -327,6 +349,10 @@ impl SessionRegistry {
             ShellEvent::ThreadRemoved { thread_id } => {
                 self.threads.remove(&thread_id);
                 self.approval_queue.retain(|a| a.thread_id != thread_id);
+                self.burst_buffer.retain(|b| b.thread_id != thread_id);
+                if self.burst_buffer.is_empty() {
+                    self.burst_started_at = None;
+                }
             }
             ShellEvent::ProjectUpdated { project } => {
                 self.projects.insert(project.id.clone(), project);
@@ -366,65 +392,92 @@ impl SessionRegistry {
             .unwrap_or(false)
     }
 
+    pub fn take_ready_burst_items(&mut self) -> Vec<CompletedBurstItem> {
+        if !self.burst_ready() {
+            return Vec::new();
+        }
+        self.burst_started_at = None;
+        std::mem::take(&mut self.burst_buffer)
+    }
+
+    pub fn has_still_terminal_thread(&self, thread_ids: &[String]) -> bool {
+        if thread_ids.is_empty() {
+            return true;
+        }
+        thread_ids.iter().any(|tid| {
+            self.threads.get(tid).is_some_and(|t| {
+                ThreadInfo::is_terminal_status(&t.status) && !t.has_pending_activity()
+            })
+        })
+    }
+
+    #[cfg(test)]
     pub fn flush_burst_announcement(&mut self) -> Option<(String, usize)> {
         if self.burst_buffer.is_empty() {
             return None;
         }
         let items = std::mem::take(&mut self.burst_buffer);
         self.burst_started_at = None;
-        let count = items.len();
-
-        let text = if count == 1 {
-            let it = &items[0];
-            let label = format_thread_label(&it.thread_title, &it.project_title);
-            let detail = sanitize_spoken(&it.summary);
-            let norm_detail = detail.trim_end_matches(['.', '!', ':']);
-            let redundant = detail.is_empty()
-                || if it.status == "failed" {
-                    norm_detail.eq_ignore_ascii_case("failed")
-                        || norm_detail.eq_ignore_ascii_case("error")
-                } else {
-                    norm_detail.eq_ignore_ascii_case("finished")
-                        || norm_detail.eq_ignore_ascii_case("completed")
-                        || norm_detail.eq_ignore_ascii_case("done")
-                };
-            if it.status == "failed" {
-                if redundant {
-                    sanitize_spoken(&format!("{label} failed."))
-                } else {
-                    sanitize_spoken(&format!("{label} failed: {detail}"))
-                }
-            } else if redundant {
-                sanitize_spoken(&format!("{label} finished."))
-            } else {
-                sanitize_spoken(&format!("{label} finished: {detail}"))
-            }
-        } else {
-            let parts: Vec<String> = items
-                .iter()
-                .map(|it| {
-                    let label = format_thread_label(&it.thread_title, &it.project_title);
-                    if it.status == "failed" {
-                        format!("{label} (failed)")
-                    } else {
-                        label
-                    }
-                })
-                .collect();
-            let any_failed = items.iter().any(|it| it.status == "failed");
-            let verb = if any_failed {
-                "just updated"
-            } else {
-                "just finished"
-            };
-            sanitize_spoken(&format!(
-                "{count} threads {verb}: {}. Let me know which one you want details on.",
-                parts.join(", ")
-            ))
-        };
-
-        Some((text, count))
+        format_burst_announcement(&items)
     }
+}
+
+pub fn format_burst_announcement(items: &[CompletedBurstItem]) -> Option<(String, usize)> {
+    if items.is_empty() {
+        return None;
+    }
+    let count = items.len();
+
+    let text = if count == 1 {
+        let it = &items[0];
+        let label = format_thread_label(&it.thread_title, &it.project_title);
+        let detail = sanitize_spoken(&it.summary);
+        let norm_detail = detail.trim_end_matches(['.', '!', ':']);
+        let redundant = detail.is_empty()
+            || if it.status == "failed" {
+                norm_detail.eq_ignore_ascii_case("failed")
+                    || norm_detail.eq_ignore_ascii_case("error")
+            } else {
+                norm_detail.eq_ignore_ascii_case("finished")
+                    || norm_detail.eq_ignore_ascii_case("completed")
+                    || norm_detail.eq_ignore_ascii_case("done")
+            };
+        if it.status == "failed" {
+            if redundant {
+                sanitize_spoken(&format!("{label} failed."))
+            } else {
+                sanitize_spoken(&format!("{label} failed: {detail}"))
+            }
+        } else if redundant {
+            sanitize_spoken(&format!("{label} finished."))
+        } else {
+            sanitize_spoken(&format!("{label} finished: {detail}"))
+        }
+    } else {
+        let parts: Vec<String> = items
+            .iter()
+            .map(|it| {
+                let label = format_thread_label(&it.thread_title, &it.project_title);
+                if it.status == "failed" {
+                    format!("{label} (failed)")
+                } else {
+                    label
+                }
+            })
+            .collect();
+        let any_failed = items.iter().any(|it| it.status == "failed");
+        let verb = if any_failed {
+            "just updated"
+        } else {
+            "just finished"
+        };
+        sanitize_spoken(&format!(
+            "{count} threads {verb}: {}. Let me know which one you want details on.",
+            parts.join(", ")
+        ))
+    };
+
+    Some((text, count))
 }
 
 /// Negation-first voice approval classifier.
@@ -638,15 +691,8 @@ mod tests {
                     id: "thr-coord".into(),
                     project_id: "proj-web".into(),
                     title: "PACE Voice".into(),
-                    branch: None,
                     status: "running".into(),
-                    last_error: None,
-                    pending_runtime_request: None,
-                    latest_visible_message: None,
-                    model_selection: None,
-                    archived_at: None,
-                    deleted_at: None,
-                    updated_at: None,
+                    ..Default::default()
                 },
                 ThreadInfo {
                     id: "thr-web-auth".into(),
@@ -654,13 +700,7 @@ mod tests {
                     title: "Auth Refresh".into(),
                     branch: Some("fix/auth-refresh".into()),
                     status: "running".into(),
-                    last_error: None,
-                    pending_runtime_request: None,
-                    latest_visible_message: None,
-                    model_selection: None,
-                    archived_at: None,
-                    deleted_at: None,
-                    updated_at: None,
+                    ..Default::default()
                 },
                 ThreadInfo {
                     id: "thr-deploy".into(),
@@ -668,13 +708,7 @@ mod tests {
                     title: "Deploy Script".into(),
                     branch: Some("chore/deploy".into()),
                     status: "running".into(),
-                    last_error: None,
-                    pending_runtime_request: None,
-                    latest_visible_message: None,
-                    model_selection: None,
-                    archived_at: None,
-                    deleted_at: None,
-                    updated_at: None,
+                    ..Default::default()
                 },
             ],
         });
@@ -685,15 +719,8 @@ mod tests {
                 id: "thr-coord".into(),
                 project_id: "proj-web".into(),
                 title: "PACE Voice".into(),
-                branch: None,
                 status: "completed".into(),
-                last_error: None,
-                pending_runtime_request: None,
-                latest_visible_message: None,
-                model_selection: None,
-                archived_at: None,
-                deleted_at: None,
-                updated_at: None,
+                ..Default::default()
             }),
         });
         assert!(reg.flush_burst_announcement().is_none());
@@ -706,13 +733,7 @@ mod tests {
                 title: "Auth Refresh".into(),
                 branch: Some("fix/auth-refresh".into()),
                 status: "completed".into(),
-                last_error: None,
-                pending_runtime_request: None,
-                latest_visible_message: None,
-                model_selection: None,
-                archived_at: None,
-                deleted_at: None,
-                updated_at: None,
+                ..Default::default()
             }),
         });
         reg.apply_event(ShellEvent::ThreadUpdated {
@@ -723,12 +744,7 @@ mod tests {
                 branch: Some("chore/deploy".into()),
                 status: "failed".into(),
                 last_error: Some("staging build failed".into()),
-                pending_runtime_request: None,
-                latest_visible_message: None,
-                model_selection: None,
-                archived_at: None,
-                deleted_at: None,
-                updated_at: None,
+                ..Default::default()
             }),
         });
 
@@ -758,20 +774,15 @@ mod tests {
             id: id.into(),
             project_id: proj.into(),
             title: title.into(),
-            branch: None,
             status: status.into(),
             last_error: err.map(str::to_string),
-            pending_runtime_request: None,
             latest_visible_message: msg.map(|t| crate::backend::VisibleMessage {
                 id: format!("msg-{id}-{status}"),
                 role: "assistant".into(),
                 text: t.into(),
                 updated_at: None,
             }),
-            model_selection: None,
-            archived_at: None,
-            deleted_at: None,
-            updated_at: None,
+            ..Default::default()
         };
 
         reg.apply_event(ShellEvent::Snapshot {
@@ -963,6 +974,92 @@ mod tests {
         assert_eq!(
             format_thread_label("Pace chore", "29b7a03f-5433-41cf-9a5e-d45c7facdd0f"),
             "Pace chore"
+        );
+    }
+
+    #[test]
+    fn premature_burst_is_cancelled_on_resume_and_blocked_for_user_msg_unseen_or_idle_thread() {
+        let mut reg = SessionRegistry::new(0);
+        reg.set_coordinator_thread_id("thr-coord".to_string());
+
+        let mk_thread =
+            |id: &str, title: &str, status: &str, msg: Option<(&str, &str, &str)>| ThreadInfo {
+                id: id.into(),
+                project_id: "proj-web".into(),
+                title: title.into(),
+                status: status.into(),
+                latest_visible_message: msg.map(|(mid, role, text)| {
+                    crate::backend::VisibleMessage {
+                        id: mid.into(),
+                        role: role.into(),
+                        text: text.into(),
+                        updated_at: None,
+                    }
+                }),
+                ..Default::default()
+            };
+
+        reg.apply_event(ShellEvent::Snapshot {
+            projects: vec![Project {
+                id: "proj-web".into(),
+                title: "web-app".into(),
+                workspace_root: None,
+            }],
+            threads: vec![
+                mk_thread("thr-coord", "PACE Voice", "idle", None),
+                mk_thread("thr-resume", "Resume Worker", "running", None),
+                mk_thread(
+                    "thr-done",
+                    "Done Worker",
+                    "completed",
+                    Some(("m-1", "assistant", "All set.")),
+                ),
+                mk_thread("thr-idle", "Idle Worker", "idle", None),
+            ],
+        });
+
+        // 1. Running -> completed -> running before flush cancels the queued burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread("thr-resume", "Resume Worker", "completed", None)),
+        });
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread("thr-resume", "Resume Worker", "running", None)),
+        });
+        assert!(
+            reg.flush_burst_announcement().is_none(),
+            "burst must be cancelled when thread resumes running before flush"
+        );
+
+        // 2. Already-completed thread receiving a new user message must NOT enqueue a burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-done",
+                "Done Worker",
+                "completed",
+                Some(("m-2", "user", "Can you also check tests?")),
+            )),
+        });
+        assert!(
+            reg.flush_burst_announcement().is_none(),
+            "new user message on completed thread must not enqueue a burst"
+        );
+
+        // 3. Previously unseen thread arriving already completed must NOT enqueue a burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread("thr-unseen", "Unseen Worker", "completed", None)),
+        });
+        assert!(
+            reg.flush_burst_announcement().is_none(),
+            "previously unseen completed thread must not enqueue a burst"
+        );
+
+        // 4. Idle thread transitioning to completed without ever being active must NOT enqueue a burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread("thr-idle", "Idle Worker", "completed", None)),
+        });
+        assert!(
+            reg.flush_burst_announcement().is_none(),
+            "idle -> completed transition without active phase must not enqueue a burst"
         );
     }
 }

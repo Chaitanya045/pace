@@ -265,6 +265,34 @@ struct QueuedProactive {
     spoken_text: String,
     notice: Option<CompanionNotice>,
     is_approval: bool,
+    thread_ids: Vec<String>,
+}
+
+async fn pop_deliverable_proactive(
+    pending_proactive: &mut VecDeque<QueuedProactive>,
+    recent_notices: &mut RecentNotices,
+    backend: &dyn ConversationBackend,
+    verbose: bool,
+) -> Option<QueuedProactive> {
+    while let Some(item) = pending_proactive.pop_front() {
+        if !item.is_approval
+            && !item.thread_ids.is_empty()
+            && !backend.has_still_terminal_thread(&item.thread_ids).await
+        {
+            if verbose {
+                eprintln!(
+                    "[pace] dropping stale queued proactive notice for {:?}: no longer terminal",
+                    item.thread_ids
+                );
+            }
+            continue;
+        }
+        if !item.is_approval {
+            recent_notices.record(item.spoken_text.clone());
+        }
+        return Some(item);
+    }
+    None
 }
 
 pub struct VoicePipelineDeps {
@@ -2229,6 +2257,7 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                                     spoken_text: spoken,
                                     notice: Some(notice),
                                     is_approval: true,
+                                    thread_ids: Vec::new(),
                                 });
                             }
                             voice_state.maybe_emit(
@@ -2253,10 +2282,12 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                             },
                         );
                     }
-                    Ok(ConversationEvent::ProactiveBurst { summary, .. }) => {
-                        recent_notices.record(summary.clone());
+                    Ok(ConversationEvent::ProactiveBurst {
+                        summary,
+                        thread_ids,
+                        ..
+                    }) => {
                         let now = Instant::now();
-                        dialog.window.open_active(now, false);
                         let notice = CompanionNotice::Status {
                             title: "Thread updates".to_string(),
                             body: summary.clone(),
@@ -2265,26 +2296,38 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                             && !is_any_playing(&active_playback)
                             && active_eval_worker.is_none()
                         {
-                            if verbose {
-                                eprintln!("[pace] proactive burst: {summary}");
+                            if !backend.has_still_terminal_thread(&thread_ids).await {
+                                if verbose {
+                                    eprintln!(
+                                        "[pace] skipping stale proactive burst for {:?}: no longer terminal",
+                                        thread_ids
+                                    );
+                                }
+                            } else {
+                                recent_notices.record(summary.clone());
+                                dialog.window.open_active(now, false);
+                                if verbose {
+                                    eprintln!("[pace] proactive burst: {summary}");
+                                }
+                                speak_static_async(
+                                    summary,
+                                    Some(notice),
+                                    false,
+                                    tts.clone(),
+                                    &shutdown,
+                                    &out_tx,
+                                    &mut active_playback,
+                                    &mut dialog,
+                                    &mut backchannel,
+                                    &ui_event_tx,
+                                );
                             }
-                            speak_static_async(
-                                summary,
-                                Some(notice),
-                                false,
-                                tts.clone(),
-                                &shutdown,
-                                &out_tx,
-                                &mut active_playback,
-                                &mut dialog,
-                                &mut backchannel,
-                                &ui_event_tx,
-                            );
                         } else {
                             pending_proactive.push_back(QueuedProactive {
                                 spoken_text: summary,
                                 notice: Some(notice),
                                 is_approval: false,
+                                thread_ids,
                             });
                         }
                         voice_state.maybe_emit(
@@ -2315,11 +2358,18 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                 if !capture.speech_started
                     && !is_any_playing(&active_playback)
                     && active_eval_worker.is_none()
-                    && let Some(item) = pending_proactive.pop_front()
+                    && let Some(item) = pop_deliverable_proactive(
+                        &mut pending_proactive,
+                        &mut recent_notices,
+                        backend.as_ref(),
+                        verbose,
+                    )
+                    .await
                 {
                     if verbose {
                         eprintln!("[pace] delivering queued notice: {:?}", item.spoken_text);
                     }
+                    dialog.window.open_active(now, item.is_approval);
                     speak_static_async(
                         item.spoken_text,
                         item.notice,
@@ -5738,5 +5788,89 @@ mod tests {
         shutdown.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), pipe_task).await;
         tts_server.abort();
+    }
+
+    #[tokio::test]
+    async fn queued_proactive_burst_skips_stale_thread_and_delivers_terminal_thread() {
+        struct TerminalCheckBackend {
+            terminal_ids: HashSet<String>,
+            events_tx: broadcast::Sender<ConversationEvent>,
+        }
+
+        #[async_trait::async_trait]
+        impl ConversationBackend for TerminalCheckBackend {
+            async fn connect(&self) -> Result<()> {
+                Ok(())
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<ConversationEvent> {
+                self.events_tx.subscribe()
+            }
+            async fn send_turn(&self, _text: &str, _opts: TurnOptions) -> Result<u64> {
+                Ok(1)
+            }
+            async fn has_still_terminal_thread(&self, thread_ids: &[String]) -> bool {
+                thread_ids.is_empty() || thread_ids.iter().any(|id| self.terminal_ids.contains(id))
+            }
+            async fn interrupt(&self, _reason: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_approval(
+                &self,
+                _thread_id: &str,
+                _request_id: &str,
+                _decision: &str,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn status_summary(&self) -> Result<String> {
+                Ok(String::new())
+            }
+            async fn disconnect(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let (events_tx, _) = broadcast::channel(4);
+        let backend = TerminalCheckBackend {
+            terminal_ids: HashSet::from(["thr-done".to_string()]),
+            events_tx,
+        };
+
+        let mut queue = VecDeque::new();
+        let mut recent_notices = RecentNotices::new();
+
+        queue.push_back(QueuedProactive {
+            spoken_text: "Resumed Worker finished.".to_string(),
+            notice: None,
+            is_approval: false,
+            thread_ids: vec!["thr-resumed".to_string()],
+        });
+        assert!(
+            pop_deliverable_proactive(&mut queue, &mut recent_notices, &backend, false)
+                .await
+                .is_none()
+        );
+        assert!(recent_notices.take_unacked().is_empty());
+
+        queue.push_back(QueuedProactive {
+            spoken_text: "Resumed Worker finished.".to_string(),
+            notice: None,
+            is_approval: false,
+            thread_ids: vec!["thr-resumed".to_string()],
+        });
+        queue.push_back(QueuedProactive {
+            spoken_text: "Done Worker finished.".to_string(),
+            notice: None,
+            is_approval: false,
+            thread_ids: vec!["thr-done".to_string()],
+        });
+        let delivered = pop_deliverable_proactive(&mut queue, &mut recent_notices, &backend, false)
+            .await
+            .expect("expected terminal queued burst to be delivered");
+        assert_eq!(delivered.spoken_text, "Done Worker finished.");
+        assert_eq!(
+            recent_notices.take_unacked(),
+            vec!["Done Worker finished.".to_string()]
+        );
     }
 }
