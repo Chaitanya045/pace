@@ -1,11 +1,13 @@
 # Gradle & build outputs
 .gradle/
+.kotlin/
 build/
 app/build/
 .cxx/
 
 # Local environment / IDE
 local.properties
+keystore.properties
 .idea/
 *.iml
 captures/

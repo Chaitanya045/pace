@@ -1,4 +1,6 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.io.File
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -6,6 +8,24 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+val paceVersionName = (findProperty("paceVersionName") as String?)
+    ?.takeIf { it.isNotBlank() }
+    ?: "0.1.0"
+val paceVersionCode = (findProperty("paceVersionCode") as String?)
+    ?.toIntOrNull()
+    ?: 1000
+
+val keystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) file.inputStream().use(::load)
+}
+val releaseKeystorePath = System.getenv("PACE_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("storeFile")
+val releaseKeystoreFile = releaseKeystorePath
+    ?.takeIf { it.isNotBlank() }
+    ?.let { path -> File(path).takeIf { it.isAbsolute } ?: rootProject.file(path) }
+    ?.takeIf { it.isFile }
 
 android {
     namespace = "com.pace.voice"
@@ -15,16 +35,34 @@ android {
         applicationId = "com.pace.voice"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = paceVersionCode
+        versionName = paceVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (releaseKeystoreFile != null) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = System.getenv("PACE_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+                    ?: keystoreProps.getProperty("storePassword")
+                keyAlias = System.getenv("PACE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+                    ?: keystoreProps.getProperty("keyAlias")
+                keyPassword = System.getenv("PACE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+                    ?: keystoreProps.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            ndk {
+                abiFilters += listOf("arm64-v8a")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -32,6 +70,9 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
     }
 

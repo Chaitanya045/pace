@@ -45,7 +45,7 @@ jobs:
             echo "Tag version '$TAG_VER' does not match Cargo.toml pace-voice version '$PKG_VER'."
             exit 1
           fi
-          ANDROID_VER="$(python3 -c 'import re, pathlib; m = re.search(r"^\s*versionName\s*=\s*\"([^\"]+)\"", pathlib.Path("android/app/build.gradle.kts").read_text(), re.MULTILINE); print(m.group(1) if m else "")')"
+          ANDROID_VER="$(python3 -c 'import re, pathlib; s = pathlib.Path("android/app/build.gradle.kts").read_text(); m = re.search(r"val paceVersionName =.*?\?:\s*\"([^\"]+)\"", s, re.DOTALL) or re.search(r"^\s*versionName\s*=\s*\"([^\"]+)\"", s, re.MULTILINE); print(m.group(1) if m else "")')"
           if [ "$TAG_VER" != "$ANDROID_VER" ]; then
             echo "Tag version '$TAG_VER' does not match android/app/build.gradle.kts versionName '$ANDROID_VER'."
             exit 1
@@ -172,28 +172,56 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018}"
           ./scripts/build-android-core.sh --android --out-dir android/app/src/main/java --jni-out-dir android/app/src/main/jniLibs
-      - name: Test, lint, and assemble debug APK
-        working-directory: android
-        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
-      - name: Package Android APK and SHA-256 checksum
+      - name: Decode release keystore (if configured)
+        id: sign
+        env:
+          PACE_KEYSTORE_B64: ${{ secrets.PACE_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$PACE_KEYSTORE_B64" ]; then
+            printf '%s' "$PACE_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/pace-release.keystore"
+            echo "keystore_path=$RUNNER_TEMP/pace-release.keystore" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test, lint, and build signed R8 Android release APK
+        env:
+          PACE_KEYSTORE_PATH: ${{ steps.sign.outputs.keystore_path }}
+          PACE_KEYSTORE_PASSWORD: ${{ secrets.PACE_KEYSTORE_PASSWORD }}
+          PACE_KEY_ALIAS: ${{ secrets.PACE_KEY_ALIAS }}
+          PACE_KEY_PASSWORD: ${{ secrets.PACE_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
           PKG_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; pkgs = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "pace-voice"]; print(pkgs[0]["version"])')"
-          APK_NAME="pace-android-v${PKG_VER}-debug.apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
-          APK_ENTRIES="$(unzip -Z1 "${APK_NAME}")"
+          VERSION_CODE="$(python3 -c 'import re, sys; m = re.match(r"^(\d+)\.(\d+)\.(\d+)", sys.argv[1]); print(int(m.group(1))*1000000 + int(m.group(2))*1000 + int(m.group(3)))' "$PKG_VER")"
+          echo "Building Android release APK versionName=${PKG_VER} versionCode=${VERSION_CODE}"
+          (cd android && ./gradlew testDebugUnitTest lintDebug assembleRelease \
+            -PpaceVersionName="${PKG_VER}" \
+            -PpaceVersionCode="${VERSION_CODE}" \
+            --no-daemon)
+          mkdir -p dist-android
+          VERSIONED_APK="dist-android/pace-v${PKG_VER}.apk"
+          STABLE_APK="dist-android/pace-arm64-v8a.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "${VERSIONED_APK}"
+          cp android/app/build/outputs/apk/release/app-release.apk "${STABLE_APK}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          AAPT2="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name aapt2 | sort -V | tail -n 1)"
+          APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          BADGING="$("${AAPT2}" dump badging "${STABLE_APK}")"
+          echo "${BADGING}" | grep -E "^package:|^(minSdkVersion|sdkVersion):|^targetSdkVersion:|^native-code:" || true
+          grep -Eq "^(minSdkVersion|sdkVersion):'26'" <<< "${BADGING}" || { echo "Expected minSdk 26" >&2; exit 1; }
+          grep -q "arm64-v8a" <<< "${BADGING}" || { echo "Missing arm64-v8a ABI" >&2; exit 1; }
+          APK_ENTRIES="$(unzip -Z1 "${STABLE_APK}")"
           grep -qx "lib/arm64-v8a/libpace_client_core.so" <<< "${APK_ENTRIES}"
-          grep -qx "lib/x86_64/libpace_client_core.so" <<< "${APK_ENTRIES}"
           grep -qx "lib/arm64-v8a/libjnidispatch.so" <<< "${APK_ENTRIES}"
-          grep -qx "lib/x86_64/libjnidispatch.so" <<< "${APK_ENTRIES}"
-          sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
+          "${APKSIGNER}" verify --verbose "${STABLE_APK}"
+          (cd dist-android && sha256sum "pace-v${PKG_VER}.apk" > "pace-v${PKG_VER}.apk.sha256" && sha256sum "pace-arm64-v8a.apk" > "pace-arm64-v8a.apk.sha256")
       - uses: actions/upload-artifact@v7
         with:
           name: pace-android
           path: |
-            pace-android-*.apk
-            pace-android-*.apk.sha256
+            dist-android/pace-v*.apk
+            dist-android/pace-v*.apk.sha256
+            dist-android/pace-arm64-v8a.apk
+            dist-android/pace-arm64-v8a.apk.sha256
 
   publish-github:
     needs: [build, build-android]
@@ -212,7 +240,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd artifacts && sha256sum pace-*.tar.xz pace-android-*.apk > SHA256SUMS.txt)
+          (cd artifacts && sha256sum pace-*.tar.xz pace-v*.apk pace-arm64-v8a.apk > SHA256SUMS.txt)
           cat artifacts/SHA256SUMS.txt
       - name: Optional minisign signing
         env:
@@ -230,7 +258,7 @@ jobs:
           trap 'rm -f "$KEY_FILE"' EXIT
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
-          for archive in artifacts/pace-*.tar.xz artifacts/pace-android-*.apk; do
+          for archive in artifacts/pace-*.tar.xz artifacts/pace-v*.apk artifacts/pace-arm64-v8a.apk; do
             printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -Sm "$archive" -s "$KEY_FILE" -x "${archive}.sig"
           done
       - name: Attest build provenance (Sigstore)
@@ -238,15 +266,18 @@ jobs:
         with:
           subject-path: |
             artifacts/pace-*.tar.xz
-            artifacts/pace-android-*.apk
+            artifacts/pace-v*.apk
+            artifacts/pace-arm64-v8a.apk
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: |
             artifacts/pace-*.tar.xz
             artifacts/pace-*.tar.xz.sha256
-            artifacts/pace-android-*.apk
-            artifacts/pace-android-*.apk.sha256
+            artifacts/pace-v*.apk
+            artifacts/pace-v*.apk.sha256
+            artifacts/pace-arm64-v8a.apk
+            artifacts/pace-arm64-v8a.apk.sha256
             artifacts/SHA256SUMS.txt
             artifacts/*.sig
           fail_on_unmatched_files: false
@@ -269,10 +300,10 @@ jobs:
 
             ## Install Android App
 
-            Download `pace-android-${{ github.ref_name }}-debug.apk` from the release assets below (`arm64-v8a` and `x86_64`, debug-signed for immediate sideloading), then install with ADB or directly on your phone:
+            Download `pace-${{ github.ref_name }}.apk` (or the stable `pace-arm64-v8a.apk` asset) from the release assets below (R8-minified `arm64-v8a` release APK; signed with `PACE_KEYSTORE_B64` when configured or the Android debug keystore fallback for sideloading), then install with ADB or directly on your phone:
 
             ```sh
-            adb install -r pace-android-${{ github.ref_name }}-debug.apk
+            adb install -r pace-${{ github.ref_name }}.apk
             ```
 
             ## Verify downloads
@@ -280,7 +311,7 @@ jobs:
             ```sh
             sha256sum -c SHA256SUMS.txt
             gh attestation verify pace-<target>.tar.xz -R Chaitanya045/pace
-            gh attestation verify pace-android-${{ github.ref_name }}-debug.apk -R Chaitanya045/pace
+            gh attestation verify pace-${{ github.ref_name }}.apk -R Chaitanya045/pace
             ```
 
   publish-crates:

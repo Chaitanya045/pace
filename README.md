@@ -242,14 +242,14 @@ The offline T3 Code v2 and speech simulator lives in `tests/harness/` (`sim_serv
 
 ## Releases and verification
 
-Pushing a semver tag matching `Cargo.toml` and `android/app/build.gradle.kts` (for example `git tag v0.1.0 && git push origin v0.1.0`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite (including `pace app-selftest` and UniFFI binding checks), builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries plus the debug-signed Android APK (`pace-android-v<version>-debug.apk`), smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive and APK with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
+Pushing a semver tag matching `Cargo.toml` and `android/app/build.gradle.kts` (for example `git tag v0.1.0 && git push origin v0.1.0`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite (including `pace app-selftest` and UniFFI binding checks), builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries plus the R8-minified signed `arm64-v8a` Android release APK (`pace-v<version>.apk` and `pace-arm64-v8a.apk`, using `PACE_KEYSTORE_B64` when configured or debug keystore fallback), smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive and APK with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
 
 Verify downloaded release archives before extracting:
 
 ```sh
 sha256sum -c SHA256SUMS.txt
 gh attestation verify pace-<target>.tar.xz -R Chaitanya045/pace
-gh attestation verify pace-android-v<version>-debug.apk -R Chaitanya045/pace
+gh attestation verify pace-v<version>.apk -R Chaitanya045/pace
 ```
 
 ## License
