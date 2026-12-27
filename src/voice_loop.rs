@@ -3253,9 +3253,7 @@ async fn run_pre_dispatch_eval(
             return;
         }
         Err(e) => {
-            if verbose {
-                eprintln!("[pace] STT error: {e}");
-            }
+            eprintln!("[pace] STT error: {e}");
             if !cancel.is_cancelled() {
                 let _ = eval_tx.send(EvalOutcome::Ignored {
                     eval_cancel: cancel,
