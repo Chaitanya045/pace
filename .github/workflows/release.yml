@@ -40,22 +40,31 @@ jobs:
             exit 1
           fi
           TAG_VER="${TAG#v}"
-          PKG_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          PKG_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; pkgs = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "pace-voice"]; print(pkgs[0]["version"])')"
           if [ "$TAG_VER" != "$PKG_VER" ]; then
-            echo "Tag version '$TAG_VER' does not match Cargo.toml version '$PKG_VER'."
+            echo "Tag version '$TAG_VER' does not match Cargo.toml pace-voice version '$PKG_VER'."
             exit 1
           fi
-          echo "Verified tag $TAG matches Cargo.toml version $PKG_VER."
+          ANDROID_VER="$(python3 -c 'import re, pathlib; m = re.search(r"^\s*versionName\s*=\s*\"([^\"]+)\"", pathlib.Path("android/app/build.gradle.kts").read_text(), re.MULTILINE); print(m.group(1) if m else "")')"
+          if [ "$TAG_VER" != "$ANDROID_VER" ]; then
+            echo "Tag version '$TAG_VER' does not match android/app/build.gradle.kts versionName '$ANDROID_VER'."
+            exit 1
+          fi
+          echo "Verified tag $TAG matches pace-voice and Android versionName $PKG_VER."
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Build pace host binary
+        run: cargo build --locked --bin pace
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Package crate (no-verify)
-        run: cargo package --locked --no-verify
+        run: cargo package -p pace-voice --locked --no-verify
+      - name: Check UniFFI Kotlin bindings
+        run: ./scripts/build-android-core.sh --check-kotlin-only --out-dir /tmp/pace-kotlin-check
       - name: Build release
-        run: cargo build --locked --release
+        run: cargo build --locked --release -p pace-voice --bin pace
       - name: Run app transport selftest
         run: ./target/release/pace app-selftest
       - name: Check for hardcoded personal paths
@@ -93,7 +102,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build bundled release binary
-        run: cargo build --locked --release --features bundled-opus --target ${{ matrix.target }}
+        run: cargo build --locked --release -p pace-voice --bin pace --features bundled-opus --target ${{ matrix.target }}
       - name: Smoke test native release binary
         shell: bash
         run: |
@@ -126,8 +135,57 @@ jobs:
             pace-${{ matrix.target }}.tar.xz
             pace-${{ matrix.target }}.tar.xz.sha256
 
+  build-android:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config libopus-dev unzip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK 27.2.12479018
+        run: |
+          (yes || true) | sdkmanager --licenses >/dev/null
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Android native libraries and UniFFI Kotlin bindings
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018"
+          ./scripts/build-android-core.sh --android --out-dir android/app/src/main/java --jni-out-dir android/app/src/main/jniLibs
+      - name: Test, lint, and assemble debug APK
+        working-directory: android
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+      - name: Package Android APK and SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; pkgs = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "pace-voice"]; print(pkgs[0]["version"])')"
+          APK_NAME="pace-android-v${PKG_VER}-debug.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
+          APK_ENTRIES="$(unzip -Z1 "${APK_NAME}")"
+          grep -qx "lib/arm64-v8a/libpace_client_core.so" <<< "${APK_ENTRIES}"
+          grep -qx "lib/x86_64/libpace_client_core.so" <<< "${APK_ENTRIES}"
+          grep -qx "lib/arm64-v8a/libjnidispatch.so" <<< "${APK_ENTRIES}"
+          grep -qx "lib/x86_64/libjnidispatch.so" <<< "${APK_ENTRIES}"
+          sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pace-android
+          path: |
+            pace-android-*.apk
+            pace-android-*.apk.sha256
+
   publish-github:
-    needs: build
+    needs: [build, build-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -143,7 +201,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd artifacts && sha256sum pace-*.tar.xz > SHA256SUMS.txt)
+          (cd artifacts && sha256sum pace-*.tar.xz pace-android-*.apk > SHA256SUMS.txt)
           cat artifacts/SHA256SUMS.txt
       - name: Optional minisign signing
         env:
@@ -161,26 +219,30 @@ jobs:
           trap 'rm -f "$KEY_FILE"' EXIT
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
-          for archive in artifacts/pace-*.tar.xz; do
+          for archive in artifacts/pace-*.tar.xz artifacts/pace-android-*.apk; do
             printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -Sm "$archive" -s "$KEY_FILE" -x "${archive}.sig"
           done
       - name: Attest build provenance (Sigstore)
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: artifacts/pace-*.tar.xz
+          subject-path: |
+            artifacts/pace-*.tar.xz
+            artifacts/pace-android-*.apk
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: |
             artifacts/pace-*.tar.xz
             artifacts/pace-*.tar.xz.sha256
+            artifacts/pace-android-*.apk
+            artifacts/pace-android-*.apk.sha256
             artifacts/SHA256SUMS.txt
             artifacts/*.sig
           fail_on_unmatched_files: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
-            ## Install
+            ## Install CLI
 
             With `cargo-binstall` (once published on crates.io):
 
@@ -194,11 +256,20 @@ jobs:
             cargo binstall --git https://github.com/Chaitanya045/pace pace-voice
             ```
 
+            ## Install Android App
+
+            Download `pace-android-${{ github.ref_name }}-debug.apk` from the release assets below (`arm64-v8a` and `x86_64`, debug-signed for immediate sideloading), then install with ADB or directly on your phone:
+
+            ```sh
+            adb install -r pace-android-${{ github.ref_name }}-debug.apk
+            ```
+
             ## Verify downloads
 
             ```sh
             sha256sum -c SHA256SUMS.txt
             gh attestation verify pace-<target>.tar.xz -R Chaitanya045/pace
+            gh attestation verify pace-android-${{ github.ref_name }}-debug.apk -R Chaitanya045/pace
             ```
 
   publish-crates:
@@ -242,4 +313,4 @@ jobs:
             exit 0
           fi
           sudo apt-get update && sudo apt-get install -y cmake pkg-config libopus-dev
-          CARGO_REGISTRY_TOKEN="$TOKEN" cargo publish --locked
+          CARGO_REGISTRY_TOKEN="$TOKEN" cargo publish -p pace-voice --locked
