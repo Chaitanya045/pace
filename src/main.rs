@@ -681,14 +681,43 @@ fn load_optional_kws(
     }
 }
 
-async fn build_live_stt_and_tts(
-    cfg: &AppConfig,
-    assets: &AssetPaths,
-    secrets: &HashMap<String, String>,
-    ort_actual_device: &str,
-) -> Result<(LiveStt, LiveTts)> {
-    let t3_token = cfg
-        .backends
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SttEngineFingerprint {
+    speech_backend: String,
+    t3_voice_url: String,
+    t3_token: Option<String>,
+    mode: String,
+    provider: String,
+    model: Option<String>,
+    language: Option<String>,
+    endpoint: Option<String>,
+    cloud_base_url: Option<String>,
+    api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TtsEngineFingerprint {
+    speech_backend: String,
+    t3_voice_url: String,
+    t3_token: Option<String>,
+    mode: String,
+    provider: String,
+    model: Option<String>,
+    voice: Option<String>,
+    endpoint: Option<String>,
+    pocket_language: String,
+    cloud_base_url: Option<String>,
+    api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoadedSpeechSpec {
+    stt: SttEngineFingerprint,
+    tts: TtsEngineFingerprint,
+}
+
+fn resolve_t3_audio_token(cfg: &AppConfig, secrets: &HashMap<String, String>) -> Option<String> {
+    cfg.backends
         .iter()
         .find(|b| b.id == "t3code")
         .and_then(|t3_cfg| {
@@ -697,49 +726,100 @@ async fn build_live_stt_and_tts(
                 t3_cfg.token.as_deref(),
                 secrets,
             )
-        });
+        })
+}
 
-    let shared_t3_audio = if cfg.speech.backend == "t3" {
-        Some(Arc::new(T3AudioCppAdapter::new(
-            cfg.speech.t3_voice_url.clone(),
-            t3_token,
-        )))
+fn speech_spec_for(cfg: &AppConfig, secrets: &HashMap<String, String>) -> LoadedSpeechSpec {
+    let t3_token = if cfg.speech.backend == "t3" {
+        resolve_t3_audio_token(cfg, secrets)
     } else {
         None
     };
+    let stt_key = if cfg.speech.backend != "t3" && cfg.speech.stt.mode != "local" {
+        resolve_secret(stt_api_key_env(&cfg.speech.stt.provider), None, secrets)
+    } else {
+        None
+    };
+    let tts_key = if cfg.speech.backend != "t3" && cfg.speech.tts.mode != "local" {
+        resolve_secret(tts_api_key_env(&cfg.speech.tts.provider), None, secrets)
+    } else {
+        None
+    };
+    LoadedSpeechSpec {
+        stt: SttEngineFingerprint {
+            speech_backend: cfg.speech.backend.clone(),
+            t3_voice_url: cfg.speech.t3_voice_url.clone(),
+            t3_token: t3_token.clone(),
+            mode: cfg.speech.stt.mode.clone(),
+            provider: cfg.speech.stt.provider.clone(),
+            model: cfg.speech.stt.model.clone(),
+            language: cfg.speech.stt.language.clone(),
+            endpoint: cfg.speech.stt.endpoint.clone(),
+            cloud_base_url: cfg.cloud_base_url.clone(),
+            api_key: stt_key,
+        },
+        tts: TtsEngineFingerprint {
+            speech_backend: cfg.speech.backend.clone(),
+            t3_voice_url: cfg.speech.t3_voice_url.clone(),
+            t3_token,
+            mode: cfg.speech.tts.mode.clone(),
+            provider: cfg.speech.tts.provider.clone(),
+            model: cfg.speech.tts.model.clone(),
+            voice: cfg.speech.tts.voice.clone(),
+            endpoint: cfg.speech.tts.endpoint.clone(),
+            pocket_language: cfg.speech.pocket_language.clone(),
+            cloud_base_url: cfg.cloud_base_url.clone(),
+            api_key: tts_key,
+        },
+    }
+}
 
-    let stt = if let Some(t3a) = &shared_t3_audio {
-        LiveStt::T3(t3a.clone())
+fn build_live_stt(
+    cfg: &AppConfig,
+    assets: &AssetPaths,
+    secrets: &HashMap<String, String>,
+    ort_actual_device: &str,
+    shared_t3_audio: Option<&Arc<T3AudioCppAdapter>>,
+) -> Result<LiveStt> {
+    if let Some(t3a) = shared_t3_audio {
+        Ok(LiveStt::T3(t3a.clone()))
     } else if cfg.speech.stt.mode == "local" {
-        LiveStt::Local(load_local_stt(
+        Ok(LiveStt::Local(load_local_stt(
             &cfg.speech.stt.provider,
             &assets.models_dir,
             ort_actual_device.to_string(),
             cfg.speech.stt.language.as_deref(),
-        )?)
+        )?))
     } else {
         let env_k = stt_api_key_env(&cfg.speech.stt.provider);
-        LiveStt::Cloud(CloudSttClient::new(
+        Ok(LiveStt::Cloud(CloudSttClient::new(
             cfg.speech.stt.provider.clone(),
             cfg.speech.stt.model.clone(),
             cfg.speech.stt.language.clone(),
             cfg.speech.stt.endpoint.clone(),
             resolve_secret(env_k, None, secrets),
             cfg.cloud_base_url.clone(),
-        ))
-    };
+        )))
+    }
+}
 
-    let tts = if let Some(t3a) = &shared_t3_audio {
-        LiveTts::T3(t3a.clone())
+async fn build_live_tts(
+    cfg: &AppConfig,
+    assets: &AssetPaths,
+    secrets: &HashMap<String, String>,
+    shared_t3_audio: Option<&Arc<T3AudioCppAdapter>>,
+) -> Result<LiveTts> {
+    if let Some(t3a) = shared_t3_audio {
+        Ok(LiveTts::T3(t3a.clone()))
     } else if cfg.speech.tts.mode == "local" {
         if matches!(cfg.speech.tts.provider.as_str(), "phonon" | "phonon-31m") {
-            LiveTts::LocalPhonon(PhononTtsSidecar::new(
+            Ok(LiveTts::LocalPhonon(PhononTtsSidecar::new(
                 &assets.bin_dir,
                 &assets.models_dir,
                 cfg.speech.tts.voice.as_deref(),
-            )?)
+            )?))
         } else {
-            LiveTts::LocalPocket(
+            Ok(LiveTts::LocalPocket(
                 PocketTtsServer::start(
                     &assets.bin_dir.join("pocket-tts"),
                     &assets.models_dir.join("hf-pocket-tts"),
@@ -747,20 +827,43 @@ async fn build_live_stt_and_tts(
                     cfg.speech.tts.voice.as_deref(),
                 )
                 .await?,
-            )
+            ))
         }
     } else {
         let env_k = tts_api_key_env(&cfg.speech.tts.provider);
-        LiveTts::Cloud(CloudTtsClient::new(
+        Ok(LiveTts::Cloud(CloudTtsClient::new(
             cfg.speech.tts.provider.clone(),
             cfg.speech.tts.model.clone(),
             cfg.speech.tts.voice.clone(),
             cfg.speech.tts.endpoint.clone(),
             resolve_secret(env_k, None, secrets),
             cfg.cloud_base_url.clone(),
-        ))
-    };
+        )))
+    }
+}
 
+async fn build_live_stt_and_tts(
+    cfg: &AppConfig,
+    assets: &AssetPaths,
+    secrets: &HashMap<String, String>,
+    ort_actual_device: &str,
+) -> Result<(LiveStt, LiveTts)> {
+    let shared_t3_audio = if cfg.speech.backend == "t3" {
+        Some(Arc::new(T3AudioCppAdapter::new(
+            cfg.speech.t3_voice_url.clone(),
+            resolve_t3_audio_token(cfg, secrets),
+        )))
+    } else {
+        None
+    };
+    let stt = build_live_stt(
+        cfg,
+        assets,
+        secrets,
+        ort_actual_device,
+        shared_t3_audio.as_ref(),
+    )?;
+    let tts = build_live_tts(cfg, assets, secrets, shared_t3_audio.as_ref()).await?;
     Ok((stt, tts))
 }
 
@@ -849,6 +952,7 @@ struct PipelineSupervisor {
     active_handle: Arc<RwLock<Option<ActivePipelineHandle>>>,
     last_client_ns_active: Arc<std::sync::Mutex<Option<bool>>>,
     denoiser_loaded: AtomicBool,
+    loaded_speech_spec: Mutex<Option<LoadedSpeechSpec>>,
     pipeline_task: Mutex<Option<JoinHandle<()>>>,
     verbose: bool,
 }
@@ -874,6 +978,7 @@ impl PipelineSupervisor {
             active_handle: Arc::new(RwLock::new(None)),
             last_client_ns_active: Arc::new(std::sync::Mutex::new(None)),
             denoiser_loaded: AtomicBool::new(false),
+            loaded_speech_spec: Mutex::new(None),
             pipeline_task: Mutex::new(None),
             verbose,
         })
@@ -924,6 +1029,7 @@ impl PipelineSupervisor {
         *active_guard = Some(handle.clone());
         drop(active_guard);
         self.denoiser_loaded.store(has_denoiser, Ordering::SeqCst);
+        *self.loaded_speech_spec.lock().await = Some(speech_spec_for(cfg, secrets));
         *self.pipeline_task.lock().await = Some(task);
         Ok(BootOutcome::Booted(handle))
     }
@@ -935,11 +1041,41 @@ impl PipelineSupervisor {
         secrets: &HashMap<String, String>,
         assets: &AssetPaths,
     ) -> Result<()> {
-        let ort_lib = assets.lib_dir.join(ort_dylib_filename());
-        let ort_dev = init_ort(&ort_lib, cfg.requested_device())
-            .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
-        let (new_stt, new_tts) =
-            build_live_stt_and_tts(cfg, assets, secrets, &ort_dev.actual).await?;
+        let desired_spec = speech_spec_for(cfg, secrets);
+        let prev_spec = self.loaded_speech_spec.lock().await.clone();
+        let stt_changed = prev_spec.as_ref().is_none_or(|p| p.stt != desired_spec.stt);
+        let tts_changed = prev_spec.as_ref().is_none_or(|p| p.tts != desired_spec.tts);
+
+        let shared_t3_audio = if (stt_changed || tts_changed) && cfg.speech.backend == "t3" {
+            Some(Arc::new(T3AudioCppAdapter::new(
+                cfg.speech.t3_voice_url.clone(),
+                resolve_t3_audio_token(cfg, secrets),
+            )))
+        } else {
+            None
+        };
+
+        let new_stt = if stt_changed {
+            let ort_lib = assets.lib_dir.join(ort_dylib_filename());
+            let ort_dev = init_ort(&ort_lib, cfg.requested_device())
+                .with_context(|| format!("Failed to init ORT from {}", ort_lib.display()))?;
+            Some(Arc::new(Mutex::new(build_live_stt(
+                cfg,
+                assets,
+                secrets,
+                &ort_dev.actual,
+                shared_t3_audio.as_ref(),
+            )?)))
+        } else {
+            None
+        };
+        let new_tts = if tts_changed {
+            Some(Arc::new(
+                build_live_tts(cfg, assets, secrets, shared_t3_audio.as_ref()).await?,
+            ))
+        } else {
+            None
+        };
         let (new_sv, new_vp) = load_speaker_verifier_and_voiceprint(cfg, assets).await?;
         let new_kws = load_optional_kws(cfg, assets, new_vp.is_some());
         let new_ddsd = Arc::new(DdsdGate::new(
@@ -961,8 +1097,8 @@ impl PipelineSupervisor {
         handle
             .control_tx
             .send(PipelineControl::ReloadSpeech {
-                stt: Arc::new(Mutex::new(new_stt)),
-                tts: Arc::new(new_tts),
+                stt: new_stt,
+                tts: new_tts,
                 ddsd: new_ddsd,
                 kws: new_kws,
                 speaker_verifier: new_sv,
@@ -980,6 +1116,7 @@ impl PipelineSupervisor {
             .context("Voice pipeline dropped ReloadSpeech reply")??;
         self.denoiser_loaded
             .store(loaded_denoiser, Ordering::SeqCst);
+        *self.loaded_speech_spec.lock().await = Some(desired_spec);
         Ok(())
     }
 

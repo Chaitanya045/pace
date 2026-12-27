@@ -141,6 +141,76 @@ pub async fn probe_ws_handshake(base_url: &str, token: Option<&str>) -> Result<(
     Ok(())
 }
 
+pub async fn probe_server_config(base_url: &str, token: Option<&str>) -> Result<Value> {
+    let client = T3WsClient::connect(base_url, token).await?;
+    let cfg = client.get_server_config().await;
+    client.shutdown(&[]).await;
+    cfg
+}
+
+pub fn is_t3_auth_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.to_string().contains("WebSocket auth rejected"))
+}
+
+pub fn is_loopback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "127.0.0.1"
+        || host.starts_with("127.")
+}
+
+pub fn issue_local_t3_token(cli_path: Option<&Path>) -> Result<String> {
+    let bin = resolve_t3_cli_path(cli_path)?;
+    let output = std::process::Command::new(&bin)
+        .args([
+            "auth",
+            "session",
+            "issue",
+            "--scope",
+            "orchestration:read",
+            "--scope",
+            "orchestration:operate",
+            "--ttl",
+            "30d",
+            "--label",
+            "pace-voice",
+            "--token-only",
+        ])
+        .output()
+        .with_context(|| format!("Failed to invoke {} auth session issue", bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "t3 auth session issue exited with {}: {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+    let token = String::from_utf8(output.stdout)
+        .context("t3 auth session issue returned non-UTF-8 output")?
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        bail!("t3 auth session issue returned an empty token");
+    }
+    Ok(token)
+}
+
 /// Validates and rejects any session/always approval decisions before they reach the wire.
 pub fn validate_approval_decision(decision: &str) -> Result<&'static str> {
     let low = decision.trim().to_ascii_lowercase();
@@ -416,6 +486,225 @@ pub fn pick_model_selection_from_server_config(cfg_val: &Value) -> Option<Value>
         }
     }
     None
+}
+
+fn provider_is_ready(prov: &Value) -> bool {
+    prov.get("enabled").and_then(Value::as_bool) == Some(true)
+        && prov.get("availability").and_then(Value::as_str) != Some("unavailable")
+        && !matches!(
+            prov.get("status").and_then(Value::as_str),
+            Some("error" | "unavailable" | "disabled")
+        )
+        && prov.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
+}
+
+fn extract_reasoning_option(model: &Value) -> Option<Value> {
+    let descriptors = model
+        .pointer("/capabilities/optionDescriptors")
+        .and_then(Value::as_array)?;
+    let desc = descriptors
+        .iter()
+        .find(|d| {
+            d.get("type").and_then(Value::as_str) == Some("select")
+                && d.get("role").and_then(Value::as_str) == Some("reasoning")
+        })
+        .or_else(|| {
+            descriptors.iter().find(|d| {
+                d.get("type").and_then(Value::as_str) == Some("select")
+                    && matches!(
+                        d.get("id").and_then(Value::as_str),
+                        Some("thought_level" | "effort" | "reasoningEffort" | "variant")
+                    )
+            })
+        })?;
+    let opt_id = desc
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let opt_label = desc
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Reasoning");
+    let raw_options = desc.get("options").and_then(Value::as_array)?;
+
+    let mut values = Vec::new();
+    let mut default_from_flag: Option<String> = None;
+    for item in raw_options {
+        let Some(vid) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let vlabel = item
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(vid);
+        if default_from_flag.is_none()
+            && item.get("isDefault").and_then(Value::as_bool) == Some(true)
+        {
+            default_from_flag = Some(vid.to_string());
+        }
+        values.push(json!({ "id": vid, "label": vlabel }));
+    }
+    if values.is_empty() {
+        return None;
+    }
+
+    let current_val = desc
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| values.iter().any(|item| item["id"].as_str() == Some(*v)))
+        .map(str::to_string);
+    let default_value = current_val.or(default_from_flag).or_else(|| {
+        values
+            .first()
+            .and_then(|v| v["id"].as_str())
+            .map(str::to_string)
+    });
+
+    Some(json!({
+        "id": opt_id,
+        "label": opt_label,
+        "default_value": default_value,
+        "values": values,
+    }))
+}
+
+pub fn extract_catalog_models(server_cfg: &Value, current_selection: Option<&Value>) -> Vec<Value> {
+    const COMPACT_PROVIDER_LIMIT: usize = 24;
+    const AGGREGATOR_CAP: usize = 8;
+
+    let Some(providers) = server_cfg.get("providers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let current_norm = current_selection.and_then(normalize_model_selection);
+    let current_inst = current_norm
+        .as_ref()
+        .and_then(|v| v.get("instanceId"))
+        .and_then(Value::as_str);
+    let current_model = current_norm
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str);
+
+    let ready: Vec<&Value> = providers.iter().filter(|p| provider_is_ready(p)).collect();
+    let mut ordered: Vec<&Value> = Vec::with_capacity(ready.len());
+    for prov in &ready {
+        let len = prov
+            .get("models")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if len <= COMPACT_PROVIDER_LIMIT {
+            ordered.push(*prov);
+        }
+    }
+    for prov in &ready {
+        let len = prov
+            .get("models")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if len > COMPACT_PROVIDER_LIMIT {
+            ordered.push(*prov);
+        }
+    }
+
+    let mut out = Vec::new();
+    for prov in ordered {
+        let Some(inst_id) = prov
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let prov_label = prov
+            .get("label")
+            .or_else(|| prov.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(inst_id);
+        let Some(models) = prov.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let is_aggregator = models.len() > COMPACT_PROVIDER_LIMIT;
+        let mut selected_indices: Vec<usize> = Vec::new();
+        if is_aggregator {
+            for (idx, m) in models.iter().enumerate() {
+                let slug = m.get("slug").and_then(Value::as_str).map(str::trim);
+                if current_inst == Some(inst_id) && slug.is_some() && slug == current_model {
+                    selected_indices.push(idx);
+                }
+            }
+            for (idx, m) in models.iter().enumerate() {
+                if selected_indices.len() >= AGGREGATOR_CAP {
+                    break;
+                }
+                if m.get("isDefault").and_then(Value::as_bool) == Some(true)
+                    && !selected_indices.contains(&idx)
+                {
+                    selected_indices.push(idx);
+                }
+            }
+            for idx in 0..models.len() {
+                if selected_indices.len() >= AGGREGATOR_CAP {
+                    break;
+                }
+                if !selected_indices.contains(&idx) {
+                    selected_indices.push(idx);
+                }
+            }
+        } else {
+            selected_indices.extend(0..models.len());
+        }
+
+        for idx in selected_indices {
+            let m = &models[idx];
+            let Some(slug) = m
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug);
+            let mut badges = vec![prov_label.to_string()];
+            if m.get("isDefault").and_then(Value::as_bool) == Some(true) {
+                badges.push("Default".to_string());
+            }
+            let mut entry = json!({
+                "id": slug,
+                "label": name,
+                "provider_instance_id": inst_id,
+                "provider_label": prov_label,
+                "badges": badges,
+            });
+            if let Some(opt) = extract_reasoning_option(m) {
+                entry["reasoning_option"] = opt;
+            }
+            out.push(entry);
+        }
+    }
+    out
 }
 
 struct T3WsClient {
@@ -747,6 +1036,23 @@ impl T3WsClient {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| anyhow!("orchestration.launchThread missing threadId: {val}"))
+    }
+
+    async fn set_thread_model_selection(
+        &self,
+        thread_id: &str,
+        model_selection: Value,
+    ) -> Result<()> {
+        let payload = json!({
+            "type": "thread.model-selection.set",
+            "commandId": Uuid::new_v4().to_string(),
+            "threadId": thread_id,
+            "modelSelection": model_selection,
+        });
+        let _ = self
+            .call_unary("orchestration.dispatchCommand", payload, 10)
+            .await?;
+        Ok(())
     }
 
     async fn shutdown(&self, stream_ids: &[String]) {
@@ -1258,6 +1564,7 @@ impl T3CoordinatorInner {
                 project_id: String,
                 persist: bool,
                 skill_primed: bool,
+                current_model_selection: Option<Value>,
             },
             Launch {
                 project_id: String,
@@ -1292,6 +1599,7 @@ impl T3CoordinatorInner {
                     project_id: thr.project_id.clone(),
                     persist: true,
                     skill_primed: primed,
+                    current_model_selection: thr.model_selection.clone(),
                 }
             } else if let Some(saved) = saved_state.as_ref().filter(|s| {
                 let project_ok = !has_explicit_target
@@ -1307,11 +1615,16 @@ impl T3CoordinatorInner {
                         .is_some_and(ThreadInfo::is_active)
             }) {
                 // 2. Persisted binding verified against server_url, optional target project, and active snapshot.
+                let cur_sel = reg
+                    .threads
+                    .get(&saved.thread_id)
+                    .and_then(|t| t.model_selection.clone());
                 BindPlan::Existing {
                     tid: saved.thread_id.clone(),
                     project_id: saved.project_id.clone(),
                     persist: false,
                     skill_primed: saved.skill_primed,
+                    current_model_selection: cur_sel,
                 }
             } else if let Some(found) = reg
                 .threads
@@ -1338,6 +1651,7 @@ impl T3CoordinatorInner {
                     project_id: found.project_id.clone(),
                     persist: true,
                     skill_primed: primed,
+                    current_model_selection: found.model_selection.clone(),
                 }
             } else {
                 let fallback_model_selection = reg
@@ -1365,7 +1679,23 @@ impl T3CoordinatorInner {
                 project_id,
                 persist,
                 skill_primed,
-            } => (tid, project_id, persist, skill_primed),
+                current_model_selection,
+            } => {
+                if let Some(desired) = self
+                    .cfg
+                    .model_selection
+                    .as_ref()
+                    .and_then(normalize_model_selection)
+                {
+                    let existing = current_model_selection
+                        .as_ref()
+                        .and_then(normalize_model_selection);
+                    if existing.as_ref() != Some(&desired) {
+                        client.set_thread_model_selection(&tid, desired).await?;
+                    }
+                }
+                (tid, project_id, persist, skill_primed)
+            }
             BindPlan::Launch {
                 project_id,
                 fallback_model_selection,
@@ -3855,5 +4185,99 @@ mod tests {
         let _ = backend.disconnect().await;
         server.abort();
         let _ = fs::remove_file(state_file);
+    }
+
+    #[test]
+    fn is_loopback_url_distinguishes_local_and_remote_hosts() {
+        assert!(is_loopback_url("http://127.0.0.1:3773"));
+        assert!(is_loopback_url("http://localhost:3773"));
+        assert!(is_loopback_url("https://[::1]:3773/api"));
+        assert!(!is_loopback_url("http://100.101.114.9:3773"));
+        assert!(!is_loopback_url("https://t3.example.com"));
+    }
+
+    #[test]
+    fn extract_catalog_models_orders_compact_providers_first_and_caps_aggregators() {
+        let mut big_models = Vec::new();
+        for i in 0..30 {
+            big_models.push(json!({
+                "slug": format!("opencode/model-{i}"),
+                "name": format!("Model {i}"),
+                "isDefault": i == 25,
+                "capabilities": {
+                    "optionDescriptors": [{
+                        "id": "variant",
+                        "label": "Reasoning",
+                        "type": "select",
+                        "options": [
+                            { "id": "low", "label": "Low" },
+                            { "id": "high", "label": "High", "isDefault": true }
+                        ]
+                    }]
+                }
+            }));
+        }
+        let server_cfg = json!({
+            "providers": [
+                {
+                    "instanceId": "opencode",
+                    "label": "OpenCode",
+                    "enabled": true,
+                    "status": "ready",
+                    "auth": { "status": "authenticated" },
+                    "models": big_models
+                },
+                {
+                    "instanceId": "antigravity",
+                    "label": "Antigravity",
+                    "enabled": true,
+                    "status": "ready",
+                    "auth": { "status": "authenticated" },
+                    "models": [{
+                        "slug": "gemini-4-neon",
+                        "name": "Gemini Neon",
+                        "isDefault": true,
+                        "capabilities": {
+                            "optionDescriptors": [{
+                                "id": "thought_level",
+                                "label": "Thinking Level",
+                                "type": "select",
+                                "currentValue": "high",
+                                "role": "reasoning",
+                                "options": [
+                                    { "id": "low", "label": "Low" },
+                                    { "id": "medium", "label": "Medium" },
+                                    { "id": "high", "label": "High" },
+                                    { "id": "xhigh", "label": "Extra" }
+                                ]
+                            }]
+                        }
+                    }]
+                }
+            ]
+        });
+
+        let selected = json!({ "instanceId": "opencode", "model": "opencode/model-29" });
+        let models = extract_catalog_models(&server_cfg, Some(&selected));
+        assert_eq!(models[0]["provider_instance_id"], "antigravity");
+        assert_eq!(models[0]["id"], "gemini-4-neon");
+        assert_eq!(models[0]["reasoning_option"]["id"], "thought_level");
+        assert_eq!(models[0]["reasoning_option"]["default_value"], "high");
+
+        let opencode_models: Vec<&Value> = models
+            .iter()
+            .filter(|m| m["provider_instance_id"] == "opencode")
+            .collect();
+        assert_eq!(opencode_models.len(), 8);
+        assert!(
+            opencode_models
+                .iter()
+                .any(|m| m["id"] == "opencode/model-29")
+        );
+        assert!(
+            opencode_models
+                .iter()
+                .any(|m| m["id"] == "opencode/model-25")
+        );
     }
 }

@@ -7,7 +7,11 @@ use crate::assets::{
 use crate::backend::{
     AckPolicy, ApprovalPolicy, ConversationBackend, HydratedApproval,
     cli_harness::{default_binary_for_harness, resolve_binary_on_path},
-    t3code::{probe_ws_handshake, validate_approval_decision},
+    t3code::{
+        extract_catalog_models, is_loopback_url, is_t3_auth_error, issue_local_t3_token,
+        normalize_model_selection, probe_server_config, probe_ws_handshake,
+        validate_approval_decision,
+    },
 };
 use crate::config::{
     AppConfig, HostDenoiserMode, ListeningMode, PROD_DEEPGRAM_URL, PROD_FISH_URL, PROD_GROQ_URL,
@@ -156,8 +160,11 @@ pub struct ControlPlane {
     download_mutex: Arc<tokio::sync::Mutex<()>>,
     // Serializes pipeline boots and reloads across boot_initial_pipeline, config.apply, and post-download reloads.
     reload_mutex: Arc<tokio::sync::Mutex<()>>,
+    // Serializes local `t3 auth session issue` calls outside mutation_mutex.
+    t3_token_issue_mutex: Arc<tokio::sync::Mutex<()>>,
     // Monotonically incremented on every accepted config.apply to fence stale reloads.
     config_generation: Arc<AtomicU64>,
+    config_apply_inline_timeout_ms: Arc<AtomicU64>,
     event_tx: broadcast::Sender<RpcEvent>,
     revoke_tx: broadcast::Sender<String>,
 }
@@ -728,7 +735,9 @@ impl ControlPlane {
             mutation_mutex: Arc::new(tokio::sync::Mutex::new(())),
             download_mutex: Arc::new(tokio::sync::Mutex::new(())),
             reload_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            t3_token_issue_mutex: Arc::new(tokio::sync::Mutex::new(())),
             config_generation: Arc::new(AtomicU64::new(0)),
+            config_apply_inline_timeout_ms: Arc::new(AtomicU64::new(10_000)),
             event_tx,
             revoke_tx,
         })
@@ -788,6 +797,12 @@ impl ControlPlane {
         if let Ok(mut guard) = self.state.write() {
             guard.pipeline_handle = Some(handle);
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_config_apply_inline_timeout_ms(&self, ms: u64) {
+        self.config_apply_inline_timeout_ms
+            .store(ms, Ordering::SeqCst);
     }
 
     /// Boots the voice pipeline using the latest `ControlState` under `reload_mutex`.
@@ -886,32 +901,123 @@ impl ControlPlane {
             .collect()
     }
 
-    async fn probe_harnesses(
+    async fn ensure_t3_token_and_probe(
         &self,
         cfg: &AppConfig,
         secrets: &HashMap<String, String>,
-    ) -> Vec<Value> {
+    ) -> (String, bool, Option<Value>) {
         let t3_cfg = cfg.backends.iter().find(|b| b.id == "t3code");
         let t3_url = t3_cfg
             .map(|b| b.url.clone())
             .unwrap_or_else(|| "http://127.0.0.1:3773".to_string());
+        let token_env = t3_cfg
+            .and_then(|b| b.token_env.as_deref())
+            .unwrap_or("PACE_T3_TOKEN");
         let t3_token = t3_cfg
-            .and_then(|b| {
-                resolve_secret(
-                    b.token_env.as_deref().unwrap_or("PACE_T3_TOKEN"),
-                    b.token.as_deref(),
-                    secrets,
-                )
-            })
+            .and_then(|b| resolve_secret(token_env, b.token.as_deref(), secrets))
             .or_else(|| resolve_secret("PACE_T3_TOKEN", None, secrets));
 
-        let t3_reachable = tokio::time::timeout(
-            Duration::from_millis(1200),
-            probe_ws_handshake(&t3_url, t3_token.as_deref()),
+        let probe_res = tokio::time::timeout(
+            Duration::from_millis(1500),
+            probe_server_config(&t3_url, t3_token.as_deref()),
         )
-        .await
-        .map(|r| r.is_ok())
-        .unwrap_or(false);
+        .await;
+
+        match probe_res {
+            Ok(Ok(server_cfg)) => return (t3_url, true, Some(server_cfg)),
+            Ok(Err(ref err))
+                if t3_token.is_none()
+                    && is_t3_auth_error(err)
+                    && is_loopback_url(&t3_url)
+                    && token_env == "PACE_T3_TOKEN" =>
+            {
+                let _issue_guard = self.t3_token_issue_mutex.lock().await;
+                let existing = {
+                    let guard = self
+                        .state
+                        .read()
+                        .expect("control plane state lock poisoned");
+                    guard.secrets.get("PACE_T3_TOKEN").cloned()
+                };
+                let candidate_token = if let Some(tok) = existing.filter(|s| !s.is_empty()) {
+                    Some(tok)
+                } else {
+                    let cli_path = t3_cfg.and_then(|b| b.cli_path.clone());
+                    let issued = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        tokio::task::spawn_blocking(move || {
+                            issue_local_t3_token(cli_path.as_deref())
+                        }),
+                    )
+                    .await;
+                    match issued {
+                        Ok(Ok(Ok(tok))) => {
+                            let persisted = {
+                                let _mut_guard = self.mutation_mutex.lock().await;
+                                let mut updated_secrets = {
+                                    let guard = self
+                                        .state
+                                        .read()
+                                        .expect("control plane state lock poisoned");
+                                    guard.secrets.clone()
+                                };
+                                updated_secrets.insert("PACE_T3_TOKEN".to_string(), tok.clone());
+                                if write_secrets_0600(&self.secrets_path, &updated_secrets).is_ok()
+                                {
+                                    let mut guard = self
+                                        .state
+                                        .write()
+                                        .expect("control plane state lock poisoned");
+                                    guard.secrets = updated_secrets;
+                                    guard
+                                        .key_validated_at
+                                        .insert("PACE_T3_TOKEN".to_string(), now_unix_secs());
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if persisted {
+                                self.publish_event(
+                                    "keys.updated",
+                                    json!({
+                                        "provider": "t3code",
+                                        "env_key": "PACE_T3_TOKEN",
+                                        "configured": true,
+                                        "masked_hint": mask_api_key(&tok),
+                                        "validation_status": "verified",
+                                    }),
+                                );
+                            }
+                            Some(tok)
+                        }
+                        _ => None,
+                    }
+                };
+
+                if let Some(tok) = candidate_token
+                    && let Ok(Ok(server_cfg)) = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        probe_server_config(&t3_url, Some(&tok)),
+                    )
+                    .await
+                {
+                    return (t3_url, true, Some(server_cfg));
+                }
+            }
+            _ => {}
+        }
+
+        (t3_url, false, None)
+    }
+
+    async fn probe_harnesses_with_t3_config(
+        &self,
+        cfg: &AppConfig,
+        secrets: &HashMap<String, String>,
+    ) -> (Vec<Value>, Option<Value>) {
+        let (t3_url, t3_reachable, t3_server_cfg) =
+            self.ensure_t3_token_and_probe(cfg, secrets).await;
 
         let mut out = vec![json!({
             "id": "t3code",
@@ -939,7 +1045,7 @@ impl ControlPlane {
             "binary": custom_bin.map(|p| p.to_string_lossy().into_owned()),
         }));
 
-        out
+        (out, t3_server_cfg)
     }
 
     fn voiceprint_summary(&self, cfg: &AppConfig) -> Value {
@@ -956,13 +1062,14 @@ impl ControlPlane {
     }
 
     async fn handle_host_get_snapshot(&self, req_id: String) -> RpcResponse {
+        let (cfg, secrets, _, _) = self.snapshot_state();
+        let (harnesses, _) = self.probe_harnesses_with_t3_config(&cfg, &secrets).await;
         let (cfg, secrets, validated_at, handle) = self.snapshot_state();
         let setup_pending = handle.is_none();
         let onboarding_complete = self.config_path.is_file() && !setup_pending;
         let keys = self.key_status_entries(&secrets, &validated_at);
         let voiceprint = self.voiceprint_summary(&cfg);
         let assets = asset_readiness_snapshot(&self.data_dir);
-        let harnesses = self.probe_harnesses(&cfg, &secrets).await;
         let pending_approvals: Vec<Value> = match handle {
             Some(h) => h
                 .backend
@@ -1073,6 +1180,36 @@ impl ControlPlane {
         spec: &ProviderSpec,
         api_key: &str,
     ) -> std::result::Result<&'static str, String> {
+        if spec.id == "t3code" {
+            let t3_url = {
+                let guard = self
+                    .state
+                    .read()
+                    .expect("control plane state lock poisoned");
+                guard
+                    .cfg
+                    .backends
+                    .iter()
+                    .find(|b| b.id == "t3code")
+                    .map(|b| b.url.clone())
+                    .unwrap_or_else(|| "http://127.0.0.1:3773".to_string())
+            };
+            return match tokio::time::timeout(
+                Duration::from_secs(3),
+                probe_ws_handshake(&t3_url, Some(api_key)),
+            )
+            .await
+            {
+                Ok(Ok(())) => Ok("verified"),
+                Ok(Err(err)) if is_t3_auth_error(&err) => Err(format!(
+                    "T3 Code rejected token at {t3_url}; issue one with `t3 auth session issue`"
+                )),
+                Ok(Err(_)) | Err(_) => Err(format!(
+                    "Could not reach T3 Code at {t3_url} to verify token"
+                )),
+            };
+        }
+
         let base = self
             .validation_base_urls
             .get(spec.id)
@@ -1588,7 +1725,11 @@ impl ControlPlane {
             }),
         ];
 
-        let harnesses = self.probe_harnesses(&cfg, &secrets).await;
+        let (harnesses, t3_server_cfg) = self.probe_harnesses_with_t3_config(&cfg, &secrets).await;
+        let live_t3_models = t3_server_cfg
+            .as_ref()
+            .map(|sc| extract_catalog_models(sc, cfg.coordinator.model_selection.as_ref()))
+            .unwrap_or_default();
         let mut live_agent_models: Vec<Value> = Vec::new();
         let mut live_refreshed = false;
 
@@ -1669,15 +1810,51 @@ impl ControlPlane {
                     .to_string();
                 let available = h.get("available").and_then(Value::as_bool).unwrap_or(false);
                 let (label, badges, mut models) = match id.as_str() {
-                    "t3code" => (
-                        "T3 Code",
-                        vec!["Coordinator", "Voice Approvals"],
-                        vec![
-                            json!({ "id": "gemini-4-neon", "label": "Gemini 4 Neon", "badges": ["Recommended"] }),
-                            json!({ "id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "badges": ["Coding"] }),
-                            json!({ "id": "gpt-5.3-codex", "label": "GPT-5.3 Codex", "badges": ["Coding"] }),
-                        ],
-                    ),
+                    "t3code" => {
+                        let fallback_models = vec![
+                            json!({
+                                "id": "gemini-4-neon",
+                                "label": "Gemini Neon",
+                                "provider_instance_id": "antigravity",
+                                "provider_label": "Antigravity",
+                                "badges": ["Antigravity", "Recommended"],
+                                "reasoning_option": {
+                                    "id": "thought_level",
+                                    "label": "Thinking Level",
+                                    "default_value": "high",
+                                    "values": [
+                                        { "id": "low", "label": "Low" },
+                                        { "id": "medium", "label": "Medium" },
+                                        { "id": "high", "label": "High" },
+                                        { "id": "xhigh", "label": "Extra" }
+                                    ]
+                                }
+                            }),
+                            json!({
+                                "id": "claude-sonnet-4-6",
+                                "label": "Claude Sonnet 4.6",
+                                "provider_instance_id": "claudeAgent",
+                                "provider_label": "Claude",
+                                "badges": ["Claude"]
+                            }),
+                            json!({
+                                "id": "gpt-5.3-codex",
+                                "label": "GPT-5.3 Codex",
+                                "provider_instance_id": "codex",
+                                "provider_label": "Codex",
+                                "badges": ["Codex"]
+                            }),
+                        ];
+                        (
+                            "T3 Code",
+                            vec!["Coordinator", "Voice Approvals"],
+                            if live_t3_models.is_empty() {
+                                fallback_models
+                            } else {
+                                live_t3_models.clone()
+                            },
+                        )
+                    }
                     "claude" => (
                         "Claude Code CLI",
                         vec!["CLI Harness"],
@@ -2042,8 +2219,17 @@ impl ControlPlane {
                 }
             }
             if let Some(ms) = coord_obj.get("model_selection") {
-                candidate.coordinator.model_selection =
-                    if ms.is_null() { None } else { Some(ms.clone()) };
+                if ms.is_null() {
+                    candidate.coordinator.model_selection = None;
+                } else if let Some(normalized) = normalize_model_selection(ms) {
+                    candidate.coordinator.model_selection = Some(normalized);
+                } else {
+                    return RpcResponse::err(
+                        req_id,
+                        "INVALID_CONFIG",
+                        "'coordinator.model_selection' must be an object with non-empty 'instanceId' and 'model'",
+                    );
+                }
             }
             backend_changed = true;
         }
@@ -2157,54 +2343,98 @@ impl ControlPlane {
         // Release mutation_mutex BEFORE awaiting reload_mutex to keep lock ordering acyclic.
         drop(mut_guard);
 
-        {
-            let reload_guard = self.reload_mutex.lock().await;
-            if self.config_generation.load(Ordering::SeqCst) != expected_gen {
-                return RpcResponse::ok(
-                    req_id,
-                    json!({
-                        "applied": true,
-                        "superseded": true,
-                        "download_job_id": Value::Null,
-                        "active_config": safe_cfg,
-                    }),
-                );
-            }
-            let (stored_secrets, current_handle) = {
-                let guard = self
-                    .state
-                    .read()
-                    .expect("control plane state lock poisoned");
-                (guard.secrets.clone(), guard.pipeline_handle.clone())
-            };
-            let effective = effective_secrets_from(&stored_secrets);
-            if let Err(e) = apply_pipeline_reload_shared(
-                PipelineReloadArgs {
-                    starter: &self.pipeline_starter,
-                    state: &self.state,
-                    assets_paths: &self.assets_paths,
-                    cfg: &candidate,
-                    secrets: &effective,
-                    current: current_handle,
-                    speech_changed,
-                    backend_changed,
-                },
-                &reload_guard,
-            )
-            .await
-            {
-                return RpcResponse::err(req_id, "RELOAD_FAILED", e.to_string());
-            }
-        }
+        let inline_timeout = Duration::from_millis(
+            self.config_apply_inline_timeout_ms
+                .load(Ordering::SeqCst)
+                .max(1),
+        );
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<bool>>();
+        let reload_mutex = Arc::clone(&self.reload_mutex);
+        let config_generation = Arc::clone(&self.config_generation);
+        let state = Arc::clone(&self.state);
+        let starter = Arc::clone(&self.pipeline_starter);
+        let assets_paths = self.assets_paths.clone();
+        let event_tx = self.event_tx.clone();
+        let candidate_for_reload = candidate.clone();
 
-        RpcResponse::ok(
-            req_id,
-            json!({
-                "applied": true,
-                "download_job_id": Value::Null,
-                "active_config": safe_cfg,
-            }),
-        )
+        tokio::spawn(async move {
+            let outcome: Result<bool> = async {
+                let reload_guard = reload_mutex.lock().await;
+                if config_generation.load(Ordering::SeqCst) != expected_gen {
+                    return Ok(true);
+                }
+                let (stored_secrets, current_handle) = {
+                    let guard = state.read().expect("control plane state lock poisoned");
+                    (guard.secrets.clone(), guard.pipeline_handle.clone())
+                };
+                let effective = effective_secrets_from(&stored_secrets);
+                apply_pipeline_reload_shared(
+                    PipelineReloadArgs {
+                        starter: &starter,
+                        state: &state,
+                        assets_paths: &assets_paths,
+                        cfg: &candidate_for_reload,
+                        secrets: &effective,
+                        current: current_handle,
+                        speech_changed,
+                        backend_changed,
+                    },
+                    &reload_guard,
+                )
+                .await?;
+                Ok(false)
+            }
+            .await;
+
+            match done_tx.send(outcome) {
+                Ok(()) => {}
+                Err(Err(e)) => {
+                    let _ = event_tx.send(RpcEvent::new(
+                        "notice",
+                        json!({
+                            "title": "Configuration reload failed",
+                            "body": e.to_string(),
+                        }),
+                    ));
+                }
+                Err(Ok(_)) => {}
+            }
+        });
+
+        match tokio::time::timeout(inline_timeout, done_rx).await {
+            Ok(Ok(Ok(true))) => RpcResponse::ok(
+                req_id,
+                json!({
+                    "applied": true,
+                    "superseded": true,
+                    "download_job_id": Value::Null,
+                    "active_config": safe_cfg,
+                }),
+            ),
+            Ok(Ok(Ok(false))) => RpcResponse::ok(
+                req_id,
+                json!({
+                    "applied": true,
+                    "download_job_id": Value::Null,
+                    "active_config": safe_cfg,
+                }),
+            ),
+            Ok(Ok(Err(e))) => RpcResponse::err(req_id, "RELOAD_FAILED", e.to_string()),
+            Ok(Err(_)) => RpcResponse::err(
+                req_id,
+                "RELOAD_FAILED",
+                "Configuration reload task terminated unexpectedly",
+            ),
+            Err(_) => RpcResponse::ok(
+                req_id,
+                json!({
+                    "applied": true,
+                    "reloading": true,
+                    "download_job_id": Value::Null,
+                    "active_config": safe_cfg,
+                }),
+            ),
+        }
     }
 
     fn cancel_superseded_reload_downloads(&self) {
@@ -4774,7 +5004,14 @@ mod tests {
             data_dir: dir.join("data"),
             cfg,
             secrets: HashMap::new(),
-            assets_paths: AssetPaths::resolve(Some(&dir.join("data")), None, None, None, None, None),
+            assets_paths: AssetPaths::resolve(
+                Some(&dir.join("data")),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
             pipeline_handle: None,
             pipeline_starter: Arc::new(NoopPipelineStarter),
             validation_base_urls: HashMap::new(),
@@ -4793,7 +5030,11 @@ mod tests {
             .expect("missing t3code harness");
         assert_eq!(t3["available"], true);
         let models = t3["models"].as_array().unwrap();
-        assert_eq!(models.len(), 1, "unauthenticated providers must be excluded: {models:?}");
+        assert_eq!(
+            models.len(),
+            1,
+            "unauthenticated providers must be excluded: {models:?}"
+        );
         let neon = &models[0];
         assert_eq!(neon["id"], "gemini-4-neon");
         assert_eq!(neon["provider_instance_id"], "antigravity");
@@ -4801,6 +5042,108 @@ mod tests {
         assert_eq!(neon["reasoning_option"]["default_value"], "high");
 
         server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn config_apply_returns_reloading_before_client_rpc_timeout_when_boot_is_slow() {
+        struct SlowStarter {
+            finished: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl PipelineStarter for SlowStarter {
+            async fn start_or_reload_speech(
+                &self,
+                _cfg: &AppConfig,
+                _secrets: &HashMap<String, String>,
+                _assets: &AssetPaths,
+                _current: Option<&ActivePipelineHandle>,
+            ) -> Result<Option<ActivePipelineHandle>> {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.finished.store(true, Ordering::SeqCst);
+                Ok(None)
+            }
+
+            async fn start_or_reload_backend(
+                &self,
+                _cfg: &AppConfig,
+                _secrets: &HashMap<String, String>,
+                _assets: &AssetPaths,
+                _current: Option<&ActivePipelineHandle>,
+            ) -> Result<Option<ActivePipelineHandle>> {
+                Ok(None)
+            }
+        }
+
+        let dir = temp_test_dir("slow-config-apply");
+        let data_dir = dir.join("data");
+        populate_all_dummy_assets(&data_dir);
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut cfg = AppConfig::default();
+        cfg.transport.mode = "app".to_string();
+        cfg.listening.speaker_verif.voiceprint_path = Some(dir.join("voiceprint.json"));
+
+        let cp = ControlPlane::new(ControlPlaneInit {
+            host_name: "desk".to_string(),
+            host_endpoint_id: "ep_slow".to_string(),
+            config_path: dir.join("pace.json"),
+            secrets_path: dir.join("secrets.json"),
+            devices_path: dir.join("devices.json"),
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
+            data_dir: data_dir.clone(),
+            cfg,
+            secrets: HashMap::new(),
+            assets_paths: AssetPaths::resolve(Some(&data_dir), None, None, None, None, None),
+            pipeline_handle: None,
+            pipeline_starter: Arc::new(SlowStarter {
+                finished: Arc::clone(&finished),
+            }),
+            validation_base_urls: HashMap::new(),
+        });
+        cp.set_config_apply_inline_timeout_ms(50);
+
+        let started = std::time::Instant::now();
+        let resp = cp
+            .handle_request(
+                "dev_1",
+                rpc(
+                    "cfg_slow",
+                    "config.apply",
+                    json!({
+                        "coordinator": {
+                            "harness": "t3code",
+                            "model": "gemini-4-neon",
+                            "model_selection": {
+                                "instanceId": "antigravity",
+                                "model": "gemini-4-neon",
+                                "options": { "thought_level": "high" }
+                            }
+                        }
+                    }),
+                ),
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "config.apply must not block past inline timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(resp.ok, "slow config.apply failed: {:?}", resp.error);
+        let res = resp.result.unwrap();
+        assert_eq!(res["applied"], true);
+        assert_eq!(res["reloading"], true);
+        assert_eq!(
+            res["active_config"]["coordinator"]["model_selection"]["options"]["thought_level"],
+            "high"
+        );
+
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "background reload task must still run to completion"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
