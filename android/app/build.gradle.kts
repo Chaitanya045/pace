@@ -11,10 +11,10 @@ plugins {
 
 val paceVersionName = (findProperty("paceVersionName") as String?)
     ?.takeIf { it.isNotBlank() }
-    ?: "0.1.1"
+    ?: "0.1.2"
 val paceVersionCode = (findProperty("paceVersionCode") as String?)
     ?.toIntOrNull()
-    ?: 1001
+    ?: 1002
 
 val keystoreProps = Properties().apply {
     val file = rootProject.file("keystore.properties")
