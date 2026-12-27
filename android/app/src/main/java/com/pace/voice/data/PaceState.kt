@@ -232,6 +232,13 @@ data class PaceUiState(
 private const val MAX_TRANSCRIPT_TURNS = 200
 
 /**
+ * Single source of truth mapping the host's `audio.host_denoiser` setting to client-side NS state
+ * so the Android client and host can never silently desync into zero noise suppression.
+ */
+fun clientNsActiveForHostDenoiser(hostDenoiser: String): Boolean =
+    hostDenoiser.trim().equals("off", ignoreCase = true)
+
+/**
  * Pure reducer for connection state transitions emitted by the gateway.
  */
 fun reduceConnectionState(
@@ -312,6 +319,7 @@ fun reduceHostSnapshot(
         harnesses = snapshot.harnesses,
         listeningMode = configuredMode,
         effectiveListeningMode = nextEffectiveMode,
+        clientNsActive = clientNsActiveForHostDenoiser(snapshot.activeConfig.audio.hostDenoiser),
         voicePhase = nextPhase,
     )
 }
@@ -375,6 +383,7 @@ fun reduceEventJson(
         state.copy(
             activeConfig = ev.activeConfig,
             listeningMode = newMode,
+            clientNsActive = clientNsActiveForHostDenoiser(ev.activeConfig.audio.hostDenoiser),
         )
     }
 

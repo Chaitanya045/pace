@@ -39,7 +39,6 @@ class MainActivity : ComponentActivity() {
         val connectionState: GatewayConnectionState,
         val voicePhase: VoicePhase,
         val muted: Boolean,
-        val clientNsActive: Boolean,
         val hasActiveGateway: Boolean,
     )
 
@@ -175,7 +174,6 @@ class MainActivity : ComponentActivity() {
                         connectionState = state.connectionState,
                         voicePhase = state.voicePhase,
                         muted = state.muted,
-                        clientNsActive = state.clientNsActive,
                         hasActiveGateway = false,
                     )
                 }.distinctUntilChanged(),
@@ -261,7 +259,6 @@ class MainActivity : ComponentActivity() {
                 connectionState = state.connectionState,
                 voicePhase = state.voicePhase,
                 muted = state.muted,
-                clientNsActive = state.clientNsActive,
                 hasActiveGateway = viewModel.activeGateway.value != null,
             ),
         )
@@ -269,8 +266,6 @@ class MainActivity : ComponentActivity() {
 
     private fun syncWalkServiceWithState(snapshot: ServiceSyncSnapshot) {
         if (isDebugPreviewMode) return
-
-        boundService?.audioEngine?.setClientNsActive(snapshot.clientNsActive)
 
         val isWalkConnected = snapshot.route == AppRoute.WALK &&
             snapshot.connectionState == GatewayConnectionState.CONNECTED &&

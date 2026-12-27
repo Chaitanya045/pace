@@ -55,6 +55,7 @@ import com.pace.voice.data.VoiceprintProfileDto
 import com.pace.voice.data.VoiceprintSummaryDto
 import com.pace.voice.data.WorkspaceEntryDto
 import com.pace.voice.data.WorkspacesBrowseResponseDto
+import com.pace.voice.data.clientNsActiveForHostDenoiser
 import com.pace.voice.data.parseManualOrQrInput
 import com.pace.voice.data.reduceConnectionState
 import com.pace.voice.data.reduceEventJson
@@ -131,6 +132,7 @@ class PaceViewModel(
     private val autoReconnectEnabled = AtomicBoolean(false)
     private val userExplicitlyDisconnected = AtomicBoolean(false)
     private val reconnectJob = AtomicReference<Job?>(null)
+    private val pendingNoiseSuppressionSync = AtomicReference<Boolean?>(null)
 
     private val gatewayRef = AtomicReference<PaceClientGateway?>(null)
     private val gateway: PaceClientGateway?
@@ -338,6 +340,7 @@ class PaceViewModel(
                 }
                 initialized = false
                 phaseBeforeMute = null
+                pendingNoiseSuppressionSync.set(null)
                 _isSheetOpen.value = false
                 _isPairing.value = false
                 _pairingError.value = null
@@ -534,18 +537,24 @@ class PaceViewModel(
             try {
                 withContext(ioDispatcher) { vault.saveClientNsActive(clientNsActive) }
                 if (gatewayGeneration.get() != gen) return@launch
-                val gw = gateway ?: return@launch
+                val gw = gateway
+                if (gw == null || !_uiState.value.isConnected) {
+                    pendingNoiseSuppressionSync.set(clientNsActive)
+                    if (gw != null) {
+                        withContext(ioDispatcher) { gw.setClientNsActive(clientNsActive) }
+                    }
+                    return@launch
+                }
+                pendingNoiseSuppressionSync.set(null)
                 withContext(ioDispatcher) { gw.setClientNsActive(clientNsActive) }
                 if (gatewayGeneration.get() != gen) return@launch
 
-                if (_uiState.value.isConnected) {
-                    val patchJson = buildJsonObject {
-                        put("host_denoiser", desiredHostDenoiser)
-                    }.toString()
-                    val respJson = withContext(ioDispatcher) { gw.applyConfigJson(patchJson) }
-                    if (gatewayGeneration.get() != gen) return@launch
-                    applyConfigResponse(respJson)
-                }
+                val patchJson = buildJsonObject {
+                    put("host_denoiser", desiredHostDenoiser)
+                }.toString()
+                val respJson = withContext(ioDispatcher) { gw.applyConfigJson(patchJson) }
+                if (gatewayGeneration.get() != gen) return@launch
+                applyConfigResponse(respJson)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: GatewayException) {
@@ -921,11 +930,21 @@ class PaceViewModel(
                 val snapJson = withContext(ioDispatcher) { gw.getSnapshotJson() }
                 if (gatewayGeneration.get() != gen) return@launch
                 val snapshot = PaceJson.decodeFromString<HostSnapshotDto>(snapJson)
+                val previousClientNs = _uiState.value.clientNsActive
                 _uiState.update {
                     reduceHostSnapshot(it, snapshot).copy(
                         route = AppRoute.WALK,
                         isBusy = false,
                     )
+                }
+                val reconciledClientNs = clientNsActiveForHostDenoiser(
+                    snapshot.activeConfig.audio.hostDenoiser,
+                )
+                if (reconciledClientNs != previousClientNs) {
+                    withContext(ioDispatcher) {
+                        gw.setClientNsActive(reconciledClientNs)
+                        vault.saveClientNsActive(reconciledClientNs)
+                    }
                 }
                 if (!snapshot.setupPending) {
                     withContext(ioDispatcher) { gw.setVoiceStateJson(GatewayVoiceAction.LISTEN) }
@@ -1524,6 +1543,9 @@ class PaceViewModel(
         val snapJson = withContext(ioDispatcher) { gw.getSnapshotJson() }
         if (gatewayGeneration.get() != gen) return
         val snapshot = PaceJson.decodeFromString<HostSnapshotDto>(snapJson)
+        val connectedClientNs = _uiState.value.clientNsActive
+        val hostClientNs = clientNsActiveForHostDenoiser(snapshot.activeConfig.audio.hostDenoiser)
+
         _uiState.update { state ->
             val reduced = reduceHostSnapshot(state, snapshot)
             if (enforceSetupRouting) {
@@ -1533,6 +1555,56 @@ class PaceViewModel(
                 reduced.copy(route = state.route)
             }
         }
+
+        val pendingNs = pendingNoiseSuppressionSync.get()
+        if (pendingNs != null) {
+            if (pendingNs == hostClientNs) {
+                pendingNoiseSuppressionSync.compareAndSet(pendingNs, null)
+                if (hostClientNs != connectedClientNs) {
+                    withContext(ioDispatcher) {
+                        gw.setClientNsActive(hostClientNs)
+                        vault.saveClientNsActive(hostClientNs)
+                    }
+                }
+            } else {
+                val desiredHostDenoiser = if (pendingNs) "off" else "gtcrn"
+                val patchJson = buildJsonObject {
+                    put("host_denoiser", desiredHostDenoiser)
+                }.toString()
+                try {
+                    val respJson = withContext(ioDispatcher) { gw.applyConfigJson(patchJson) }
+                    if (gatewayGeneration.get() != gen) return
+                    pendingNoiseSuppressionSync.compareAndSet(pendingNs, null)
+                    applyConfigResponse(respJson)
+                    val appliedNs = _uiState.value.clientNsActive
+                    withContext(ioDispatcher) {
+                        gw.setClientNsActive(appliedNs)
+                        vault.saveClientNsActive(appliedNs)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    if (gatewayGeneration.get() != gen) return
+                    pendingNoiseSuppressionSync.compareAndSet(pendingNs, null)
+                    withContext(ioDispatcher) {
+                        gw.setClientNsActive(hostClientNs)
+                        vault.saveClientNsActive(hostClientNs)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            clientNsActive = hostClientNs,
+                            lastError = e.message ?: "Failed to sync noise suppression with host.",
+                        )
+                    }
+                }
+            }
+        } else if (hostClientNs != connectedClientNs) {
+            withContext(ioDispatcher) {
+                gw.setClientNsActive(hostClientNs)
+                vault.saveClientNsActive(hostClientNs)
+            }
+        }
+
         refreshCatalogBestEffort(gw, refreshLive = false, expectedGen = gen)
         refreshDevicesBestEffort(gw, expectedGen = gen)
     }
@@ -1580,7 +1652,22 @@ class PaceViewModel(
             override fun onEventJson(eventName: String, dataJson: String) {
                 if (gatewayGeneration.get() != generation) return
                 val now = clockMs()
+                val previousClientNs = _uiState.value.clientNsActive
                 _uiState.update { reduceEventJson(it, eventName, dataJson, now) }
+                if (eventName == "config.updated") {
+                    val updatedClientNs = _uiState.value.clientNsActive
+                    if (updatedClientNs != previousClientNs) {
+                        pendingNoiseSuppressionSync.set(null)
+                        viewModelScope.launch {
+                            if (gatewayGeneration.get() != generation) return@launch
+                            val gw = gateway
+                            withContext(ioDispatcher) {
+                                vault.saveClientNsActive(updatedClientNs)
+                                gw?.setClientNsActive(updatedClientNs)
+                            }
+                        }
+                    }
+                }
                 if (eventName == "devices.revoked" && _uiState.value.isRevoked) {
                     autoReconnectEnabled.set(false)
                     cancelAutoReconnect()
@@ -1731,6 +1818,11 @@ class PaceViewModel(
         _uiState.update { state ->
             val nextConfig = if (hasActiveConfig) resp.activeConfig else state.activeConfig
             val nextMode = nextConfig.listening.mode.ifBlank { state.listeningMode }
+            val nextClientNs = if (hasActiveConfig) {
+                clientNsActiveForHostDenoiser(nextConfig.audio.hostDenoiser)
+            } else {
+                state.clientNsActive
+            }
             val nextDownload = if (!resp.downloadJobId.isNullOrBlank() && state.assetDownload == null) {
                 AssetDownloadState(
                     jobId = resp.downloadJobId,
@@ -1747,6 +1839,7 @@ class PaceViewModel(
             state.copy(
                 activeConfig = nextConfig,
                 listeningMode = nextMode,
+                clientNsActive = nextClientNs,
                 assetDownload = nextDownload,
             )
         }
@@ -1820,9 +1913,19 @@ class PaceViewModel(
             val snapJson = withContext(ioDispatcher) { gw.getSnapshotJson() }
             if (gatewayGeneration.get() != expectedGen) return
             val snapshot = PaceJson.decodeFromString<HostSnapshotDto>(snapJson)
+            val previousClientNs = _uiState.value.clientNsActive
             _uiState.update { state ->
                 val savedRoute = state.route
                 reduceHostSnapshot(state, snapshot).copy(route = savedRoute)
+            }
+            val reconciledClientNs = clientNsActiveForHostDenoiser(
+                snapshot.activeConfig.audio.hostDenoiser,
+            )
+            if (reconciledClientNs != previousClientNs) {
+                withContext(ioDispatcher) {
+                    gw.setClientNsActive(reconciledClientNs)
+                    vault.saveClientNsActive(reconciledClientNs)
+                }
             }
         } catch (ce: CancellationException) {
             throw ce

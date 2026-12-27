@@ -33,10 +33,22 @@ const RESAMPLE_48K_OUT_SAMPLES: usize = 960; // 20 ms @ 48 kHz
 const MAX_DOWNLINK_DECODE_SAMPLES: usize =
     (ClientOpusDownlink::OUTPUT_SAMPLE_RATE_HZ as usize * 120) / 1_000;
 
+/// Active Android platform hardware `AudioEffect` stages attached to the capture session.
+///
+/// Each enabled hardware stage disables the corresponding software `sonora` WebRTC APM submodule
+/// so AEC, AGC, and NS never double-stack on the same capture stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HardwareDspState {
+    pub aec_active: bool,
+    pub agc_active: bool,
+    pub ns_active: bool,
+}
+
 /// Client-side WebRTC APM wrapper (`sonora`) for Android capture and far-end render reference.
 ///
-/// Configured with AEC3, full-band high-pass filter, adaptive digital AGC2, and optional
-/// `NoiseSuppressionLevel::High` controlled by `client_ns_active`.
+/// Configured with full-band high-pass filter, plus non-overlapping software AEC3, adaptive
+/// digital AGC2, and `NoiseSuppressionLevel::High` that automatically yield whenever the
+/// corresponding Android hardware effect is active.
 ///
 /// Supports capture sample rates `{16_000, 32_000, 48_000}` Hz mono and render reference
 /// sample rates `{16_000, 24_000, 48_000}` Hz mono (`sonora` resamples `24 kHz` render frames
@@ -47,6 +59,7 @@ pub struct AndroidAudioProcessor {
     capture_sample_rate_hz: u32,
     render_sample_rate_hz: u32,
     client_ns_active: bool,
+    hardware_dsp: HardwareDspState,
     render_scratch: Vec<i16>,
 }
 
@@ -56,6 +69,21 @@ impl AndroidAudioProcessor {
         capture_sample_rate_hz: u32,
         render_sample_rate_hz: u32,
         client_ns_active: bool,
+    ) -> Result<Self> {
+        Self::with_hardware_dsp(
+            capture_sample_rate_hz,
+            render_sample_rate_hz,
+            client_ns_active,
+            HardwareDspState::default(),
+        )
+    }
+
+    /// Creates a new processor with explicit active Android hardware DSP stages.
+    pub fn with_hardware_dsp(
+        capture_sample_rate_hz: u32,
+        render_sample_rate_hz: u32,
+        client_ns_active: bool,
+        hardware_dsp: HardwareDspState,
     ) -> Result<Self> {
         if !matches!(capture_sample_rate_hz, 16_000 | 32_000 | 48_000) {
             bail!(
@@ -68,7 +96,7 @@ impl AndroidAudioProcessor {
             );
         }
 
-        let cfg = build_apm_config(capture_sample_rate_hz, client_ns_active);
+        let cfg = build_apm_config(capture_sample_rate_hz, client_ns_active, hardware_dsp);
         let apm = AudioProcessing::builder()
             .config(cfg)
             .capture_config(StreamConfig::new(capture_sample_rate_hz, 1))
@@ -81,6 +109,7 @@ impl AndroidAudioProcessor {
             capture_sample_rate_hz,
             render_sample_rate_hz,
             client_ns_active,
+            hardware_dsp,
             render_scratch: vec![0i16; render_subframe_samples],
         })
     }
@@ -95,9 +124,35 @@ impl AndroidAudioProcessor {
         self.render_sample_rate_hz
     }
 
-    /// Returns whether client-side high noise suppression is currently enabled.
+    /// Returns whether client-side noise suppression mode is requested.
     pub fn client_ns_active(&self) -> bool {
         self.client_ns_active
+    }
+
+    /// Returns the currently reported active Android hardware DSP stages.
+    pub fn hardware_dsp(&self) -> HardwareDspState {
+        self.hardware_dsp
+    }
+
+    /// Returns whether software `sonora` AEC3 is active (disabled when hardware AEC is active).
+    pub fn software_aec_active(&self) -> bool {
+        !self.hardware_dsp.aec_active
+    }
+
+    /// Returns whether software `sonora` AGC2 is active (disabled when hardware AGC is active).
+    pub fn software_agc_active(&self) -> bool {
+        !self.hardware_dsp.agc_active
+    }
+
+    /// Returns whether software `sonora` High NS is active (disabled when hardware NS is active).
+    pub fn software_ns_active(&self) -> bool {
+        self.client_ns_active && !self.hardware_dsp.ns_active
+    }
+
+    /// Returns whether any client-side noise suppression (software or hardware) is active,
+    /// used to set `AUDIO_FLAG_CLIENT_NS_ACTIVE` so the host never double-denoises with GTCRN.
+    pub fn effective_client_ns_active(&self) -> bool {
+        self.client_ns_active || self.hardware_dsp.ns_active
     }
 
     /// Returns the last stream delay applied to `sonora`, in milliseconds (`0..=500`).
@@ -114,7 +169,22 @@ impl AndroidAudioProcessor {
             return;
         }
         self.client_ns_active = active;
-        let cfg = build_apm_config(self.capture_sample_rate_hz, active);
+        let cfg = build_apm_config(self.capture_sample_rate_hz, active, self.hardware_dsp);
+        self.apm.apply_config(cfg);
+    }
+
+    /// Updates which Android hardware `AudioEffect` stages are active and atomically
+    /// reconfigures `sonora` so no stage double-stacks.
+    pub fn set_hardware_dsp_active(&mut self, hardware_dsp: HardwareDspState) {
+        if self.hardware_dsp == hardware_dsp {
+            return;
+        }
+        self.hardware_dsp = hardware_dsp;
+        let cfg = build_apm_config(
+            self.capture_sample_rate_hz,
+            self.client_ns_active,
+            hardware_dsp,
+        );
         self.apm.apply_config(cfg);
     }
 
@@ -129,6 +199,7 @@ impl AndroidAudioProcessor {
     }
 
     /// Feeds one 20 ms mono far-end playback reference frame (two 10 ms subframes) into AEC3.
+    /// No-ops after frame validation when hardware AEC owns echo cancellation.
     pub fn process_render_20ms(&mut self, pcm16: &[i16]) -> Result<()> {
         let expected = (self.render_sample_rate_hz as usize) / FRAME_MS_PER_SECOND;
         if pcm16.len() != expected {
@@ -137,6 +208,9 @@ impl AndroidAudioProcessor {
                 self.render_sample_rate_hz,
                 pcm16.len()
             );
+        }
+        if !self.software_aec_active() {
+            return Ok(());
         }
 
         let subframe_len = expected / SUBFRAMES_PER_20MS;
@@ -182,12 +256,20 @@ impl AndroidAudioProcessor {
     }
 }
 
-fn build_apm_config(capture_sample_rate_hz: u32, client_ns_active: bool) -> Config {
+fn build_apm_config(
+    capture_sample_rate_hz: u32,
+    client_ns_active: bool,
+    hardware_dsp: HardwareDspState,
+) -> Config {
     let maximum_internal_processing_rate = if capture_sample_rate_hz >= 48_000 {
         MaxProcessingRate::Rate48kHz
     } else {
         MaxProcessingRate::Rate32kHz
     };
+
+    let software_aec = !hardware_dsp.aec_active;
+    let software_agc = !hardware_dsp.agc_active;
+    let software_ns = client_ns_active && !hardware_dsp.ns_active;
 
     Config {
         pipeline: Pipeline {
@@ -197,12 +279,12 @@ fn build_apm_config(capture_sample_rate_hz: u32, client_ns_active: bool) -> Conf
             ..Default::default()
         },
         high_pass_filter: Some(HighPassFilter::default()),
-        echo_canceller: Some(EchoCanceller::default()),
-        noise_suppression: client_ns_active.then(|| NoiseSuppression {
+        echo_canceller: software_aec.then(EchoCanceller::default),
+        noise_suppression: software_ns.then(|| NoiseSuppression {
             level: NoiseSuppressionLevel::High,
             ..Default::default()
         }),
-        gain_controller2: Some(GainController2 {
+        gain_controller2: software_agc.then(|| GainController2 {
             adaptive_digital: Some(AdaptiveDigital::default()),
             ..Default::default()
         }),
@@ -564,6 +646,98 @@ mod tests {
         processor.set_client_ns_active(true);
         assert!(processor.client_ns_active());
         assert_eq!(processor.process_capture_20ms(&capture).unwrap().len(), 960);
+    }
+
+    #[test]
+    fn android_audio_processor_yields_software_dsp_when_hardware_effects_active() {
+        let mut processor = AndroidAudioProcessor::new(16_000, 16_000, true).unwrap();
+        assert!(processor.software_aec_active());
+        assert!(processor.software_agc_active());
+        assert!(processor.software_ns_active());
+        assert!(processor.effective_client_ns_active());
+
+        // Hardware AEC + AGC + NS active -> all matching software APM stages disabled.
+        let all_hw = HardwareDspState {
+            aec_active: true,
+            agc_active: true,
+            ns_active: true,
+        };
+        processor.set_hardware_dsp_active(all_hw);
+        assert_eq!(processor.hardware_dsp(), all_hw);
+        assert!(!processor.software_aec_active());
+        assert!(!processor.software_agc_active());
+        assert!(!processor.software_ns_active());
+        assert!(processor.effective_client_ns_active());
+
+        // Even with client_ns_active = false, active hardware NS keeps effective_client_ns_active
+        // true so the host bypasses GTCRN instead of double-denoising.
+        processor.set_client_ns_active(false);
+        assert!(!processor.software_ns_active());
+        assert!(processor.effective_client_ns_active());
+
+        // Typical Android device: hardware AEC on, hardware AGC and NS explicitly disabled.
+        let hw_aec_only = HardwareDspState {
+            aec_active: true,
+            agc_active: false,
+            ns_active: false,
+        };
+        processor.set_hardware_dsp_active(hw_aec_only);
+        assert!(!processor.software_aec_active());
+        assert!(processor.software_agc_active());
+        assert!(!processor.software_ns_active());
+        assert!(!processor.effective_client_ns_active());
+
+        // Render still validates length when software AEC is off, and passes without error.
+        assert!(processor.process_render_20ms(&[0i16; 319]).is_err());
+        processor.process_render_20ms(&[0i16; 320]).unwrap();
+        let cap = sine_pcm16(16_000, 600.0, 0.35, 0);
+        assert_eq!(processor.process_capture_20ms(&cap).unwrap().len(), 320);
+
+        // Behavioral echo test: with identical render and capture (pure echo, 0 ms delay),
+        // software AEC3 attenuates steady-state echo substantially when hardware AEC is off,
+        // whereas disabling software AEC (hardware AEC active) passes the signal through.
+        let run_echo_energy = |hw_aec_active: bool| -> f64 {
+            let mut apm = AndroidAudioProcessor::with_hardware_dsp(
+                16_000,
+                16_000,
+                false,
+                HardwareDspState {
+                    aec_active: hw_aec_active,
+                    agc_active: true,
+                    ns_active: false,
+                },
+            )
+            .unwrap();
+            apm.set_stream_delay_ms(0).unwrap();
+            let mut rng: u32 = 0x9E37_79B9;
+            let mut out_sq = 0.0f64;
+            for frame_idx in 0..80 {
+                let mut frame = vec![0i16; 320];
+                for s in &mut frame {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    let u = (rng as f32) / (u32::MAX as f32);
+                    *s = f32_to_i16_clamped((u * 2.0 - 1.0) * 0.35);
+                }
+                apm.process_render_20ms(&frame).unwrap();
+                let out = apm.process_capture_20ms(&frame).unwrap();
+                if frame_idx >= 40 {
+                    out_sq += out
+                        .iter()
+                        .map(|&v| f64::from(v) * f64::from(v))
+                        .sum::<f64>();
+                }
+            }
+            out_sq
+        };
+
+        let sw_aec_echo_energy = run_echo_energy(false);
+        let hw_aec_passthrough_energy = run_echo_energy(true);
+        assert!(
+            sw_aec_echo_energy < hw_aec_passthrough_energy * 0.25,
+            "expected software AEC3 to attenuate echo when hardware AEC is off (sw={sw_aec_echo_energy:.1}, hw_bypass={hw_aec_passthrough_energy:.1})"
+        );
     }
 
     #[test]

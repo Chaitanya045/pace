@@ -146,6 +146,26 @@ class HostModelsAndReducerTest {
             activeConfig = reduced.activeConfig.copy(audio = AudioConfigDto(hostDenoiser = "off")),
         )
         assertEquals("Off", offDenoiserState.denoiserLabel)
+
+        // Reconciling a host snapshot with host_denoiser="off" enables Client NS instead of
+        // leaving both sides off.
+        val hostOffSnapshot = snapshot.copy(
+            activeConfig = snapshot.activeConfig.copy(audio = AudioConfigDto(hostDenoiser = "off")),
+        )
+        val reducedHostOff = reduceHostSnapshot(
+            PaceUiState(connectionState = GatewayConnectionState.CONNECTED, clientNsActive = false),
+            hostOffSnapshot,
+        )
+        assertTrue(reducedHostOff.clientNsActive)
+        assertEquals("Client NS", reducedHostOff.denoiserLabel)
+
+        val reducedBackToGtcrn = reduceEventJson(
+            state = reducedHostOff,
+            eventName = "config.updated",
+            dataJson = """{"active_config":{"audio":{"host_denoiser":"gtcrn"}}}""",
+        )
+        assertFalse(reducedBackToGtcrn.clientNsActive)
+        assertEquals("GTCRN", reducedBackToGtcrn.denoiserLabel)
     }
 
     @Test
@@ -575,14 +595,16 @@ class HostModelsAndReducerTest {
         assertFalse(state.muted)
         assertEquals(VoicePhase.ENROLLING, state.voicePhase)
 
-        // config.updated and notice update activeConfig and notice banner; malformed JSON is ignored.
+        // config.updated reconciles clientNsActive with host_denoiser so host_denoiser="off"
+        // enables Client NS instead of leaving both sides off; malformed JSON is ignored.
         state = reduceEventJson(
             state = state,
             eventName = "config.updated",
             dataJson = """{"active_config":{"listening":{"mode":"wake-window"},"audio":{"host_denoiser":"off"}}}""",
         )
         assertEquals("wake-window", state.listeningMode)
-        assertEquals("Off", state.denoiserLabel)
+        assertTrue(state.clientNsActive)
+        assertEquals("Client NS", state.denoiserLabel)
 
         state = reduceEventJson(
             state = state,

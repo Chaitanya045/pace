@@ -187,6 +187,9 @@ pub struct AudioStatsFfi {
     pub uplink_frames_sent: u64,
     pub downlink_frames_received: u64,
     pub client_ns_active: bool,
+    pub software_aec_active: bool,
+    pub software_agc_active: bool,
+    pub software_ns_active: bool,
     pub stream_delay_ms: i32,
     pub capture_sample_rate_hz: u32,
 }
@@ -206,6 +209,9 @@ impl From<AudioStatsSnapshot> for AudioStatsFfi {
             uplink_frames_sent: s.uplink_frames_sent,
             downlink_frames_received: s.downlink_frames_received,
             client_ns_active: s.client_ns_active,
+            software_aec_active: s.software_aec_active,
+            software_agc_active: s.software_agc_active,
+            software_ns_active: s.software_ns_active,
             stream_delay_ms: s.stream_delay_ms,
             capture_sample_rate_hz: s.capture_sample_rate_hz,
         }
@@ -361,6 +367,11 @@ impl PaceClient {
 
     pub fn set_client_ns_active(&self, active: bool) {
         self.inner.set_client_ns_active(active);
+    }
+
+    pub fn set_hardware_dsp_active(&self, aec_active: bool, agc_active: bool, ns_active: bool) {
+        self.inner
+            .set_hardware_dsp_active(aec_active, agc_active, ns_active);
     }
 
     pub fn audio_stats(&self) -> AudioStatsFfi {
@@ -623,8 +634,23 @@ mod tests {
 
         let stats = client.audio_stats();
         assert!(stats.client_ns_active);
+        assert!(stats.software_aec_active);
+        assert!(stats.software_agc_active);
+        assert!(stats.software_ns_active);
         assert_eq!(stats.stream_delay_ms, 40);
         assert_eq!(stats.capture_sample_rate_hz, 48_000);
+
+        client.set_hardware_dsp_active(true, false, false);
+        let hw_aec_stats = client.audio_stats();
+        assert!(!hw_aec_stats.software_aec_active);
+        assert!(hw_aec_stats.software_agc_active);
+        assert!(hw_aec_stats.software_ns_active);
+
+        client.set_hardware_dsp_active(true, true, true);
+        let all_hw_stats = client.audio_stats();
+        assert!(!all_hw_stats.software_aec_active);
+        assert!(!all_hw_stats.software_agc_active);
+        assert!(!all_hw_stats.software_ns_active);
 
         // Invalid JSON in apply_config_json returns InvalidInput before touching network.
         assert!(matches!(
