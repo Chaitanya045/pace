@@ -379,6 +379,7 @@ pub struct CliOverrides<'a> {
     pub approval_policy: Option<&'a str>,
     pub ack_policy: Option<&'a str>,
     pub listening_mode: Option<&'a str>,
+    pub transport: Option<&'a str>,
 }
 
 fn default_harness() -> String {
@@ -579,10 +580,18 @@ pub fn resolve_secret(
 
 impl AppConfig {
     pub fn load(config_path: Option<&Path>, overrides: CliOverrides<'_>) -> Result<Self> {
+        Self::load_with_migration(config_path, overrides).map(|(cfg, _)| cfg)
+    }
+
+    pub fn load_with_migration(
+        config_path: Option<&Path>,
+        overrides: CliOverrides<'_>,
+    ) -> Result<(Self, bool)> {
+        let mut migrated_legacy_transport = false;
         let mut cfg = if let Some(path) = config_path {
             let raw = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config {}", path.display()))?;
-            let parsed: AppConfig = serde_json::from_str(&raw)
+            let mut parsed: AppConfig = serde_json::from_str(&raw)
                 .with_context(|| format!("Invalid JSON in config {}", path.display()))?;
             let has_inline_secret = parsed
                 .backends
@@ -590,6 +599,17 @@ impl AppConfig {
                 .any(|b| b.token.as_deref().is_some_and(|s| !s.is_empty()));
             if has_inline_secret {
                 check_secret_file_mode(path)?;
+            }
+            if matches!(
+                parsed.transport.mode.trim().to_ascii_lowercase().as_str(),
+                "discord" | "sip"
+            ) {
+                eprintln!(
+                    "[pace] migrating legacy transport.mode='{}' to 'app' (Discord/SIP were replaced by the PACE Android app)",
+                    parsed.transport.mode
+                );
+                parsed.transport.mode = "app".to_string();
+                migrated_legacy_transport = true;
             }
             parsed
         } else {
@@ -664,6 +684,9 @@ impl AppConfig {
         if let Some(lm) = overrides.listening_mode {
             cfg.listening.mode = ListeningMode::from_str(lm)?;
         }
+        if let Some(t) = overrides.transport {
+            cfg.transport.mode = t.trim().to_ascii_lowercase();
+        }
 
         if cfg.speech.backend == "t3" {
             cfg.speech.stt.mode = "local".to_string();
@@ -729,7 +752,7 @@ impl AppConfig {
         }
 
         cfg.validate()?;
-        Ok(cfg)
+        Ok((cfg, migrated_legacy_transport))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1011,6 +1034,92 @@ mod tests {
         );
         assert_eq!(parsed.audio.host_denoiser, HostDenoiserMode::Off);
         assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_discord_and_sip_configs_migrate_to_app_and_reject_unknown() {
+        let dir = std::env::temp_dir().join(format!("pace-cfg-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let discord_path = dir.join("discord-v006.json");
+        std::fs::write(
+            &discord_path,
+            r#"{
+              "speech": { "backend": "auto", "stt": { "mode": "cloud", "provider": "openrouter" } },
+              "listening": { "mode": "voiceprint-smart" },
+              "coordinator": {
+                "harness": "t3code",
+                "title": "PACE Voice",
+                "model_selection": { "instanceId": "antigravity", "model": "gemini-4-neon" }
+              },
+              "transport": { "mode": "discord" },
+              "discord": { "guild_id": 123, "voice_channel_id": 456 },
+              "sip": { "bind_addr": "127.0.0.1:5060" },
+              "backends": [{ "id": "t3code", "url": "http://127.0.0.1:3773" }]
+            }"#,
+        )
+        .unwrap();
+
+        let (cfg, migrated) =
+            AppConfig::load_with_migration(Some(&discord_path), CliOverrides::default()).unwrap();
+        assert!(migrated);
+        assert_eq!(cfg.transport.mode, "app");
+        assert_eq!(cfg.speech.stt.provider, "openrouter");
+        assert_eq!(cfg.listening.mode, ListeningMode::VoiceprintSmart);
+        assert_eq!(cfg.coordinator.harness, "t3code");
+        assert_eq!(
+            cfg.coordinator
+                .model_selection
+                .as_ref()
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(cfg.backends.len(), 1);
+
+        let sip_path = dir.join("sip.json");
+        std::fs::write(&sip_path, r#"{ "transport": { "mode": " sip " } }"#).unwrap();
+        let (sip_cfg, sip_migrated) =
+            AppConfig::load_with_migration(Some(&sip_path), CliOverrides::default()).unwrap();
+        assert!(sip_migrated);
+        assert_eq!(sip_cfg.transport.mode, "app");
+
+        let mixed_path = dir.join("mixed.json");
+        std::fs::write(&mixed_path, r#"{ "transport": { "mode": "Discord" } }"#).unwrap();
+        let (mixed_cfg, mixed_migrated) =
+            AppConfig::load_with_migration(Some(&mixed_path), CliOverrides::default()).unwrap();
+        assert!(mixed_migrated);
+        assert_eq!(mixed_cfg.transport.mode, "app");
+
+        let unknown_path = dir.join("unknown.json");
+        std::fs::write(&unknown_path, r#"{ "transport": { "mode": "legacy" } }"#).unwrap();
+        assert!(
+            AppConfig::load_with_migration(Some(&unknown_path), CliOverrides::default()).is_err()
+        );
+
+        assert!(
+            AppConfig::load_with_migration(
+                Some(&unknown_path),
+                CliOverrides {
+                    transport: Some("discord"),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let (overridden, overridden_migrated) = AppConfig::load_with_migration(
+            Some(&unknown_path),
+            CliOverrides {
+                transport: Some(" APP "),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!overridden_migrated);
+        assert_eq!(overridden.transport.mode, "app");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
