@@ -965,4 +965,96 @@ mod tests {
             "Pace chore"
         );
     }
+
+    #[test]
+    fn premature_burst_is_cancelled_on_resume_and_blocked_for_user_msg_unseen_or_idle_thread() {
+        let mut reg = SessionRegistry::new(0);
+        reg.set_coordinator_thread_id("thr-coord".to_string());
+
+        let mk_thread =
+            |id: &str, title: &str, status: &str, msg: Option<(&str, &str, &str)>| ThreadInfo {
+                id: id.into(),
+                project_id: "proj-web".into(),
+                title: title.into(),
+                branch: None,
+                status: status.into(),
+                last_error: None,
+                pending_runtime_request: None,
+                latest_visible_message: msg.map(|(mid, role, text)| {
+                    crate::backend::VisibleMessage {
+                        id: mid.into(),
+                        role: role.into(),
+                        text: text.into(),
+                        updated_at: None,
+                    }
+                }),
+                model_selection: None,
+                archived_at: None,
+                deleted_at: None,
+                updated_at: None,
+            };
+
+        reg.apply_event(ShellEvent::Snapshot {
+            projects: vec![Project {
+                id: "proj-web".into(),
+                title: "web-app".into(),
+                workspace_root: None,
+            }],
+            threads: vec![
+                mk_thread("thr-coord", "PACE Voice", "idle", None),
+                mk_thread("thr-resume", "Resume Worker", "running", None),
+                mk_thread(
+                    "thr-done",
+                    "Done Worker",
+                    "completed",
+                    Some(("m-1", "assistant", "All set.")),
+                ),
+                mk_thread("thr-idle", "Idle Worker", "idle", None),
+            ],
+        });
+
+        // 1. Running -> completed -> running before flush cancels the queued burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread("thr-resume", "Resume Worker", "completed", None)),
+        });
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread("thr-resume", "Resume Worker", "running", None)),
+        });
+        assert!(
+            reg.flush_burst_announcement().is_none(),
+            "burst must be cancelled when thread resumes running before flush"
+        );
+
+        // 2. Already-completed thread receiving a new user message must NOT enqueue a burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread(
+                "thr-done",
+                "Done Worker",
+                "completed",
+                Some(("m-2", "user", "Can you also check tests?")),
+            )),
+        });
+        assert!(
+            reg.flush_burst_announcement().is_none(),
+            "new user message on completed thread must not enqueue a burst"
+        );
+
+        // 3. Previously unseen thread arriving already completed must NOT enqueue a burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread("thr-unseen", "Unseen Worker", "completed", None)),
+        });
+        assert!(
+            reg.flush_burst_announcement().is_none(),
+            "previously unseen completed thread must not enqueue a burst"
+        );
+
+        // 4. Idle thread transitioning to completed without ever being active must NOT enqueue a burst.
+        reg.apply_event(ShellEvent::ThreadUpdated {
+            thread: Box::new(mk_thread("thr-idle", "Idle Worker", "completed", None)),
+        });
+        assert!(
+            reg.flush_burst_announcement().is_none(),
+            "idle -> completed transition without active phase must not enqueue a burst"
+        );
+    }
 }

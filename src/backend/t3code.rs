@@ -3126,4 +3126,326 @@ mod tests {
         server.abort();
         let _ = fs::remove_file(&state_file);
     }
+
+    #[tokio::test]
+    async fn t3_backend_suppresses_proactive_burst_while_background_work_runs_or_thread_resumes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (push_tx, push_rx) = mpsc::unbounded_channel::<Value>();
+        let push_rx = Arc::new(Mutex::new(Some(push_rx)));
+
+        let push_rx_s = push_rx.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 4];
+                if stream.peek(&mut peek).await.unwrap_or(0) < 4 {
+                    continue;
+                }
+                if &peek == b"POST" {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                }
+                let push_rx_conn = push_rx_s.lock().await.take();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let mut shell_req_id = String::new();
+                    let mut push_rx = push_rx_conn;
+                    loop {
+                        tokio::select! {
+                            maybe_msg = ws.next() => {
+                                let Some(Ok(msg)) = maybe_msg else { break };
+                                let Message::Text(txt) = msg else { continue };
+                                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                                    continue;
+                                };
+                                if req.get("_tag").and_then(Value::as_str) != Some("Request") {
+                                    continue;
+                                }
+                                let rid = req["id"].as_str().unwrap_or("").to_string();
+                                match req["tag"].as_str().unwrap_or("") {
+                                    "orchestration.subscribeShell" => {
+                                        shell_req_id = rid.clone();
+                                        let chunk = json!({
+                                            "_tag": "Chunk",
+                                            "requestId": rid,
+                                            "values": [
+                                                {
+                                                    "kind": "snapshot",
+                                                    "snapshot": {
+                                                        "snapshotSequence": 1,
+                                                        "projects": [{ "id": "proj-1", "title": "web-app" }],
+                                                        "threads": [
+                                                            {
+                                                                "id": "thr-coord",
+                                                                "projectId": "proj-1",
+                                                                "title": "PACE Voice",
+                                                                "status": "idle",
+                                                                "updatedAt": "2026-12-27T00:00:00Z"
+                                                            },
+                                                            {
+                                                                "id": "thr-bg",
+                                                                "projectId": "proj-1",
+                                                                "title": "Background Worker",
+                                                                "status": "running",
+                                                                "updatedAt": "2026-12-27T00:00:01Z"
+                                                            },
+                                                            {
+                                                                "id": "thr-done",
+                                                                "projectId": "proj-1",
+                                                                "title": "Done Worker",
+                                                                "status": "running",
+                                                                "updatedAt": "2026-12-27T00:00:02Z"
+                                                            },
+                                                            {
+                                                                "id": "thr-resume",
+                                                                "projectId": "proj-1",
+                                                                "title": "Resume Worker",
+                                                                "status": "running",
+                                                                "updatedAt": "2026-12-27T00:00:03Z"
+                                                            },
+                                                            {
+                                                                "id": "thr-sub",
+                                                                "projectId": "proj-1",
+                                                                "title": "Subagent Worker",
+                                                                "status": "running",
+                                                                "parentThreadId": "thr-done",
+                                                                "relationshipToParent": "subagent",
+                                                                "updatedAt": "2026-12-27T00:00:04Z"
+                                                            }
+                                                        ]
+                                                    }
+                                                },
+                                                { "kind": "synchronized" }
+                                            ]
+                                        });
+                                        let _ = ws.send(Message::Text(chunk.to_string().into())).await;
+                                    }
+                                    "orchestration.subscribeThread" => {
+                                        let chunk = json!({
+                                            "_tag": "Chunk",
+                                            "requestId": rid,
+                                            "values": [
+                                                {
+                                                    "kind": "snapshot",
+                                                    "snapshotSequence": 1,
+                                                    "projection": { "messages": [] }
+                                                },
+                                                { "kind": "synchronized" }
+                                            ]
+                                        });
+                                        let _ = ws.send(Message::Text(chunk.to_string().into())).await;
+                                    }
+                                    "orchestration.getThreadProjection" => {
+                                        let tid = req["payload"]["threadId"].as_str().unwrap_or("");
+                                        let turn_items = match tid {
+                                            "thr-bg" => json!([
+                                                {
+                                                    "id": "ti-cmd-bg",
+                                                    "type": "command_execution",
+                                                    "status": "running"
+                                                },
+                                                {
+                                                    "id": "ti-todo-bg",
+                                                    "type": "todo_list",
+                                                    "status": "running"
+                                                }
+                                            ]),
+                                            "thr-done" => json!([
+                                                {
+                                                    "id": "ti-cmd-done",
+                                                    "type": "command_execution",
+                                                    "status": "completed"
+                                                },
+                                                {
+                                                    "id": "ti-todo-done",
+                                                    "type": "todo_list",
+                                                    "status": "running"
+                                                }
+                                            ]),
+                                            _ => json!([]),
+                                        };
+                                        let exit = json!({
+                                            "_tag": "Exit",
+                                            "requestId": rid,
+                                            "exit": {
+                                                "_tag": "Success",
+                                                "value": {
+                                                    "projection": {
+                                                        "turnItems": turn_items
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        let _ = ws.send(Message::Text(exit.to_string().into())).await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            maybe_ev = async {
+                                match push_rx.as_mut() {
+                                    Some(rx) => rx.recv().await,
+                                    None => std::future::pending().await,
+                                }
+                            }, if !shell_req_id.is_empty() => {
+                                let Some(ev) = maybe_ev else {
+                                    push_rx = None;
+                                    continue;
+                                };
+                                let chunk = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": shell_req_id,
+                                    "values": [ev]
+                                });
+                                let _ = ws.send(Message::Text(chunk.to_string().into())).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let state_file =
+            std::env::temp_dir().join(format!("pace-t3-burst-suppress-{}.json", Uuid::new_v4()));
+        let backend = T3CoordinatorBackend::new_with_reconnect_delay(
+            T3CoordinatorConfig {
+                server_url: format!("http://{addr}"),
+                token: None,
+                explicit_thread_id: None,
+                explicit_project_id: None,
+                workspace_dir: None,
+                coordinator_title: DEFAULT_COORDINATOR_TITLE.to_string(),
+                state_file: state_file.clone(),
+                model_selection: None,
+                coalesce_ms: 150,
+                verbose: false,
+            },
+            Duration::from_millis(50),
+        );
+
+        let mut ev_rx = backend.subscribe_events();
+        backend.connect().await.unwrap();
+        assert_eq!(
+            backend.coordinator_thread_id().await.as_deref(),
+            Some("thr-coord")
+        );
+
+        // Case 1: thr-bg (active command_execution in projection), thr-sub (subagent),
+        // and thr-resume (brief completed then back to running 30 ms later) must all be suppressed.
+        push_tx
+            .send(json!({
+                "kind": "thread.updated",
+                "sequence": 2,
+                "thread": {
+                    "id": "thr-bg",
+                    "projectId": "proj-1",
+                    "title": "Background Worker",
+                    "status": "completed"
+                }
+            }))
+            .unwrap();
+        push_tx
+            .send(json!({
+                "kind": "thread.updated",
+                "sequence": 3,
+                "thread": {
+                    "id": "thr-sub",
+                    "projectId": "proj-1",
+                    "title": "Subagent Worker",
+                    "status": "completed",
+                    "parentThreadId": "thr-done",
+                    "relationshipToParent": "subagent"
+                }
+            }))
+            .unwrap();
+        push_tx
+            .send(json!({
+                "kind": "thread.updated",
+                "sequence": 4,
+                "thread": {
+                    "id": "thr-resume",
+                    "projectId": "proj-1",
+                    "title": "Resume Worker",
+                    "status": "completed"
+                }
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        push_tx
+            .send(json!({
+                "kind": "thread.updated",
+                "sequence": 5,
+                "thread": {
+                    "id": "thr-resume",
+                    "projectId": "proj-1",
+                    "title": "Resume Worker",
+                    "status": "running"
+                }
+            }))
+            .unwrap();
+
+        let unexpected_burst = tokio::time::timeout(Duration::from_millis(400), async {
+            while let Ok(ev) = ev_rx.recv().await {
+                if let ConversationEvent::ProactiveBurst { summary, count, .. } = ev {
+                    return Some((summary, count));
+                }
+            }
+            None
+        })
+        .await;
+        assert!(
+            unexpected_burst.is_err(),
+            "expected no ProactiveBurst in Case 1, got: {:?}",
+            unexpected_burst.ok()
+        );
+
+        // Case 2: thr-done completes cleanly (only a historical running todo_list in projection).
+        push_tx
+            .send(json!({
+                "kind": "thread.updated",
+                "sequence": 6,
+                "thread": {
+                    "id": "thr-done",
+                    "projectId": "proj-1",
+                    "title": "Done Worker",
+                    "status": "completed"
+                }
+            }))
+            .unwrap();
+
+        let burst = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(ev) = ev_rx.recv().await {
+                if let ConversationEvent::ProactiveBurst { summary, count, .. } = ev {
+                    return Some((summary, count));
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for Done Worker ProactiveBurst")
+        .expect("event channel closed before Done Worker ProactiveBurst");
+
+        assert_eq!(burst.1, 1);
+        assert!(
+            burst.0.contains("Done Worker"),
+            "expected burst summary to mention Done Worker, got: {}",
+            burst.0
+        );
+
+        backend.disconnect().await.unwrap();
+        server.abort();
+        let _ = fs::remove_file(&state_file);
+    }
 }
