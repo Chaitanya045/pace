@@ -1,0 +1,23 @@
+# Gradle & build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+.cxx/
+
+# Local environment / IDE
+local.properties
+keystore.properties
+.idea/
+*.iml
+captures/
+
+# Android packages & signing keys
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Generated native libraries & UniFFI Kotlin bindings
+app/src/main/jniLibs/**/*.so
+app/src/main/java/uniffi/

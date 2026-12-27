@@ -14,7 +14,7 @@ PACE runs zero custom LLM brain. Your chosen coding agent handles all reasoning 
 - **User-chosen workspace directory**: Pick any directory on your machine (`coordinator.workspace_dir`, `--workspace`, or `workspaces.browse` from the Android app) with zero dummy projects and zero `AGENTS.md` edits.
 - **Six speech presets**: Local ONNX + Pocket TTS, local Phonon 31M Q8, hybrid OpenRouter STT (`deepgram/nova-3` or `openai/whisper-large-v3-turbo`), hybrid Deepgram STT, featherweight cloud speech, and T3 `audio.cpp`.
 - **4-stage intentional-voice cascade** (`voiceprint-smart`, `wake-window`, `open-filtered`): hardened Silero VAD v6 + 80 Hz HPF + GTCRN dual-tap denoiser + SFM/pitch/siren gating, local 3D-Speaker CAM++ voiceprint verification, streaming `backchannel-fp32` nod suppression, local streaming Zipformer2 KWS (`Hey PACE` / `Okay PACE`), and pre-dispatch DDSD fast-path + OpenRouter ZDR micro-gate.
-- **Two-mode `ApprovalPolicy` for T3 Code** (`notify-only` default, opt-in `voice-strict`): `orchestration.getThreadProjection` command hydration, strict `VerifiedOwner` voiceprint enforcement when enrolled, interactive Approve Once / Decline actions in the PACE Android app, and automatic `notify-only` downgrade for commands over 160 characters.
+- **Two-mode `ApprovalPolicy` for T3 Code** (`notify-only` default, opt-in `voice-strict`): `orchestration.getThreadProjection` command hydration, strict `VerifiedOwner` voiceprint enforcement when enrolled, and automatic `notify-only` downgrade for commands over 160 characters.
 - **Configurable `AckPolicy`** (`earcon` default warm 90 ms chime, plus opt-in `none` and `reflex-ack`), paired with immediate pre-tool clause flushing so agent progress sentences speak before slow tools finish.
 
 ## Quickstart
@@ -150,7 +150,7 @@ pace app-selftest                      # Run loopback Iroh QUIC + Opus + RPC sel
 
 For `t3code`, shell events omit command details on pending runtime requests. PACE calls `orchestration.getThreadProjection` to hydrate the exact `requestId` prompt before announcing anything aloud.
 
-- `notify-only` (default): PACE speaks the hydrated command aloud, delivers an interactive `Approve Once` / `Decline` approval card to the PACE Android app, and refuses spoken approval locally without sending a wire decision. CLI harnesses always run in `notify-only` mode and manage command approvals themselves.
+- `notify-only` (default): PACE speaks the hydrated command aloud and refuses spoken approval locally without sending a wire decision. CLI harnesses always run in `notify-only` mode and manage command approvals themselves.
 - `voice-strict` (opt-in for `t3code` via `--approval-policy voice-strict`, config, or the Android app): Allows spoken `approve once` (sends `decision: "accept"`) or `decline` (sends `decision: "decline"`) for the exact FIFO `requestId`. Any command longer than 160 characters or missing a hydrated prompt automatically downgrades to `notify-only`.
 
 The host-side classifier intercepts approval utterances before the coordinator sees them, rejects filler (`yeah`, `okay`, `uh-huh`) and mixed filler (`yeah approve once`), bans `acceptAlways`, `accept_always`, `acceptForSession`, and `accept_for_session` at both classifier and wire boundaries, and gives negation strict precedence over `approve once`.
@@ -208,27 +208,48 @@ Assets are downloaded on demand by `pace setup` or from the PACE Android app int
 
 See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for license terms, including Kyutai and NVIDIA CC-BY-4.0 attribution.
 
+## Android app
+
+The native Android client lives under `android/` (Jetpack Compose, Kotlin 2.1, `minSdk = 26`, `targetSdk = 35`) and links `crates/pace-client-core` via UniFFI 0.33 (`arm64-v8a` and `x86_64` with bundled static `libopus` and `sonora` AEC/NS). It provides QR or manual `XXXX-XX` pairing, write-only API key setup with smart defaults, hands-free walking controls (`Mute`/`Unmute`, `Standby`/`Listen`, barge-in `Stop`), a live rolling dB acoustic tape with X-style thread-connected conversation turns, and a `Models & audio` + `Settings` bottom sheet (listening mode, `Client` vs `Host GTCRN` denoising, live model switching, workspace browser, voiceprint enrollment, and paired device management).
+
+Build the Rust native libraries, UniFFI Kotlin bindings, and debug APK:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk --locked
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+./scripts/build-android-core.sh --android \
+  --out-dir android/app/src/main/java \
+  --jni-out-dir android/app/src/main/jniLibs
+cd android && ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Start `pace` (or `pace pair`) on your computer, open PACE on Android, and scan the terminal QR code (or choose `Enter code` for manual pairing).
+
 ## Verification
 
 ```sh
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
 cargo build --locked --release
 ./target/release/pace app-selftest
+cd android && ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
 ```
 
 The offline T3 Code v2 and speech simulator lives in `tests/harness/` (`sim_server.py`, `scenarios.json`, `t3-sim`). Repository agents can run the full verification checklist via [.cursor/skills/verify-pace/SKILL.md](./.cursor/skills/verify-pace/SKILL.md).
 
 ## Releases and verification
 
-Pushing a semver tag matching `Cargo.toml` (for example `git tag v0.0.6 && git push origin v0.0.6`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite (including `pace app-selftest`), builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries, smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
+Pushing a semver tag matching `Cargo.toml` and `android/app/build.gradle.kts` (for example `git tag v0.1.0 && git push origin v0.1.0`) triggers [.github/workflows/release.yml](./.github/workflows/release.yml). It runs the full verification suite (including `pace app-selftest` and UniFFI binding checks), builds bundled Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) binaries plus the R8-minified signed `arm64-v8a` Android release APK (`pace-v<version>.apk` and `pace-arm64-v8a.apk`, using `PACE_KEYSTORE_B64` when configured or debug keystore fallback), smoke-tests each native binary, generates `SHA256SUMS.txt`, signs every archive and APK with GitHub Artifact Attestations (keyless Sigstore SLSA build provenance), publishes the GitHub Release, and publishes `pace-voice` to crates.io when Trusted Publishing or `CARGO_REGISTRY_TOKEN` is configured.
 
 Verify downloaded release archives before extracting:
 
 ```sh
 sha256sum -c SHA256SUMS.txt
 gh attestation verify pace-<target>.tar.xz -R Chaitanya045/pace
+gh attestation verify pace-v<version>.apk -R Chaitanya045/pace
 ```
 
 ## License
