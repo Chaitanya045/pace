@@ -351,11 +351,15 @@ fun reduceEventJson(
 
     "voice.voiceprint.updated" -> {
         val ev = decodeOrNull<VoiceVoiceprintUpdatedEventDto>(dataJson) ?: return state
-        val remainingSet = ev.remainingProfiles.toSet()
+        val nextProfiles = ev.profiles ?: run {
+            val remainingSet = ev.remainingProfiles.toSet()
+            state.voiceprint.profiles.filter { it.name in remainingSet }
+        }
         state.copy(
             voiceprint = state.voiceprint.copy(
                 enrolled = ev.enrolled,
-                profiles = state.voiceprint.profiles.filter { it.name in remainingSet },
+                activeProfile = if (ev.enrolled) (ev.activeProfile ?: state.voiceprint.activeProfile) else null,
+                profiles = nextProfiles,
             ),
         )
     }
@@ -537,8 +541,11 @@ private fun reduceEnrollProgressEvent(
         else -> state.voicePhase
     }
 
+    val nextMuted = if (isActive) false else state.muted
+
     return state.copy(
         voicePhase = nextPhase,
+        muted = nextMuted,
         voiceprint = nextVoiceprint,
         enrollment = EnrollmentUiState(
             active = isActive,

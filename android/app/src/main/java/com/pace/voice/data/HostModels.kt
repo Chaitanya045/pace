@@ -119,6 +119,7 @@ data class ApiKeyStatusDto(
 @Serializable
 data class VoiceprintSummaryDto(
     @SerialName("enrolled") val enrolled: Boolean = false,
+    @SerialName("active_profile") val activeProfile: String? = null,
     @SerialName("path") val path: String? = null,
     @SerialName("profiles") val profiles: List<VoiceprintProfileDto> = emptyList(),
 )
@@ -320,7 +321,9 @@ data class VoiceEnrollProgressEventDto(
 @Serializable
 data class VoiceVoiceprintUpdatedEventDto(
     @SerialName("enrolled") val enrolled: Boolean = false,
+    @SerialName("active_profile") val activeProfile: String? = null,
     @SerialName("remaining_profiles") val remainingProfiles: List<String> = emptyList(),
+    @SerialName("profiles") val profiles: List<VoiceprintProfileDto>? = null,
 )
 
 @Serializable

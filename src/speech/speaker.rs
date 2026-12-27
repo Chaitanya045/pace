@@ -237,6 +237,8 @@ pub struct VoiceprintProfile {
 /// Persistent `0600` voiceprint store (`~/.config/pace/voiceprint.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VoiceprintStore {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
     pub profiles: BTreeMap<String, VoiceprintProfile>,
 }
 
@@ -255,6 +257,49 @@ impl VoiceprintStore {
     pub fn save_0600(&self, path: &Path) -> Result<()> {
         let body = serde_json::to_vec_pretty(self)?;
         write_bytes_0600(path, &body)
+    }
+
+    pub fn save_or_remove_0600(&self, path: &Path) -> Result<()> {
+        if self.profiles.is_empty() {
+            if path.exists() {
+                fs::remove_file(path)
+                    .with_context(|| format!("Failed to remove {}", path.display()))?;
+            }
+            return Ok(());
+        }
+        self.save_0600(path)
+    }
+
+    pub fn active_voiceprint(&self) -> Option<&VoiceprintProfile> {
+        self.active_profile
+            .as_deref()
+            .and_then(|name| self.profiles.get(name))
+            .or_else(|| self.profiles.get("default"))
+            .or_else(|| self.profiles.values().next())
+    }
+
+    pub fn upsert_active(&mut self, profile: VoiceprintProfile) {
+        self.active_profile = Some(profile.name.clone());
+        self.profiles.insert(profile.name.clone(), profile);
+    }
+
+    pub fn remove_profile(&mut self, name: Option<&str>) -> usize {
+        let removed = if let Some(target) = name {
+            usize::from(self.profiles.remove(target).is_some())
+        } else {
+            let n = self.profiles.len();
+            self.profiles.clear();
+            n
+        };
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(|active| !self.profiles.contains_key(active))
+        {
+            self.active_profile = None;
+            self.active_profile = self.active_voiceprint().map(|vp| vp.name.clone());
+        }
+        removed
     }
 }
 
@@ -755,6 +800,61 @@ mod tests {
         assert_eq!(p.model_sha256, "98daf9");
         assert_eq!(p.centroid, vec![0.6, 0.8]);
         assert!((p.t_strict - 0.53).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voiceprint_store_active_profile_persists_and_falls_back_on_remove() {
+        let dir =
+            std::env::temp_dir().join(format!("pace-vp-active-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("voiceprint.json");
+
+        let make_profile = |name: &str| VoiceprintProfile {
+            name: name.to_string(),
+            model_sha256: "98daf9".to_string(),
+            centroid: vec![0.6, 0.8],
+            loo_min: 0.70,
+            loo_mean: 0.75,
+            loo_max: 0.80,
+            t_base: 0.48,
+            t_strict: 0.53,
+            clip_count: 5,
+            enrolled_at_unix: 1_700_000_000,
+        };
+
+        // Legacy JSON without `active_profile` loads cleanly and prefers "default".
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = serde_json::json!({
+            "profiles": {
+                "alpha": make_profile("alpha"),
+                "default": make_profile("default"),
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let mut store = VoiceprintStore::load(&path).unwrap();
+        assert_eq!(store.active_profile, None);
+        assert_eq!(store.active_voiceprint().unwrap().name, "default");
+
+        // Enrolling a named profile makes it active across save/reload even when "default" exists.
+        store.upsert_active(make_profile("owner"));
+        store.save_0600(&path).unwrap();
+        let mut reloaded = VoiceprintStore::load(&path).unwrap();
+        assert_eq!(reloaded.active_profile.as_deref(), Some("owner"));
+        assert_eq!(reloaded.active_voiceprint().unwrap().name, "owner");
+
+        // Removing the active profile falls back to "default".
+        assert_eq!(reloaded.remove_profile(Some("owner")), 1);
+        assert_eq!(reloaded.active_profile.as_deref(), Some("default"));
+        assert_eq!(reloaded.active_voiceprint().unwrap().name, "default");
+        reloaded.save_or_remove_0600(&path).unwrap();
+        assert!(path.exists());
+
+        // Removing all remaining profiles deletes voiceprint.json cleanly.
+        assert_eq!(reloaded.remove_profile(None), 2);
+        assert!(reloaded.active_voiceprint().is_none());
+        reloaded.save_or_remove_0600(&path).unwrap();
+        assert!(!path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

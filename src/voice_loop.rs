@@ -21,8 +21,8 @@ use crate::speech::{
         wake_earcon_pcm16_le, warm_earcon_pcm16_le,
     },
     speaker::{
-        ENROLLMENT_MIN_VOICED_MS, SpeakerVerifier, VoiceprintProfile, VoiceprintStore,
-        cosine_similarity, evaluate_sv_score, should_drop_sv_before_stt,
+        ENROLLMENT_MIN_VOICED_MS, SpeakerVerifier, VoiceprintProfile, cosine_similarity,
+        evaluate_sv_score, should_drop_sv_before_stt,
     },
     stt::LocalSttEngine,
     t3_audio_cpp::T3AudioCppAdapter,
@@ -36,7 +36,6 @@ use crate::speech::{
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -197,7 +196,7 @@ pub enum PipelineControl {
     UpdateVoiceprint(Option<VoiceprintProfile>),
     StartEnrollment {
         profile: String,
-        reply_tx: tokio::sync::oneshot::Sender<Result<String>>,
+        reply_tx: tokio::sync::oneshot::Sender<Result<VoiceprintProfile>>,
     },
     ReloadSpeech {
         stt: Arc<Mutex<LiveStt>>,
@@ -285,7 +284,6 @@ pub struct VoicePipelineDeps {
     pub listening: ListeningConfig,
     pub speaker_verifier: Option<Arc<Mutex<SpeakerVerifier>>>,
     pub voiceprint: Option<VoiceprintProfile>,
-    pub voiceprint_path: PathBuf,
     pub backchannel: Option<BackchannelDetector>,
     pub kws: Option<Zipformer2Kws>,
     pub ddsd: Arc<DdsdGate>,
@@ -294,7 +292,7 @@ pub struct VoicePipelineDeps {
 struct LiveEnrollmentState {
     profile: String,
     clips: Vec<Vec<i16>>,
-    reply_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
+    reply_tx: Option<tokio::sync::oneshot::Sender<Result<VoiceprintProfile>>>,
 }
 
 struct DialogState {
@@ -673,7 +671,7 @@ fn should_play_standby_chime_on_expiry(
 
 struct EnrollmentFinished {
     result: Result<VoiceprintProfile>,
-    reply_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
+    reply_tx: Option<tokio::sync::oneshot::Sender<Result<VoiceprintProfile>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1238,7 +1236,6 @@ pub async fn run_voice_pipeline_with_events(
         listening,
         speaker_verifier,
         voiceprint,
-        voiceprint_path,
         backchannel,
         kws,
         ddsd,
@@ -1261,7 +1258,6 @@ pub async fn run_voice_pipeline_with_events(
         listening,
         speaker_verifier,
         voiceprint,
-        voiceprint_path,
         backchannel,
         kws,
         ddsd,
@@ -1293,7 +1289,6 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
     mut listening: ListeningConfig,
     mut speaker_verifier: Option<Arc<Mutex<SpeakerVerifier>>>,
     voiceprint: Option<VoiceprintProfile>,
-    voiceprint_path: PathBuf,
     mut backchannel: Option<BackchannelDetector>,
     mut kws: Option<Zipformer2Kws>,
     mut ddsd: Arc<DdsdGate>,
@@ -1599,6 +1594,12 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                             if dialog.enrollment.is_some() {
                                 cancel_enrollment(&mut dialog, &ui_event_tx);
                             }
+                            if dialog.muted {
+                                dialog.muted = false;
+                                capture.reset(walking_hold_ms);
+                                duck_guard.reset();
+                                vad.reset();
+                            }
                             dialog.enrollment = Some(LiveEnrollmentState {
                                 profile,
                                 clips: Vec::with_capacity(ENROLLMENT_CLIP_TARGET),
@@ -1637,7 +1638,7 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                                 &active_eval_worker,
                                 capture.speech_started,
                                 Instant::now(),
-                                false,
+                                true,
                             );
                         }
                     }
@@ -1762,15 +1763,6 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
             Some(done) = enroll_done_rx.recv() => {
                 match done.result {
                     Ok(vp) => {
-                        let summary = format!(
-                            "profile={} clips={} loo_mean={:.3} t_base={:.3} t_strict={:.3} path={}",
-                            vp.name,
-                            vp.clip_count,
-                            vp.loo_mean,
-                            vp.t_base,
-                            vp.t_strict,
-                            voiceprint_path.display()
-                        );
                         let msg = "Voice enrollment complete. Voiceprint-smart mode is active.";
                         emit_ui(
                             &ui_event_tx,
@@ -1785,12 +1777,12 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                                 message: msg.to_string(),
                             },
                         );
-                        dialog.voiceprint = Some(vp);
+                        dialog.voiceprint = Some(vp.clone());
                         dialog.mode = ListeningMode::VoiceprintSmart;
                         dialog.warned_unenrolled = false;
                         dialog.recompute_effective_mode(kws.is_some(), verbose);
                         if let Some(tx) = done.reply_tx {
-                            let _ = tx.send(Ok(summary));
+                            let _ = tx.send(Ok(vp));
                         }
                         speak_static_async(
                             msg.to_string(),
@@ -1811,7 +1803,7 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                             &active_eval_worker,
                             capture.speech_started,
                             Instant::now(),
-                            false,
+                            true,
                         );
                     }
                     Err(e) => {
@@ -2885,21 +2877,16 @@ async fn run_voice_pipeline_inner<V: PipelineVad, T: PipelineTurnDetector>(
                                                     message: "Calibrating voiceprint...".to_string(),
                                                 },
                                             );
-                                            let vp_path_c = voiceprint_path.clone();
                                             let done_tx = enroll_done_tx.clone();
                                             tokio::spawn(async move {
                                                 let mut sv_guard = sv_arc.lock_owned().await;
                                                 let profile_name = finished_enr.profile;
                                                 let clips = finished_enr.clips;
                                                 let res = tokio::task::spawn_blocking(move || {
-                                                    let vp = sv_guard.enroll_from_voiced_clips(
+                                                    sv_guard.enroll_from_voiced_clips(
                                                         &profile_name,
                                                         &clips,
-                                                    )?;
-                                                    let mut store = VoiceprintStore::load(&vp_path_c)?;
-                                                    store.profiles.insert(vp.name.clone(), vp.clone());
-                                                    store.save_0600(&vp_path_c)?;
-                                                    Ok(vp)
+                                                    )
                                                 })
                                                 .await
                                                 .unwrap_or_else(|e| {
@@ -4480,7 +4467,6 @@ mod tests {
             listening,
             speaker_verifier: None,
             voiceprint: None,
-            voiceprint_path: std::env::temp_dir().join("pace-unused-vp.json"),
             backchannel,
             kws: None,
             ddsd,
@@ -4865,7 +4851,6 @@ mod tests {
             listening.clone(),
             None,
             None,
-            std::env::temp_dir().join("pace-test-vp-mute.json"),
             None,
             None,
             ddsd,
@@ -5125,7 +5110,6 @@ mod tests {
             listening1,
             None,
             None,
-            std::env::temp_dir().join("pace-test-vp-reload.json"),
             None,
             None,
             ddsd1,
@@ -5340,6 +5324,167 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_enrollment_while_muted_unmutes_and_captures_clip_when_campplus_present() {
+        let model_path = crate::assets::default_data_dir()
+            .join("models")
+            .join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx");
+        let ort_lib = crate::assets::default_data_dir()
+            .join("lib")
+            .join(crate::speech::ort_dylib_filename());
+        if !model_path.is_file() || !ort_lib.is_file() {
+            return;
+        }
+        crate::speech::init_ort(&ort_lib, "cpu").unwrap();
+        let sv = Arc::new(Mutex::new(SpeakerVerifier::load(&model_path).unwrap()));
+
+        let (tts, tts_server) = spawn_fast_loopback_tts().await;
+        let (events_tx, _) = broadcast::channel(8);
+        let backend: Arc<dyn ConversationBackend> = Arc::new(ConfigurableStubBackend {
+            events_tx,
+            vocabulary: Vec::new(),
+            approvals: Vec::new(),
+            reply: "ok".to_string(),
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            turns_received: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let stt = Arc::new(Mutex::new(LiveStt::Local(Box::new(StubLocalStt {
+            transcript: "ok".to_string(),
+        }))));
+        let listening = ListeningConfig {
+            mode: ListeningMode::WakeWindow,
+            unmute_opens_window: false,
+            ..ListeningConfig::default()
+        };
+        let ddsd = Arc::new(DdsdGate::new(listening.ddsd.clone(), None, None));
+
+        let mut vad = FakeVad::new(
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        // 50 voiced steps = 1600 ms (>= ENROLLMENT_MIN_VOICED_MS = 1500 ms), followed by 6 silent steps.
+        for _ in 0..50 {
+            let mut step = make_vad_step(0.95, 0.15, 22.0, 0.12, 0.15, false);
+            step.hpf_pcm16 = vec![5_000i16; SILERO_CHUNK];
+            step.denoised_pcm16 = vec![5_000i16; SILERO_CHUNK];
+            vad.scripted_steps.push_back(step);
+        }
+        for _ in 0..6 {
+            vad.scripted_steps
+                .push_back(make_vad_step(0.02, 0.001, 0.0, 0.90, 0.15, true));
+        }
+
+        let shutdown = CancellationToken::new();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_cs_tx, cs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = broadcast::channel(64);
+
+        let pipe_task = tokio::spawn(run_voice_pipeline_inner(
+            backend,
+            vad,
+            FakeTurnDetector,
+            stt,
+            tts,
+            ApprovalPolicy::NotifyOnly,
+            AckPolicy::None,
+            64,
+            96,
+            128,
+            false,
+            HostDenoiserMode::Gtcrn,
+            false,
+            listening,
+            Some(sv),
+            None,
+            None,
+            None,
+            ddsd,
+            shutdown.clone(),
+            in_rx,
+            cs_rx,
+            ctrl_rx,
+            out_tx,
+            Some(ui_tx),
+        ));
+
+        // 1. Mute pipeline first.
+        ctrl_tx.send(PipelineControl::SetMuted(true)).unwrap();
+        let muted_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::VoiceState {
+                    listening_state,
+                    muted: true,
+                    ..
+                } if listening_state == "muted"
+            )
+        })
+        .await;
+        assert!(matches!(
+            muted_ev,
+            PipelineUiEvent::VoiceState { muted: true, .. }
+        ));
+
+        // 2. Start enrollment while muted -> pipeline must unmute and enter "enrolling".
+        let (enr_tx, _enr_rx) = tokio::sync::oneshot::channel();
+        ctrl_tx
+            .send(PipelineControl::StartEnrollment {
+                profile: "owner".to_string(),
+                reply_tx: enr_tx,
+            })
+            .unwrap();
+        let enrolling_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::VoiceState {
+                    listening_state,
+                    muted: false,
+                    ..
+                } if listening_state == "enrolling"
+            )
+        })
+        .await;
+        assert!(matches!(
+            enrolling_ev,
+            PipelineUiEvent::VoiceState { muted: false, .. }
+        ));
+
+        // Drain the enrollment start TTS prompt so spoken audio does not collide with playback.
+        if let Ok(Some(turn)) = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await {
+            turn.cancel.cancel();
+            drop(turn);
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 3. Feed 56 chunks (50 voiced + 6 silence) -> clip 1 must be captured instead of dropped by mute.
+        for _ in 0..56 {
+            in_tx
+                .send(IngressAudio::live(vec![1000i16; SILERO_CHUNK]))
+                .unwrap();
+        }
+        let captured_ev = recv_ui_event_matching(&mut ui_rx, |ev| {
+            matches!(
+                ev,
+                PipelineUiEvent::EnrollProgress {
+                    status,
+                    clip_index: 1,
+                    ..
+                } if status == "clip_accepted"
+            )
+        })
+        .await;
+        assert!(matches!(
+            captured_ev,
+            PipelineUiEvent::EnrollProgress { clip_index: 1, .. }
+        ));
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), pipe_task).await;
+        tts_server.abort();
+    }
+
+    #[tokio::test]
     async fn pipeline_control_host_denoiser_reload_and_client_ns_interaction() {
         assert!(!compute_denoiser_bypass(HostDenoiserMode::Gtcrn, false));
         assert!(compute_denoiser_bypass(HostDenoiserMode::Gtcrn, true));
@@ -5397,7 +5542,6 @@ mod tests {
             listening.clone(),
             None,
             None,
-            std::env::temp_dir().join("pace-test-vp-denoiser.json"),
             None,
             None,
             ddsd.clone(),
@@ -5546,7 +5690,6 @@ mod tests {
             listening,
             None,
             Some(initial_vp),
-            std::env::temp_dir().join("pace-test-vp-clear.json"),
             None,
             None,
             ddsd,

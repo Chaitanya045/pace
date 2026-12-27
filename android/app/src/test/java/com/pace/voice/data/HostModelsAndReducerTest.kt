@@ -532,6 +532,49 @@ class HostModelsAndReducerTest {
         assertFalse(state.voiceprint.enrolled)
         assertTrue(state.voiceprint.profiles.isEmpty())
 
+        // voice.voiceprint.updated with full profiles array populates metadata immediately on completion.
+        state = reduceEventJson(
+            state = state,
+            eventName = "voice.voiceprint.updated",
+            dataJson = """
+                {
+                  "enrolled": true,
+                  "active_profile": "owner",
+                  "remaining_profiles": ["owner"],
+                  "profiles": [
+                    {
+                      "name": "owner",
+                      "clip_count": 5,
+                      "enrolled_at_unix": 1735200000,
+                      "t_base": 0.51,
+                      "t_strict": 0.56
+                    }
+                  ]
+                }
+            """.trimIndent(),
+        )
+        assertTrue(state.voiceprint.enrolled)
+        assertEquals(1, state.voiceprint.profiles.size)
+        assertEquals("owner", state.voiceprint.profiles.first().name)
+        assertEquals(5, state.voiceprint.profiles.first().clipCount)
+
+        // Active voice.enroll.progress clears muted so capture audio streams during enrollment.
+        state = state.copy(muted = true, voicePhase = VoicePhase.MUTED)
+        state = reduceEventJson(
+            state = state,
+            eventName = "voice.enroll.progress",
+            dataJson = """
+                {
+                  "status": "prompt",
+                  "clip_index": 0,
+                  "target_clips": 5,
+                  "message": "Clip 1 of 5."
+                }
+            """.trimIndent(),
+        )
+        assertFalse(state.muted)
+        assertEquals(VoicePhase.ENROLLING, state.voicePhase)
+
         // config.updated and notice update activeConfig and notice banner; malformed JSON is ignored.
         state = reduceEventJson(
             state = state,
