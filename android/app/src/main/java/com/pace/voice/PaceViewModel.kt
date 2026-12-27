@@ -769,13 +769,43 @@ class PaceViewModel(
         }
     }
 
-    fun selectAgentModel(harnessId: String, modelId: String) {
+    fun selectAgentModel(
+        harnessId: String,
+        modelId: String,
+        providerInstanceId: String? = null,
+        reasoningOptionId: String? = null,
+        reasoningValue: String? = null,
+    ) {
+        val cleanHarness = harnessId.trim()
+        val cleanModel = modelId.trim()
+        val cleanProvider = providerInstanceId?.trim()?.ifEmpty { null }
+        val cleanOptionId = reasoningOptionId?.trim()?.ifEmpty { null }
+        val cleanOptionValue = reasoningValue?.trim()?.ifEmpty { null }
         val patchJson = buildJsonObject {
             put(
                 "coordinator",
                 buildJsonObject {
-                    put("harness", harnessId.trim())
-                    put("model", modelId.trim())
+                    put("harness", cleanHarness)
+                    put("model", cleanModel)
+                    if (cleanHarness.equals("t3code", ignoreCase = true) && cleanProvider != null) {
+                        put(
+                            "model_selection",
+                            buildJsonObject {
+                                put("instanceId", cleanProvider)
+                                put("model", cleanModel)
+                                if (cleanOptionId != null && cleanOptionValue != null) {
+                                    put(
+                                        "options",
+                                        buildJsonObject {
+                                            put(cleanOptionId, cleanOptionValue)
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    } else if (!cleanHarness.equals("t3code", ignoreCase = true)) {
+                        put("model_selection", kotlinx.serialization.json.JsonNull)
+                    }
                 },
             )
         }.toString()

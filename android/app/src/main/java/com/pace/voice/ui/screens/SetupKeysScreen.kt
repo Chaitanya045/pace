@@ -68,6 +68,7 @@ private data class ProviderKeySpec(
 
 private val ORDERED_PROVIDERS = listOf(
     ProviderKeySpec(id = "openrouter", label = "OpenRouter", recommended = true),
+    ProviderKeySpec(id = "t3code", label = "T3 Code token"),
     ProviderKeySpec(id = "deepgram", label = "Deepgram"),
     ProviderKeySpec(id = "anthropic", label = "Anthropic"),
     ProviderKeySpec(id = "openai", label = "OpenAI"),
@@ -423,10 +424,11 @@ private fun ProviderKeyRow(
                     decorationBox = { innerTextField ->
                         if (draftKey.isEmpty()) {
                             Text(
-                                text = if (configured) {
-                                    "Enter new key to replace"
-                                } else {
-                                    "Paste API key"
+                                text = when {
+                                    configured && spec.id == "t3code" -> "Enter new token to replace"
+                                    configured -> "Enter new key to replace"
+                                    spec.id == "t3code" -> "Paste T3 session token"
+                                    else -> "Paste API key"
                                 },
                                 style = PaceTypography.bodySmall,
                                 color = PaceColors.InkMuted,
@@ -494,8 +496,15 @@ private fun DefaultsSummaryCard(
     state: PaceUiState,
     onOpenModelsSheet: () -> Unit,
 ) {
-    val agentValue = state.activeConfig.coordinator.model?.trim()?.ifEmpty { null }
-        ?: state.activeConfig.coordinator.harness.ifBlank { "Default" }
+    val coordinator = state.activeConfig.coordinator
+    val selectedModel = coordinator.modelSelection?.model?.trim()?.ifEmpty { null }
+        ?: coordinator.model?.trim()?.ifEmpty { null }
+    val selectedEffort = coordinator.modelSelection?.firstReasoningValue()
+    val agentValue = when {
+        selectedModel != null && selectedEffort != null -> "$selectedModel ($selectedEffort)"
+        selectedModel != null -> selectedModel
+        else -> coordinator.harness.ifBlank { "Default" }
+    }
     val speechValue = state.activeConfig.speech.stt.model?.trim()?.ifEmpty { null }
         ?: state.activeConfig.speech.stt.provider.ifBlank { "Default" }
     val voiceValue = state.activeConfig.speech.tts.voice?.trim()?.ifEmpty { null }

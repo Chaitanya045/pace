@@ -752,6 +752,67 @@ class HostModelsAndReducerTest {
         assertTrue(loud.peakActive)
     }
 
+    @Test
+    fun decodesT3LiveCatalogReasoningOptionsAndCoordinatorModelSelection() {
+        val catalogJson = """
+            {
+              "live_refreshed": false,
+              "agent": [
+                {
+                  "id": "t3code",
+                  "label": "T3 Code",
+                  "available": true,
+                  "models": [
+                    {
+                      "id": "gemini-4-neon",
+                      "label": "Gemini Neon",
+                      "provider_instance_id": "antigravity",
+                      "provider_label": "Antigravity",
+                      "badges": ["Antigravity", "Default"],
+                      "reasoning_option": {
+                        "id": "thought_level",
+                        "label": "Thinking Level",
+                        "default_value": "high",
+                        "values": [
+                          { "id": "low", "label": "Low" },
+                          { "id": "medium", "label": "Medium" },
+                          { "id": "high", "label": "High" },
+                          { "id": "xhigh", "label": "Extra" }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val catalog = PaceJson.decodeFromString<ModelsCatalogDto>(catalogJson)
+        val neon = catalog.agent.single().models.single()
+        assertEquals("antigravity", neon.providerInstanceId)
+        assertEquals("thought_level", neon.reasoningOption?.id)
+        assertEquals("high", neon.reasoningOption?.defaultValue)
+        assertEquals(listOf("low", "medium", "high", "xhigh"), neon.reasoningOption?.values?.map { it.id })
+
+        val cfgJson = """
+            {
+              "coordinator": {
+                "harness": "t3code",
+                "model": "gemini-4-neon",
+                "model_selection": {
+                  "instanceId": "antigravity",
+                  "model": "gemini-4-neon",
+                  "options": { "thought_level": "high" }
+                }
+              }
+            }
+        """.trimIndent()
+        val activeCfg = PaceJson.decodeFromString<ActiveConfigDto>(cfgJson)
+        assertEquals("antigravity", activeCfg.coordinator.modelSelection?.instanceId)
+        assertEquals("gemini-4-neon", activeCfg.coordinator.modelSelection?.model)
+        assertEquals("high", activeCfg.coordinator.modelSelection?.optionValue("thought_level"))
+        assertEquals("high", activeCfg.coordinator.modelSelection?.firstReasoningValue())
+    }
+
     private fun assertIllegalArgument(block: () -> Unit) {
         try {
             block()
