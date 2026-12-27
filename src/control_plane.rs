@@ -4653,4 +4653,154 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn models_catalog_returns_live_t3_provider_and_reasoning_options() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 4];
+                if stream.peek(&mut peek).await.unwrap_or(0) < 4 {
+                    continue;
+                }
+                if &peek == b"POST" {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(txt) = msg else { continue };
+                        let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        if req.get("_tag").and_then(Value::as_str) != Some("Request") {
+                            continue;
+                        }
+                        if req["tag"].as_str() == Some("server.getConfig") {
+                            let rid = req["id"].as_str().unwrap_or("");
+                            let exit = json!({
+                                "_tag": "Exit",
+                                "requestId": rid,
+                                "exit": {
+                                    "_tag": "Success",
+                                    "value": {
+                                        "providers": [
+                                            {
+                                                "instanceId": "antigravity",
+                                                "label": "Antigravity",
+                                                "enabled": true,
+                                                "status": "ready",
+                                                "auth": { "status": "authenticated" },
+                                                "models": [
+                                                    {
+                                                        "slug": "gemini-4-neon",
+                                                        "name": "Gemini Neon",
+                                                        "isDefault": true,
+                                                        "capabilities": {
+                                                            "optionDescriptors": [
+                                                                {
+                                                                    "id": "thought_level",
+                                                                    "label": "Thinking Level",
+                                                                    "type": "select",
+                                                                    "currentValue": "high",
+                                                                    "role": "reasoning",
+                                                                    "options": [
+                                                                        { "id": "low", "label": "Low" },
+                                                                        { "id": "medium", "label": "Medium" },
+                                                                        { "id": "high", "label": "High" },
+                                                                        { "id": "xhigh", "label": "Extra" }
+                                                                    ]
+                                                                }
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            },
+                                            {
+                                                "instanceId": "claudeAgent",
+                                                "label": "Claude",
+                                                "enabled": true,
+                                                "status": "error",
+                                                "auth": { "status": "unauthenticated" },
+                                                "models": [
+                                                    { "slug": "claude-opus-5-6", "name": "Claude Opus 5.6" }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(exit.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = temp_test_dir("live-t3-catalog");
+        let mut cfg = AppConfig::default();
+        cfg.transport.mode = "app".to_string();
+        cfg.backends = vec![crate::config::BackendEndpointConfig {
+            id: "t3code".to_string(),
+            url: format!("http://{addr}"),
+            token: None,
+            token_env: Some("PACE_T3_TOKEN_TEST_UNUSED".to_string()),
+            cli_path: None,
+        }];
+        let cp = ControlPlane::new(ControlPlaneInit {
+            host_name: "test-host".to_string(),
+            host_endpoint_id: "ep_t3_cat".to_string(),
+            config_path: dir.join("pace.json"),
+            secrets_path: dir.join("secrets.json"),
+            devices_path: dir.join("devices.json"),
+            devices_lock: Arc::new(tokio::sync::Mutex::new(())),
+            data_dir: dir.join("data"),
+            cfg,
+            secrets: HashMap::new(),
+            assets_paths: AssetPaths::resolve(Some(&dir.join("data")), None, None, None, None, None),
+            pipeline_handle: None,
+            pipeline_starter: Arc::new(NoopPipelineStarter),
+            validation_base_urls: HashMap::new(),
+        });
+
+        let resp = cp
+            .handle_request("dev_1", rpc("cat_1", "models.catalog", json!({})))
+            .await;
+        assert!(resp.ok, "models.catalog failed: {:?}", resp.error);
+        let result = resp.result.unwrap();
+        let t3 = result["agent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == "t3code")
+            .expect("missing t3code harness");
+        assert_eq!(t3["available"], true);
+        let models = t3["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1, "unauthenticated providers must be excluded: {models:?}");
+        let neon = &models[0];
+        assert_eq!(neon["id"], "gemini-4-neon");
+        assert_eq!(neon["provider_instance_id"], "antigravity");
+        assert_eq!(neon["reasoning_option"]["id"], "thought_level");
+        assert_eq!(neon["reasoning_option"]["default_value"], "high");
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

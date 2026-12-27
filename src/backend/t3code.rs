@@ -3713,4 +3713,147 @@ mod tests {
         assert!(reg.threads["t1"].has_pending_activity());
         assert!(reg.flush_burst_announcement().is_none());
     }
+
+    #[tokio::test]
+    async fn t3_backend_connect_updates_existing_thread_model_selection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_selection: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let received_sel_c = received_selection.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 4];
+                if stream.peek(&mut peek).await.unwrap_or(0) < 4 {
+                    continue;
+                }
+                if &peek == b"POST" {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                }
+                let rec = received_sel_c.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(txt) = msg else { continue };
+                        let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        if req.get("_tag").and_then(Value::as_str) != Some("Request") {
+                            continue;
+                        }
+                        let rid = req["id"].as_str().unwrap_or("").to_string();
+                        match req["tag"].as_str().unwrap_or("") {
+                            "orchestration.subscribeShell" => {
+                                let chunk = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": rid,
+                                    "values": [
+                                        {
+                                            "kind": "snapshot",
+                                            "snapshot": {
+                                                "snapshotSequence": 1,
+                                                "projects": [{ "id": "proj-1", "title": "pace" }],
+                                                "threads": [{
+                                                    "id": "thr-existing",
+                                                    "projectId": "proj-1",
+                                                    "title": "PACE Voice",
+                                                    "status": "idle",
+                                                    "updatedAt": "2026-12-27T00:00:00Z",
+                                                    "modelSelection": {
+                                                        "instanceId": "antigravity",
+                                                        "model": "gemini-4-neon",
+                                                        "options": { "thought_level": "low" }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        { "kind": "synchronized" }
+                                    ]
+                                });
+                                let _ = ws.send(Message::Text(chunk.to_string().into())).await;
+                            }
+                            "orchestration.subscribeThread" => {
+                                let chunk = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": rid,
+                                    "values": [
+                                        {
+                                            "kind": "snapshot",
+                                            "snapshotSequence": 1,
+                                            "projection": { "messages": [] }
+                                        },
+                                        { "kind": "synchronized" }
+                                    ]
+                                });
+                                let _ = ws.send(Message::Text(chunk.to_string().into())).await;
+                            }
+                            "orchestration.dispatchCommand" => {
+                                if req["payload"]["type"].as_str()
+                                    == Some("thread.model-selection.set")
+                                {
+                                    *rec.lock().await =
+                                        req["payload"].get("modelSelection").cloned();
+                                }
+                                let exit = json!({
+                                    "_tag": "Exit",
+                                    "requestId": rid,
+                                    "exit": { "_tag": "Success", "value": { "sequence": 2 } }
+                                });
+                                let _ = ws.send(Message::Text(exit.to_string().into())).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let state_file = std::env::temp_dir().join(format!(
+            "pace-t3-model-sel-test-{}.json",
+            Uuid::new_v4().simple()
+        ));
+        let desired = json!({
+            "instanceId": "antigravity",
+            "model": "gemini-4-neon",
+            "options": { "thought_level": "high" }
+        });
+        let backend = T3CoordinatorBackend::new(T3CoordinatorConfig {
+            server_url: format!("http://{addr}"),
+            token: None,
+            explicit_thread_id: None,
+            explicit_project_id: Some("proj-1".to_string()),
+            workspace_dir: None,
+            coordinator_title: DEFAULT_COORDINATOR_TITLE.to_string(),
+            state_file: state_file.clone(),
+            model_selection: Some(desired.clone()),
+            coalesce_ms: 50,
+            verbose: false,
+        });
+
+        backend.connect().await.unwrap();
+        let got = received_selection.lock().await.clone();
+        assert_eq!(
+            got,
+            Some(desired),
+            "reconnecting existing thread must dispatch thread.model-selection.set with requested thought_level"
+        );
+
+        let _ = backend.disconnect().await;
+        server.abort();
+        let _ = fs::remove_file(state_file);
+    }
 }
