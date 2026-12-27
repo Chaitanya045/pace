@@ -23,6 +23,7 @@ import com.pace.voice.audio.PaceWalkCallbacks
 import com.pace.voice.audio.PaceWalkService
 import com.pace.voice.audio.WalkServiceCommand
 import com.pace.voice.data.AppRoute
+import com.pace.voice.data.CallSessionState
 import com.pace.voice.data.GatewayConnectionState
 import com.pace.voice.data.PaceUiState
 import com.pace.voice.data.VoicePhase
@@ -36,6 +37,7 @@ class MainActivity : ComponentActivity() {
 
     private data class ServiceSyncSnapshot(
         val route: AppRoute,
+        val callSession: CallSessionState,
         val connectionState: GatewayConnectionState,
         val voicePhase: VoicePhase,
         val muted: Boolean,
@@ -139,23 +141,20 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.setUiForeground(true)
-        boundService?.audioEngine?.tryReacquireAudioFocus()
-        if (!isDebugPreviewMode && !isServiceBound) {
-            val serviceIntent = Intent(this, PaceWalkService::class.java)
-            isServiceBound = runCatching {
-                bindService(serviceIntent, walkServiceConnection, Context.BIND_AUTO_CREATE)
-            }.getOrDefault(false)
+        val state = viewModel.uiState.value
+        if (state.isCallActive) {
+            boundService?.audioEngine?.tryReacquireAudioFocus()
+        }
+        if (!isDebugPreviewMode && state.isInCall) {
+            bindWalkServiceIfNeeded()
+            syncWalkServiceWithState(state)
         }
     }
 
     override fun onStop() {
         viewModel.setUiForeground(false)
         super.onStop()
-        if (isServiceBound) {
-            runCatching { unbindService(walkServiceConnection) }
-            isServiceBound = false
-            boundService = null
-        }
+        unbindWalkServiceIfBound()
     }
 
     override fun onDestroy() {
@@ -171,6 +170,7 @@ class MainActivity : ComponentActivity() {
                 viewModel.uiState.map { state ->
                     ServiceSyncSnapshot(
                         route = state.route,
+                        callSession = state.callSession,
                         connectionState = state.connectionState,
                         voicePhase = state.voicePhase,
                         muted = state.muted,
@@ -184,7 +184,13 @@ class MainActivity : ComponentActivity() {
                 .distinctUntilChanged()
                 .collect { snapshot ->
                     if (isDebugPreviewMode) return@collect
-                    if (snapshot.route == AppRoute.WALK) {
+                    if (
+                        snapshot.route == AppRoute.WALK &&
+                        (
+                            snapshot.callSession == CallSessionState.JOINING ||
+                                snapshot.callSession == CallSessionState.ACTIVE
+                            )
+                    ) {
                         requestWalkPermissionsIfNeeded()
                     }
                     syncWalkServiceWithState(snapshot)
@@ -202,8 +208,9 @@ class MainActivity : ComponentActivity() {
                         walkForegroundRequested = false
                         lastNotificationKey = null
                         boundService?.stopAudio()
-                        viewModel.disconnect()
+                        viewModel.leaveCall()
                         PaceWalkService.stopWalk(this@MainActivity)
+                        unbindWalkServiceIfBound()
                     }
                 }
             }
@@ -252,10 +259,27 @@ class MainActivity : ComponentActivity() {
         permissionLauncher.launch(missing.toTypedArray())
     }
 
+    private fun bindWalkServiceIfNeeded() {
+        if (isDebugPreviewMode || isServiceBound) return
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val serviceIntent = Intent(this, PaceWalkService::class.java)
+        isServiceBound = runCatching {
+            bindService(serviceIntent, walkServiceConnection, Context.BIND_AUTO_CREATE)
+        }.getOrDefault(false)
+    }
+
+    private fun unbindWalkServiceIfBound() {
+        if (!isServiceBound) return
+        runCatching { unbindService(walkServiceConnection) }
+        isServiceBound = false
+        boundService = null
+    }
+
     private fun syncWalkServiceWithState(state: PaceUiState) {
         syncWalkServiceWithState(
             ServiceSyncSnapshot(
                 route = state.route,
+                callSession = state.callSession,
                 connectionState = state.connectionState,
                 voicePhase = state.voicePhase,
                 muted = state.muted,
@@ -267,10 +291,17 @@ class MainActivity : ComponentActivity() {
     private fun syncWalkServiceWithState(snapshot: ServiceSyncSnapshot) {
         if (isDebugPreviewMode) return
 
-        val isWalkConnected = snapshot.route == AppRoute.WALK &&
+        val shouldBind = snapshot.callSession == CallSessionState.ACTIVE ||
+            snapshot.callSession == CallSessionState.RECONNECTING
+        if (shouldBind) {
+            bindWalkServiceIfNeeded()
+        }
+
+        val isCallActive = snapshot.route == AppRoute.WALK &&
+            snapshot.callSession == CallSessionState.ACTIVE &&
             snapshot.connectionState == GatewayConnectionState.CONNECTED &&
             snapshot.voicePhase != VoicePhase.SETUP_NEEDED
-        if (isWalkConnected) {
+        if (isCallActive) {
             val statusText = notificationStatusFor(snapshot.voicePhase)
             val muted = snapshot.muted || snapshot.voicePhase == VoicePhase.MUTED
             val standby = snapshot.voicePhase == VoicePhase.STANDBY
@@ -311,7 +342,8 @@ class MainActivity : ComponentActivity() {
                 service.startAudio(gateway)
             }
         } else {
-            val shouldTearDown = snapshot.route == AppRoute.PAIR ||
+            val shouldTearDown = snapshot.callSession == CallSessionState.IDLE ||
+                snapshot.route == AppRoute.PAIR ||
                 snapshot.connectionState == GatewayConnectionState.DISCONNECTED ||
                 snapshot.connectionState == GatewayConnectionState.REVOKED ||
                 snapshot.voicePhase == VoicePhase.SETUP_NEEDED
@@ -323,6 +355,13 @@ class MainActivity : ComponentActivity() {
                     walkForegroundRequested = false
                 }
             }
+            if (
+                snapshot.callSession == CallSessionState.IDLE ||
+                snapshot.route == AppRoute.PAIR ||
+                snapshot.connectionState == GatewayConnectionState.REVOKED
+            ) {
+                unbindWalkServiceIfBound()
+            }
         }
     }
 
@@ -331,11 +370,7 @@ class MainActivity : ComponentActivity() {
         networkMonitor = null
         boundService?.stopAudio()
         lastNotificationKey = null
-        if (isServiceBound) {
-            runCatching { unbindService(walkServiceConnection) }
-            isServiceBound = false
-            boundService = null
-        }
+        unbindWalkServiceIfBound()
         if (walkForegroundRequested || PaceWalkService.isServiceRunning.value) {
             PaceWalkService.stopWalk(this)
             walkForegroundRequested = false

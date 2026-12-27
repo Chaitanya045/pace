@@ -545,6 +545,62 @@ object PaceIcons {
         }
     }
 
+    val Phone: ImageVector by lazy {
+        lucideIcon("Phone") {
+            strokePath {
+                moveTo(22f, 16.92f)
+                verticalLineToRelative(3f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, -2.18f, 2f)
+                arcToRelative(19.79f, 19.79f, 0f, isMoreThanHalf = false, isPositiveArc = true, -8.63f, -3.07f)
+                arcToRelative(19.5f, 19.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, -6f, -6f)
+                arcToRelative(19.79f, 19.79f, 0f, isMoreThanHalf = false, isPositiveArc = true, -3.07f, -8.67f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 4.11f, 2f)
+                horizontalLineToRelative(3f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 2f, 1.72f)
+                arcToRelative(12.84f, 12.84f, 0f, isMoreThanHalf = false, isPositiveArc = false, 0.7f, 2.81f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, -0.45f, 2.11f)
+                lineTo(8.09f, 9.91f)
+                arcToRelative(16f, 16f, 0f, isMoreThanHalf = false, isPositiveArc = false, 6f, 6f)
+                lineToRelative(1.27f, -1.27f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 2.11f, -0.45f)
+                arcToRelative(12.84f, 12.84f, 0f, isMoreThanHalf = false, isPositiveArc = false, 2.81f, 0.7f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 22f, 16.92f)
+                close()
+            }
+        }
+    }
+
+    val PhoneOff: ImageVector by lazy {
+        lucideIcon("PhoneOff") {
+            strokePath {
+                moveTo(10.68f, 13.31f)
+                arcToRelative(16f, 16f, 0f, isMoreThanHalf = false, isPositiveArc = false, 3.41f, 2.6f)
+                lineToRelative(1.27f, -1.27f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 2.11f, -0.45f)
+                arcToRelative(12.84f, 12.84f, 0f, isMoreThanHalf = false, isPositiveArc = false, 2.81f, 0.7f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 1.72f, 2f)
+                verticalLineToRelative(3f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, -2.18f, 2f)
+                arcToRelative(19.79f, 19.79f, 0f, isMoreThanHalf = false, isPositiveArc = true, -8.63f, -3.07f)
+                arcToRelative(19.42f, 19.42f, 0f, isMoreThanHalf = false, isPositiveArc = true, -3.33f, -2.67f)
+            }
+            strokePath {
+                moveTo(5.19f, 12.83f)
+                arcToRelative(19.79f, 19.79f, 0f, isMoreThanHalf = false, isPositiveArc = true, -3.07f, -8.63f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 4.11f, 2f)
+                horizontalLineToRelative(3f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 2f, 1.72f)
+                arcToRelative(12.84f, 12.84f, 0f, isMoreThanHalf = false, isPositiveArc = false, 0.7f, 2.81f)
+                arcToRelative(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, -0.45f, 2.11f)
+                lineTo(8.09f, 9.91f)
+            }
+            strokePath {
+                moveTo(22f, 2f)
+                lineTo(2f, 22f)
+            }
+        }
+    }
+
     private inline fun lucideIcon(
         name: String,
         block: ImageVector.Builder.() -> Unit,

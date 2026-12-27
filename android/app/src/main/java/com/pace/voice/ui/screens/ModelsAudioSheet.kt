@@ -90,8 +90,8 @@ fun ModelsAudioSheet(
     onResetEnrollment: () -> Unit,
     onRefreshDevices: () -> Unit,
     onRevokeDevice: (deviceId: String) -> Unit,
-    onDisconnect: () -> Unit,
-    onReconnect: () -> Unit,
+    onJoinCall: () -> Unit,
+    onLeaveCall: () -> Unit,
     onUnpair: () -> Unit,
     modifier: Modifier = Modifier,
     onDismissError: () -> Unit = {},
@@ -241,8 +241,8 @@ fun ModelsAudioSheet(
                     onResetEnrollment = onResetEnrollment,
                     onRefreshDevices = onRefreshDevices,
                     onRevokeDevice = onRevokeDevice,
-                    onDisconnect = onDisconnect,
-                    onReconnect = onReconnect,
+                    onJoinCall = onJoinCall,
+                    onLeaveCall = onLeaveCall,
                     onUnpair = onUnpair,
                 )
             }
@@ -655,8 +655,8 @@ private fun SettingsTabContent(
     onResetEnrollment: () -> Unit,
     onRefreshDevices: () -> Unit,
     onRevokeDevice: (deviceId: String) -> Unit,
-    onDisconnect: () -> Unit,
-    onReconnect: () -> Unit,
+    onJoinCall: () -> Unit,
+    onLeaveCall: () -> Unit,
     onUnpair: () -> Unit,
 ) {
     val haptics = rememberPaceHaptics()
@@ -924,11 +924,18 @@ private fun SettingsTabContent(
     SectionLabel(text = "Connection")
     Spacer(modifier = Modifier.height(PaceSpacing.Xs))
 
+    val canLeave = state.isInCall || state.isConnected
     PressScaleButton(
         onClick = {
-            haptics.segmentTick()
-            if (state.isConnected) onDisconnect() else onReconnect()
+            if (canLeave) {
+                haptics.bargeInStop()
+                onLeaveCall()
+            } else {
+                haptics.confirm()
+                onJoinCall()
+            }
         },
+        enabled = canLeave || (!state.isRevoked && state.pairedHost != null),
         containerColor = PaceColors.Raised,
         contentColor = PaceColors.Ink,
         borderColor = PaceColors.Hairline,
@@ -937,7 +944,7 @@ private fun SettingsTabContent(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text(
-            text = if (state.isConnected) "Disconnect" else "Reconnect",
+            text = if (canLeave) "Leave call" else "Join call",
             style = PaceTypography.label,
             color = PaceColors.Ink,
             maxLines = 1,

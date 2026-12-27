@@ -51,6 +51,7 @@ fun ThreadConversationList(
     activeModelSlug: String,
     modifier: Modifier = Modifier,
     nowMs: Long = System.currentTimeMillis(),
+    emptyMessage: String = "Ready when you are",
 ) {
     if (turns.isEmpty()) {
         Box(
@@ -58,7 +59,7 @@ fun ThreadConversationList(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "Ready when you are",
+                text = emptyMessage,
                 style = PaceTypography.bodySmall,
                 color = PaceColors.InkMuted,
                 maxLines = 1,
