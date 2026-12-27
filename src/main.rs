@@ -17,7 +17,7 @@ mod voice_loop;
 use anyhow::{Context, Result, bail};
 use assets::{
     default_config_path, default_data_dir, default_secrets_path, missing_assets_for_config,
-    resolve_silero_vad_path,
+    resolve_silero_vad_path, write_bytes_0600,
 };
 use async_trait::async_trait;
 use audio::{FRAME_SAMPLES, WavAudio};
@@ -112,7 +112,11 @@ async fn run_doctor(
     t3_url_override: Option<&str>,
     as_json: bool,
 ) -> Result<()> {
-    let cfg = AppConfig::load(config, CliOverrides::default())?;
+    let effective_cfg = config.map(expand_tilde).or_else(|| {
+        let p = default_config_path();
+        p.is_file().then_some(p)
+    });
+    let cfg = AppConfig::load(effective_cfg.as_deref(), CliOverrides::default())?;
     let secrets = cfg.secrets_map()?;
 
     let ort_ok = assets.lib_dir.join(ort_dylib_filename()).is_file();
@@ -412,7 +416,11 @@ fn run_enroll(
     config: Option<&Path>,
     assets: &AssetPaths,
 ) -> Result<()> {
-    let cfg = AppConfig::load(config, CliOverrides::default())?;
+    let effective_cfg = config.map(expand_tilde).or_else(|| {
+        let p = default_config_path();
+        p.is_file().then_some(p)
+    });
+    let cfg = AppConfig::load(effective_cfg.as_deref(), CliOverrides::default())?;
     let vp_path = cfg.effective_voiceprint_path();
     let profile_name = profile
         .as_deref()
@@ -1067,6 +1075,47 @@ impl PipelineStarter for PipelineSupervisor {
     }
 }
 
+fn persist_legacy_transport_migration(path: &Path) {
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "[pace] skipped rewriting symlinked config {}; update transport.mode to 'app' in its target file",
+            path.display()
+        );
+        return;
+    }
+
+    let result: Result<()> = (|| {
+        let raw = std::fs::read_to_string(path)?;
+        let mut doc: serde_json::Value = serde_json::from_str(&raw)?;
+        let obj = doc
+            .as_object_mut()
+            .context("config root must be a JSON object")?;
+        let transport = obj
+            .entry("transport".to_string())
+            .or_insert_with(|| json!({}));
+        let transport_obj = transport
+            .as_object_mut()
+            .context("config 'transport' field must be a JSON object")?;
+        transport_obj.insert("mode".to_string(), json!("app"));
+        obj.remove("discord");
+        obj.remove("sip");
+        let mut out = serde_json::to_string_pretty(&doc)?;
+        out.push('\n');
+        write_bytes_0600(path, out.as_bytes())
+    })();
+
+    match result {
+        Ok(()) => eprintln!("[pace] updated {} to transport.mode='app'", path.display()),
+        Err(err) => eprintln!(
+            "[pace] warning: could not persist transport.mode='app' migration to {}: {err}",
+            path.display()
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_start(
     config: Option<&Path>,
@@ -1092,29 +1141,30 @@ async fn run_start(
         approval_policy,
         ack_policy,
         listening_mode,
+        transport: transport_override,
         ..Default::default()
     };
 
     let default_cfg_path = default_config_path();
-    let (config_path, mut cfg) = if let Some(explicit) = config {
-        let path = expand_tilde(explicit);
-        let loaded = AppConfig::load(Some(&path), overrides)?;
+    let existing_cfg_path = config
+        .map(expand_tilde)
+        .or_else(|| default_cfg_path.is_file().then(|| default_cfg_path.clone()));
+    let (config_path, cfg) = if let Some(path) = existing_cfg_path {
+        let (loaded, migrated) = AppConfig::load_with_migration(Some(&path), overrides)?;
+        if migrated {
+            persist_legacy_transport_migration(&path);
+        }
         (path, loaded)
-    } else if default_cfg_path.is_file() {
-        let loaded = AppConfig::load(Some(&default_cfg_path), overrides)?;
-        (default_cfg_path, loaded)
     } else {
         let mut bootstrapped = AppConfig::load(None, overrides)?;
-        bootstrapped.transport.mode = "app".to_string();
+        if transport_override.is_none() {
+            bootstrapped.transport.mode = "app".to_string();
+        }
         if bootstrapped.coordinator.workspace_dir.is_none() {
             bootstrapped.coordinator.workspace_dir = std::env::current_dir().ok();
         }
         (default_cfg_path, bootstrapped)
     };
-
-    if let Some(t) = transport_override {
-        cfg.transport.mode = t.to_string();
-    }
 
     match cfg.transport.mode.as_str() {
         "app" => {}
