@@ -71,6 +71,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
       - name: Install Android NDK 27.2.12479018 and SDK 35
         shell: bash
         run: |
