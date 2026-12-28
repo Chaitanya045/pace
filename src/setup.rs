@@ -75,7 +75,7 @@ pub async fn run_setup(args: SetupArgs<'_>) -> Result<()> {
         .unwrap_or_else(|_| Client::new());
 
     if interactive {
-        cliclack::intro(format!("PACE Setup (v{})", env!("CARGO_PKG_VERSION")))?;
+        cliclack::intro(format!("PACE Setup (v{})", crate::PACE_VERSION))?;
         #[cfg(target_arch = "x86_64")]
         let avx2_note = if std::arch::is_x86_feature_detected!("avx2") {
             "AVX2 ok"

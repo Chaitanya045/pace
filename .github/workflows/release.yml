@@ -3,360 +3,159 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
+      - "!v*-*"
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
+      bump:
+        description: "Semver bump level (ignored when version is specified)"
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: "Optional explicit version (e.g. 0.2.0 or v0.2.0)"
+        type: string
+        required: false
+        default: ""
       dry_run:
-        description: "Build and verify without publishing"
+        description: "Build and verify without bumping, tagging, or publishing"
         type: boolean
-        default: true
-
-permissions:
-  contents: read
+        default: false
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: pace-release
   cancel-in-progress: false
 
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
 jobs:
-  verify:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version_name: ${{ steps.resolve.outputs.version_name }}
+      version_code: ${{ steps.resolve.outputs.version_code }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libopus-dev
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Validate release tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+      - name: Prepare stable release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Tag '$TAG' is not valid semver (expected vX.Y.Z or vX.Y.Z-prerelease)."
-            exit 1
-          fi
-          TAG_VER="${TAG#v}"
-          PKG_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; pkgs = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "pace-voice"]; print(pkgs[0]["version"])')"
-          if [ "$TAG_VER" != "$PKG_VER" ]; then
-            echo "Tag version '$TAG_VER' does not match Cargo.toml pace-voice version '$PKG_VER'."
-            exit 1
-          fi
-          ANDROID_VER="$(python3 -c 'import re, pathlib; s = pathlib.Path("android/app/build.gradle.kts").read_text(); m = re.search(r"val paceVersionName =.*?\?:\s*\"([^\"]+)\"", s, re.DOTALL) or re.search(r"^\s*versionName\s*=\s*\"([^\"]+)\"", s, re.MULTILINE); print(m.group(1) if m else "")')"
-          if [ "$TAG_VER" != "$ANDROID_VER" ]; then
-            echo "Tag version '$TAG_VER' does not match android/app/build.gradle.kts versionName '$ANDROID_VER'."
-            exit 1
-          fi
-          echo "Verified tag $TAG matches pace-voice and Android versionName $PKG_VER."
-      - name: Check formatting
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --workspace --locked --all-targets -- -D warnings
-      - name: Build pace host binary
-        run: cargo build --locked --bin pace
-      - name: Test
-        run: cargo test --workspace --locked
-      - name: Package crate (no-verify)
-        run: cargo package -p pace-voice --locked --no-verify
-      - name: Check UniFFI Kotlin bindings
-        run: ./scripts/build-android-core.sh --check-kotlin-only --out-dir /tmp/pace-kotlin-check
-      - name: Build release
-        run: cargo build --locked --release -p pace-voice --bin pace
-      - name: Run app transport selftest
-        run: ./target/release/pace app-selftest
-      - name: Check for hardcoded personal paths
-        shell: bash
-        run: |
-          PAT="/home/chai""tanya"
-          if git grep -n "$PAT" -- ':!target'; then
-            echo "Found hardcoded personal path in tracked files."
-            exit 1
-          fi
+          git fetch --tags --force
 
-  build:
-    needs: verify
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-15
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install cmake (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config build-essential
-      - name: Install cmake (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Build bundled release binary
-        run: cargo build --locked --release -p pace-voice --bin pace --features bundled-opus --target ${{ matrix.target }}
-      - name: Smoke test native release binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/pace"
-          "$BIN" --version
-          "$BIN" doctor --json >/dev/null
-          "$BIN" app-selftest >/dev/null
-      - name: Verify macOS ad-hoc signature
-        if: runner.os == 'macOS'
-        run: codesign --verify --verbose "target/${{ matrix.target }}/release/pace"
-      - name: Package archive and SHA-256 checksum
-        shell: bash
-        run: |
-          set -euo pipefail
-          STAGE="pace-${{ matrix.target }}"
-          mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/pace" "$STAGE/pace"
-          cp LICENSE README.md THIRD_PARTY_NOTICES.md "$STAGE/"
-          tar -cJf "${STAGE}.tar.xz" "$STAGE"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${STAGE}.tar.xz" > "${STAGE}.tar.xz.sha256"
+          DRY_RUN="false"
+          REF="${GITHUB_SHA}"
+
+          if [ "$EVENT_NAME" = "release" ]; then
+            if [ "$RELEASE_PRERELEASE" = "true" ]; then
+              echo "Skipping prerelease GitHub Release event for ${RELEASE_TAG}."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TAG="${RELEASE_TAG}"
+            REF="$(git rev-parse "${TAG}^{commit}")"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            REF="$(git rev-parse "${TAG}^{commit}")"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_DRY_RUN" = "true" ]; then
+              DRY_RUN="true"
+            fi
+            TAGS="$(git tag -l | paste -sd, -)"
+            NEXT_VER="$(python3 scripts/bump_version.py next "${INPUT_BUMP:-patch}" "${INPUT_VERSION:-}" --existing-tags "$TAGS")"
+            TAG="v${NEXT_VER}"
           else
-            shasum -a 256 "${STAGE}.tar.xz" > "${STAGE}.tar.xz.sha256"
-          fi
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pace-${{ matrix.target }}
-          path: |
-            pace-${{ matrix.target }}.tar.xz
-            pace-${{ matrix.target }}.tar.xz.sha256
-
-  build-android:
-    needs: verify
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config libopus-dev unzip
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: gradle
-          cache-dependency-path: |
-            android/**/*.gradle*
-            android/gradle/wrapper/gradle-wrapper.properties
-      - name: Install Android NDK 27.2.12479018 and SDK 35
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            echo "Unsupported event: ${EVENT_NAME}" >&2
             exit 1
           fi
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,x86_64-linux-android
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-      - name: Build Android native libraries and UniFFI Kotlin bindings
-        run: |
-          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018}"
-          ./scripts/build-android-core.sh --android --out-dir android/app/src/main/java --jni-out-dir android/app/src/main/jniLibs
-      - name: Decode release keystore (if configured)
-        id: sign
-        env:
-          PACE_KEYSTORE_B64: ${{ secrets.PACE_KEYSTORE_B64 }}
-        run: |
-          if [ -n "$PACE_KEYSTORE_B64" ]; then
-            printf '%s' "$PACE_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/pace-release.keystore"
-            echo "keystore_path=$RUNNER_TEMP/pace-release.keystore" >> "$GITHUB_OUTPUT"
+
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Target tag '${TAG}' is not a strict stable semver tag (expected ^v[0-9]+\\.[0-9]+\\.[0-9]+$)." >&2
+            exit 1
           fi
-      - name: Test, lint, and build signed R8 Android release APK
-        env:
-          PACE_KEYSTORE_PATH: ${{ steps.sign.outputs.keystore_path }}
-          PACE_KEYSTORE_PASSWORD: ${{ secrets.PACE_KEYSTORE_PASSWORD }}
-          PACE_KEY_ALIAS: ${{ secrets.PACE_KEY_ALIAS }}
-          PACE_KEY_PASSWORD: ${{ secrets.PACE_KEY_PASSWORD }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          PKG_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; pkgs = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "pace-voice"]; print(pkgs[0]["version"])')"
-          VERSION_CODE="$(python3 -c 'import re, sys; m = re.match(r"^(\d+)\.(\d+)\.(\d+)", sys.argv[1]); print(int(m.group(1))*1000000 + int(m.group(2))*1000 + int(m.group(3)))' "$PKG_VER")"
-          echo "Building Android release APK versionName=${PKG_VER} versionCode=${VERSION_CODE}"
-          (cd android && ./gradlew testDebugUnitTest lintDebug assembleRelease \
-            -PpaceVersionName="${PKG_VER}" \
-            -PpaceVersionCode="${VERSION_CODE}" \
-            --no-daemon)
-          mkdir -p dist-android
-          VERSIONED_APK="dist-android/pace-v${PKG_VER}.apk"
-          STABLE_APK="dist-android/pace-arm64-v8a.apk"
-          cp android/app/build/outputs/apk/release/app-release.apk "${VERSIONED_APK}"
-          cp android/app/build/outputs/apk/release/app-release.apk "${STABLE_APK}"
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          AAPT2="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name aapt2 | sort -V | tail -n 1)"
-          APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
-          BADGING="$("${AAPT2}" dump badging "${STABLE_APK}")"
-          echo "${BADGING}" | grep -E "^package:|^(minSdkVersion|sdkVersion):|^targetSdkVersion:|^native-code:" || true
-          grep -Eq "^(minSdkVersion|sdkVersion):'26'" <<< "${BADGING}" || { echo "Expected minSdk 26" >&2; exit 1; }
-          grep -q "arm64-v8a" <<< "${BADGING}" || { echo "Missing arm64-v8a ABI" >&2; exit 1; }
-          APK_ENTRIES="$(unzip -Z1 "${STABLE_APK}")"
-          grep -qx "lib/arm64-v8a/libpace_client_core.so" <<< "${APK_ENTRIES}"
-          grep -qx "lib/arm64-v8a/libjnidispatch.so" <<< "${APK_ENTRIES}"
-          "${APKSIGNER}" verify --verbose "${STABLE_APK}"
-          (cd dist-android && sha256sum "pace-v${PKG_VER}.apk" > "pace-v${PKG_VER}.apk.sha256" && sha256sum "pace-arm64-v8a.apk" > "pace-arm64-v8a.apk.sha256")
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pace-android
-          path: |
-            dist-android/pace-v*.apk
-            dist-android/pace-v*.apk.sha256
-            dist-android/pace-arm64-v8a.apk
-            dist-android/pace-arm64-v8a.apk.sha256
 
-  publish-github:
-    needs: [build, build-android]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Generate combined SHA256SUMS.txt
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd artifacts && sha256sum pace-*.tar.xz pace-v*.apk pace-arm64-v8a.apk > SHA256SUMS.txt)
-          cat artifacts/SHA256SUMS.txt
-      - name: Optional minisign signing
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "${MINISIGN_SECRET_KEY}" ]; then
-            echo "MINISIGN_SECRET_KEY not configured; skipping optional minisign signatures."
-            exit 0
+          eval "$(python3 scripts/version.py stable "$TAG" --format shell)"
+          echo "Resolved stable release: tag=${TAG} version_name=${VERSION_NAME} version_code=${VERSION_CODE} dry_run=${DRY_RUN}"
+
+          if [ "$DRY_RUN" != "true" ]; then
+            RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>/dev/null || true)"
+            if [ -n "$RELEASE_JSON" ]; then
+              HAS_BOTH="$(printf '%s' "$RELEASE_JSON" | python3 -c '
+          import json, sys
+          assets = [a.get("name", "") for a in json.load(sys.stdin).get("assets", [])]
+          has_apk = any(name.endswith(".apk") for name in assets)
+          has_tar = any(name.endswith(".tar.xz") for name in assets)
+          print("true" if (has_apk and has_tar) else "false")
+          ')"
+              if [ "$HAS_BOTH" = "true" ]; then
+                echo "Release ${TAG} already has both .apk and .tar.xz assets; skipping."
+                echo "should_release=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
           fi
-          sudo apt-get update && sudo apt-get install -y minisign
-          KEY_FILE="$(mktemp)"
-          trap 'rm -f "$KEY_FILE"' EXIT
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
-          chmod 600 "$KEY_FILE"
-          for archive in artifacts/pace-*.tar.xz artifacts/pace-v*.apk artifacts/pace-arm64-v8a.apk; do
-            printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -Sm "$archive" -s "$KEY_FILE" -x "${archive}.sig"
-          done
-      - name: Attest build provenance (Sigstore)
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: |
-            artifacts/pace-*.tar.xz
-            artifacts/pace-v*.apk
-            artifacts/pace-arm64-v8a.apk
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            artifacts/pace-*.tar.xz
-            artifacts/pace-*.tar.xz.sha256
-            artifacts/pace-v*.apk
-            artifacts/pace-v*.apk.sha256
-            artifacts/pace-arm64-v8a.apk
-            artifacts/pace-arm64-v8a.apk.sha256
-            artifacts/SHA256SUMS.txt
-            artifacts/*.sig
-          fail_on_unmatched_files: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
-          body: |
-            ## Install CLI
 
-            With `cargo-binstall` (once published on crates.io):
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN" != "true" ]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists; refusing to overwrite." >&2
+              exit 1
+            fi
+            python3 scripts/bump_version.py apply "${VERSION_NAME}" "${VERSION_CODE}"
+            cargo metadata --locked --format-version 1 >/dev/null
 
-            ```sh
-            cargo binstall pace-voice
-            ```
-
-            Or directly from GitHub Releases:
-
-            ```sh
-            cargo binstall --git https://github.com/Chaitanya045/pace pace-voice
-            ```
-
-            ## Install Android App
-
-            Download `pace-${{ github.ref_name }}.apk` (or the stable `pace-arm64-v8a.apk` asset) from the release assets below (R8-minified `arm64-v8a` release APK; signed with `PACE_KEYSTORE_B64` when configured or the Android debug keystore fallback for sideloading), then install with ADB or directly on your phone:
-
-            ```sh
-            adb install -r pace-${{ github.ref_name }}.apk
-            ```
-
-            ## Verify downloads
-
-            ```sh
-            sha256sum -c SHA256SUMS.txt
-            gh attestation verify pace-<target>.tar.xz -R Chaitanya045/pace
-            gh attestation verify pace-${{ github.ref_name }}.apk -R Chaitanya045/pace
-            ```
-
-  publish-crates:
-    needs: publish-github
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Request crates.io Trusted Publishing token
-        id: crates_auth
-        continue-on-error: true
-        uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish crate to crates.io
-        env:
-          SECRET_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          OIDC_TOKEN: ${{ steps.crates_auth.outputs.token }}
-          TAG_VER: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          TOKEN="${SECRET_TOKEN:-$OIDC_TOKEN}"
-          if [ -z "$TOKEN" ]; then
-            {
-              echo "### crates.io publish skipped"
-              echo ""
-              echo "GitHub Release succeeded. To enable automated crates.io publishing on future tags:"
-              echo "1. Run \`cargo publish\` once locally to claim \`pace-voice\`."
-              echo "2. Configure crates.io Trusted Publishing for \`Chaitanya045/pace\` (\`.github/workflows/release.yml\`), or add a \`CARGO_REGISTRY_TOKEN\` repository secret."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "No crates.io token available (Trusted Publishing or CARGO_REGISTRY_TOKEN); skipping publish."
-            exit 0
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -u
+            if ! git diff --cached --quiet; then
+              git commit -m "Release ${TAG}"
+            fi
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push --atomic origin "HEAD:main" "${TAG}"
+            REF="$(git rev-parse HEAD)"
           fi
-          VER="${TAG_VER#v}"
-          STATUS="$(curl -sS -A "pace-release-ci/1.0 (github.com/Chaitanya045/pace)" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/pace-voice/${VER}")"
-          if [ "$STATUS" = "200" ]; then
-            echo "pace-voice ${VER} is already published on crates.io."
-            exit 0
-          fi
-          sudo apt-get update && sudo apt-get install -y cmake pkg-config libopus-dev
-          CARGO_REGISTRY_TOKEN="$TOKEN" cargo publish -p pace-voice --locked
+
+          {
+            echo "should_release=true"
+            echo "tag=${TAG}"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "ref=${REF}"
+            echo "dry_run=${DRY_RUN}"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    uses: ./.github/workflows/_release-build.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      version_name: ${{ needs.prepare.outputs.version_name }}
+      version_code: ${{ needs.prepare.outputs.version_code }}
+      channel: stable
+      ref: ${{ needs.prepare.outputs.ref }}
+      dry_run: ${{ needs.prepare.outputs.dry_run == 'true' }}
+    secrets: inherit

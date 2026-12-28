@@ -25,6 +25,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --check
+      - name: Test Python version scripts
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Clippy
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Build pace host binary

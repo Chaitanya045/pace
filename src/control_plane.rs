@@ -701,12 +701,12 @@ impl ControlPlane {
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (revoke_tx, _) = broadcast::channel(REVOKE_CHANNEL_CAPACITY);
         let http = Client::builder()
-            .user_agent(concat!("pace/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("pace/{}", crate::PACE_VERSION))
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| Client::new());
         let download_http = Client::builder()
-            .user_agent(concat!("pace/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("pace/{}", crate::PACE_VERSION))
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(60))
             .build()
@@ -1084,7 +1084,7 @@ impl ControlPlane {
         RpcResponse::ok(
             req_id,
             json!({
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::PACE_VERSION,
                 "host_name": self.host_name,
                 "host_endpoint_id": self.host_endpoint_id,
                 "arch": std::env::consts::ARCH,

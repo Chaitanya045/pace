@@ -1,0 +1,102 @@
+name: Nightly
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "THIRD_PARTY_NOTICES.md"
+      - "LICENSE"
+      - ".cursor/**"
+      - ".github/workflows/release.yml"
+      - "scripts/bump_version.py"
+      - "scripts/test_version.py"
+  workflow_dispatch:
+
+concurrency:
+  group: pace-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+  id-token: write
+  attestations: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version_name: ${{ steps.resolve.outputs.version_name }}
+      version_code: ${{ steps.resolve.outputs.version_code }}
+      ref: ${{ steps.resolve.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Resolve nightly release version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          HEAD_RELEASE_TAGS="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' || true)"
+          if [ -n "$HEAD_RELEASE_TAGS" ]; then
+            echo "HEAD (${GITHUB_SHA}) already has release tag(s): ${HEAD_RELEASE_TAGS}; skipping nightly."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ACTIVE_RUNS="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=in_progress&per_page=100" \
+            | python3 -c '
+          import json, os, sys
+          current_id = int(os.environ["CURRENT_RUN_ID"])
+          runs = json.load(sys.stdin).get("workflow_runs", [])
+          hits = []
+          for r in runs:
+              run_id = r.get("id")
+              if run_id == current_id:
+                  continue
+              name = r.get("name") or ""
+              path = str(r.get("path") or "")
+              if name in ("Nightly", "Release") or path.endswith(("/nightly.yml", "/release.yml")):
+                  hits.append(f"{name}#{run_id}")
+          print(",".join(hits))
+          ')"
+          if [ -n "$ACTIVE_RUNS" ]; then
+            echo "Concurrent Nightly/Release run(s) already in progress (${ACTIVE_RUNS}); skipping nightly."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAGS="$(git tag -l | paste -sd, -)"
+          eval "$(python3 scripts/version.py nightly --existing-tags "$TAGS" --format shell)"
+          echo "Resolved nightly release: tag=${TAG} version_name=${VERSION_NAME} version_code=${VERSION_CODE} ref=${GITHUB_SHA}"
+
+          {
+            echo "should_release=true"
+            echo "tag=${TAG}"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "ref=${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    uses: ./.github/workflows/_release-build.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      version_name: ${{ needs.prepare.outputs.version_name }}
+      version_code: ${{ needs.prepare.outputs.version_code }}
+      channel: nightly
+      ref: ${{ needs.prepare.outputs.ref }}
+      dry_run: false
+    secrets: inherit

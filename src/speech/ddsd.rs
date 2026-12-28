@@ -635,7 +635,7 @@ impl DdsdGate {
         let client = Client::builder()
             .pool_max_idle_per_host(4)
             .tcp_nodelay(true)
-            .user_agent(concat!("pace/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("pace/{}", crate::PACE_VERSION))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
