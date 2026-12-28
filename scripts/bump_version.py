@@ -97,7 +97,7 @@ def _update_android_gradle(path: Path, new_version: str, new_code: int) -> bool:
         r'(?ms)(val\s+paceVersionName\s*=.*?\?:\s*")([^"]+)(")'
     )
     code_re = re.compile(
-        r"(?ms)(val\s+paceVersionCode\s*=.*?\?:\s*)(\d+)"
+        r"(?ms)(val\s+paceVersionCode\s*=.*?\?:\s*)([\d_]+)"
     )
     updated, name_count = name_re.subn(rf"\g<1>{new_version}\g<3>", text, count=1)
     if name_count != 1:
