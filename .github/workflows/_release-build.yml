@@ -284,7 +284,7 @@ jobs:
           (
             cd artifacts
             shopt -s nullglob
-            files=(pace-*.tar.xz pace-v*.apk pace-arm64-v8a.apk)
+            files=(pace-*.tar.xz pace-*.apk)
             if [ "${#files[@]}" -eq 0 ]; then
               echo "No release artifacts found to checksum." >&2
               exit 1
@@ -309,7 +309,7 @@ jobs:
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
           shopt -s nullglob
-          for archive in artifacts/pace-*.tar.xz artifacts/pace-v*.apk artifacts/pace-arm64-v8a.apk; do
+          for archive in artifacts/pace-*.tar.xz artifacts/pace-*.apk; do
             printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -Sm "$archive" -s "$KEY_FILE" -x "${archive}.sig"
           done
       - name: Attest build provenance (Sigstore)
