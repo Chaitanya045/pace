@@ -4,7 +4,7 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(
     name = "pace",
-    version,
+    version = crate::PACE_VERSION,
     about = "PACE (Pocket Agent Control Engine): hands-free walking voice bridge for any coding agent"
 )]
 pub struct Cli {

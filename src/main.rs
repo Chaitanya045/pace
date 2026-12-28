@@ -14,6 +14,11 @@ mod speech;
 mod transport;
 mod voice_loop;
 
+pub(crate) const PACE_VERSION: &str = match option_env!("PACE_VERSION_OVERRIDE") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 use anyhow::{Context, Result, bail};
 use assets::{
     default_config_path, default_data_dir, default_secrets_path, missing_assets_for_config,
@@ -257,7 +262,7 @@ async fn run_doctor(
 
     let report = json!({
         "project": "pace",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": PACE_VERSION,
         "config_valid": true,
         "cpu_avx2": avx2_ok,
         "speech_mode": cfg.effective_speech_mode(),
@@ -342,7 +347,7 @@ async fn run_doctor(
         };
         println!(
             "PACE {} | speech={} | denoiser={} | harness={} (ready={}, skill={}) | approval={} ack={} | local_assets={}/{}/{} | transport={} (paired={})",
-            env!("CARGO_PKG_VERSION"),
+            PACE_VERSION,
             cfg.effective_speech_mode(),
             denoiser_label,
             cfg.coordinator.harness,
@@ -1915,5 +1920,21 @@ async fn main() -> Result<()> {
             })
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn pace_version_matches_override_or_cargo_pkg_version() {
+        let expected = match option_env!("PACE_VERSION_OVERRIDE") {
+            Some(v) if !v.is_empty() => v,
+            _ => env!("CARGO_PKG_VERSION"),
+        };
+        assert_eq!(PACE_VERSION, expected);
+        assert_eq!(Cli::command().get_version(), Some(PACE_VERSION));
     }
 }

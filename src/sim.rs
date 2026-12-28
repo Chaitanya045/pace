@@ -1149,7 +1149,7 @@ pub async fn run_sim(args: SimRunArgs<'_>) -> Result<()> {
 
     let out_json = json!({
         "project": "pace",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::PACE_VERSION,
         "passed": all_checks_ok,
         "speech_mode": cfg.effective_speech_mode(),
         "speech_backend_used": stt_local_engine

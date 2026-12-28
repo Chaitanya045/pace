@@ -244,7 +244,7 @@ impl CloudSttClient {
         };
         Self {
             client: Client::builder()
-                .user_agent(concat!("pace/", env!("CARGO_PKG_VERSION")))
+                .user_agent(format!("pace/{}", crate::PACE_VERSION))
                 .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
