@@ -845,6 +845,37 @@ class PaceViewModelTest {
     }
 
     @Test
+    fun initializeRecoversToPairScreenWhenVaultThrows() = runTest(testDispatcher) {
+        val throwingVault = object : com.pace.voice.data.PaceVault {
+            override fun loadOrCreateSecretKeyHex(generator: () -> String): String =
+                throw IllegalStateException("Keystore unavailable")
+            override fun loadPairedHost(): StoredPairedHost? = null
+            override fun savePairedHost(host: StoredPairedHost) = Unit
+            override fun clearPairedHost() = Unit
+            override fun loadClientNsActive(): Boolean = false
+            override fun saveClientNsActive(active: Boolean) = Unit
+        }
+        val vm = PaceViewModel(
+            vault = throwingVault,
+            gatewayFactory = { _, listener -> FakePaceClientGateway(initialListener = listener) },
+            secretKeyGenerator = { TEST_SECRET_KEY },
+            deviceNameProvider = { "Pixel Test" },
+            clockMs = { nowMs },
+            ioDispatcher = testDispatcher,
+            statsPollIntervalMs = 0L,
+        )
+
+        vm.initialize()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state.isInitialized)
+        assertEquals(AppRoute.PAIR, state.route)
+        assertEquals(CallSessionState.IDLE, state.callSession)
+        assertEquals("Keystore unavailable", state.lastError)
+    }
+
+    @Test
     fun statsPollingUpdatesAudioStatsWhileConnectedAndStopsOnDisconnect() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault(
             pairedHost = StoredPairedHost(
