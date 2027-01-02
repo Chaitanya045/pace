@@ -148,37 +148,58 @@ class PaceViewModel(
     // -----------------------------------------------------------------------
 
     fun initialize() {
-        if (initialized) return
+        if (initialized || cleared.get() || pairingInProgress.get()) return
         initialized = true
         viewModelScope.launch {
             connectionMutex.withLock {
-                val clientNs = withContext(ioDispatcher) { vault.loadClientNsActive() }
-                ensureSecretKeyLocked()
-                val savedHost = withContext(ioDispatcher) { vault.loadPairedHost() }
-
-                if (savedHost != null) {
-                    _uiState.update {
-                        it.copy(
-                            route = AppRoute.WALK,
-                            callSession = CallSessionState.IDLE,
-                            connectionState = GatewayConnectionState.DISCONNECTED,
-                            voicePhase = VoicePhase.DISCONNECTED,
-                            pairedHost = savedHost,
-                            hostName = savedHost.hostName,
-                            clientNsActive = clientNs,
-                            lastError = null,
-                        )
+                if (
+                    cleared.get() ||
+                    pairingInProgress.get() ||
+                    gateway != null ||
+                    _uiState.value.connectionState != GatewayConnectionState.DISCONNECTED
+                ) {
+                    if (!cleared.get()) {
+                        _uiState.update { it.copy(isInitialized = true) }
                     }
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            route = AppRoute.PAIR,
-                            callSession = CallSessionState.IDLE,
-                            connectionState = GatewayConnectionState.DISCONNECTED,
-                            voicePhase = VoicePhase.DISCONNECTED,
-                            pairedHost = null,
-                            clientNsActive = clientNs,
-                        )
+                    return@withLock
+                }
+                try {
+                    val clientNs = withContext(ioDispatcher) { vault.loadClientNsActive() }
+                    ensureSecretKeyLocked()
+                    val savedHost = withContext(ioDispatcher) { vault.loadPairedHost() }
+
+                    if (savedHost != null) {
+                        _uiState.update {
+                            it.copy(
+                                route = AppRoute.WALK,
+                                callSession = CallSessionState.IDLE,
+                                connectionState = GatewayConnectionState.DISCONNECTED,
+                                voicePhase = VoicePhase.DISCONNECTED,
+                                pairedHost = savedHost,
+                                hostName = savedHost.hostName,
+                                clientNsActive = clientNs,
+                                lastError = null,
+                                isInitialized = true,
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                route = AppRoute.PAIR,
+                                callSession = CallSessionState.IDLE,
+                                connectionState = GatewayConnectionState.DISCONNECTED,
+                                voicePhase = VoicePhase.DISCONNECTED,
+                                pairedHost = null,
+                                clientNsActive = clientNs,
+                                isInitialized = true,
+                            )
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } finally {
+                    if (!cleared.get()) {
+                        _uiState.update { it.copy(isInitialized = true) }
                     }
                 }
             }
@@ -188,11 +209,19 @@ class PaceViewModel(
     fun pairWithInput(rawUriOrHostId: String, manualCode: String? = null) {
         if (cleared.get()) return
         if (!pairingInProgress.compareAndSet(false, true)) return
+        initialized = true
         cancelActiveConnect()
         cancelAutoReconnect()
         _isPairing.value = true
         _pairingError.value = null
-        _uiState.update { it.copy(callSession = CallSessionState.IDLE, lastError = null, isBusy = true) }
+        _uiState.update {
+            it.copy(
+                callSession = CallSessionState.IDLE,
+                lastError = null,
+                isBusy = true,
+                isInitialized = true,
+            )
+        }
 
         viewModelScope.launch {
             try {
@@ -412,6 +441,7 @@ class PaceViewModel(
                     route = AppRoute.PAIR,
                     callSession = CallSessionState.IDLE,
                     clientNsActive = clientNs,
+                    isInitialized = true,
                 )
             }
         }
@@ -1323,6 +1353,7 @@ class PaceViewModel(
     fun loadDebugPreviewState(screen: String) {
         if (!BuildConfig.DEBUG) return
 
+        initialized = true
         cancelActiveConnect()
         cancelAutoReconnect()
         stopStatsPolling()
@@ -1375,6 +1406,7 @@ class PaceViewModel(
                     callSession = CallSessionState.IDLE,
                     connectionState = GatewayConnectionState.DISCONNECTED,
                     voicePhase = VoicePhase.DISCONNECTED,
+                    isInitialized = true,
                 )
                 _isSheetOpen.value = false
                 _pairingError.value = null
@@ -2473,6 +2505,7 @@ class PaceViewModel(
                 captureSampleRateHz = 48_000,
             ),
             rttMs = 26,
+            isInitialized = true,
         )
     }
 

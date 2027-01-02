@@ -164,6 +164,7 @@ data class PaceUiState(
     val notice: NoticeBanner? = null,
     val lastError: String? = null,
     val isBusy: Boolean = false,
+    val isInitialized: Boolean = false,
 ) {
     val isConnected: Boolean
         get() = connectionState == GatewayConnectionState.CONNECTED

@@ -100,11 +100,7 @@ class MainActivity : ComponentActivity() {
         if (previewScreen != null) {
             isDebugPreviewMode = true
             viewModel.loadDebugPreviewState(previewScreen)
-        } else if (
-            savedInstanceState == null &&
-            viewModel.activeGateway.value == null &&
-            viewModel.uiState.value.connectionState == GatewayConnectionState.DISCONNECTED
-        ) {
+        } else {
             viewModel.initialize()
         }
 

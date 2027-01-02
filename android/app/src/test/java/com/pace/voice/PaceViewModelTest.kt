@@ -792,6 +792,59 @@ class PaceViewModelTest {
     }
 
     @Test
+    fun initializeDefersReadyFlagUntilVaultLoadCompletesAndRestoresWalkOnFreshViewModel() = runTest(testDispatcher) {
+        val storedHost = StoredPairedHost(
+            hostEndpointId = "ep_host_01",
+            deviceId = "dev_me",
+            hostName = "pace-host",
+        )
+        val vault = InMemoryPaceVault(
+            pairedHost = storedHost,
+            clientNsActive = true,
+        )
+        val vm = createViewModel(vault = vault)
+
+        assertFalse(vm.uiState.value.isInitialized)
+        vm.initialize()
+        assertFalse(vm.uiState.value.isInitialized)
+
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isInitialized)
+        assertEquals(AppRoute.WALK, vm.uiState.value.route)
+
+        // Fresh ViewModel against the same persisted vault (simulating OS process death).
+        val freshVm = createViewModel(vault = vault)
+        assertFalse(freshVm.uiState.value.isInitialized)
+
+        freshVm.initialize()
+        advanceUntilIdle()
+
+        val restored = freshVm.uiState.value
+        assertTrue(restored.isInitialized)
+        assertEquals(AppRoute.WALK, restored.route)
+        assertEquals(CallSessionState.IDLE, restored.callSession)
+        assertEquals(storedHost, restored.pairedHost)
+        assertEquals("pace-host", restored.hostName)
+        assertTrue(restored.clientNsActive)
+
+        // unpairAndReset() keeps isInitialized == true so PairScreen stays mounted without flicker.
+        freshVm.unpairAndReset()
+        advanceUntilIdle()
+        assertTrue(freshVm.uiState.value.isInitialized)
+        assertEquals(AppRoute.PAIR, freshVm.uiState.value.route)
+
+        // Debug preview branches keep isInitialized == true.
+        val previewVm = createViewModel(vault = InMemoryPaceVault())
+        assertFalse(previewVm.uiState.value.isInitialized)
+        if (BuildConfig.DEBUG) {
+            for (screen in listOf("walk", "idle", "sheet", "settings", "pair", "keys")) {
+                previewVm.loadDebugPreviewState(screen)
+                assertTrue("Expected isInitialized=true for preview '$screen'", previewVm.uiState.value.isInitialized)
+            }
+        }
+    }
+
+    @Test
     fun statsPollingUpdatesAudioStatsWhileConnectedAndStopsOnDisconnect() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault(
             pairedHost = StoredPairedHost(
