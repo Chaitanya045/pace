@@ -1,5 +1,6 @@
 package com.pace.voice
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -16,6 +17,7 @@ import com.pace.voice.ui.screens.ModelsAudioSheet
 import com.pace.voice.ui.screens.PairScreen
 import com.pace.voice.ui.screens.SetupKeysScreen
 import com.pace.voice.ui.screens.WalkScreen
+import com.pace.voice.ui.theme.PaceColors
 import com.pace.voice.ui.theme.PaceTheme
 
 @Composable
@@ -33,6 +35,15 @@ fun PaceApp(
     var sheetProgress by remember { mutableFloatStateOf(0f) }
 
     PaceTheme {
+        if (!state.isInitialized) {
+            Box(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(PaceColors.Canvas),
+            )
+            return@PaceTheme
+        }
+
         Box(modifier = modifier.fillMaxSize()) {
             VaulBackdropContainer(
                 sheetProgress = sheetProgress,
