@@ -748,6 +748,50 @@ class PaceViewModelTest {
     }
 
     @Test
+    fun reinitializingAfterUnpairAndRepairPreservesSetupKeysSession() = runTest(testDispatcher) {
+        val vault = InMemoryPaceVault(
+            pairedHost = StoredPairedHost(
+                hostEndpointId = "ep_host_01",
+                deviceId = "dev_me",
+                hostName = "pace-host",
+            ),
+        )
+        val gateways = mutableListOf<FakePaceClientGateway>()
+        val vm = createViewModel(
+            vault = vault,
+            createdGateways = gateways,
+            configureGateway = { gw ->
+                gw.snapshotJson = buildSnapshotJson(setupPending = true, onboardingComplete = false)
+            },
+        )
+
+        vm.initialize()
+        advanceUntilIdle()
+        assertEquals(AppRoute.WALK, vm.uiState.value.route)
+
+        vm.unpairAndReset()
+        advanceUntilIdle()
+        assertEquals(AppRoute.PAIR, vm.uiState.value.route)
+
+        vm.pairWithInput("pace://p1?e=ep_host_qr&t=TokenQR99&r=https%3A%2F%2Frelay.example.com%2F")
+        advanceUntilIdle()
+
+        val gw = gateways.single()
+        assertEquals(AppRoute.SETUP_KEYS, vm.uiState.value.route)
+        assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
+        assertSame(gw, vm.activeGateway.value)
+
+        // Simulating Activity recreation (e.g. rotation) calling initialize() while on SETUP_KEYS.
+        vm.initialize()
+        advanceUntilIdle()
+
+        assertEquals(AppRoute.SETUP_KEYS, vm.uiState.value.route)
+        assertEquals(GatewayConnectionState.CONNECTED, vm.uiState.value.connectionState)
+        assertSame(gw, vm.activeGateway.value)
+        assertTrue(vm.uiState.value.setupPending)
+    }
+
+    @Test
     fun statsPollingUpdatesAudioStatsWhileConnectedAndStopsOnDisconnect() = runTest(testDispatcher) {
         val vault = InMemoryPaceVault(
             pairedHost = StoredPairedHost(
