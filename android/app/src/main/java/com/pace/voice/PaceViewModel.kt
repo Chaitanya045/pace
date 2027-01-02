@@ -197,9 +197,20 @@ class PaceViewModel(
                     }
                 } catch (ce: CancellationException) {
                     throw ce
-                } finally {
+                } catch (e: Exception) {
                     if (!cleared.get()) {
-                        _uiState.update { it.copy(isInitialized = true) }
+                        _uiState.update {
+                            it.copy(
+                                route = AppRoute.PAIR,
+                                callSession = CallSessionState.IDLE,
+                                connectionState = GatewayConnectionState.DISCONNECTED,
+                                voicePhase = VoicePhase.DISCONNECTED,
+                                pairedHost = null,
+                                lastError = e.message?.takeIf { msg -> msg.isNotBlank() }
+                                    ?: "Failed to load saved pairing.",
+                                isInitialized = true,
+                            )
+                        }
                     }
                 }
             }
@@ -345,6 +356,7 @@ class PaceViewModel(
             val currentJob = currentCoroutineContext()[Job]
             try {
                 connectionMutex.withLock {
+                    initialized = true
                     val savedHost = withContext(ioDispatcher) { vault.loadPairedHost() }
                         ?: _uiState.value.pairedHost
                     if (savedHost == null) {
@@ -356,6 +368,7 @@ class PaceViewModel(
                                 voicePhase = VoicePhase.DISCONNECTED,
                                 lastError = "No paired host saved. Pair a host first.",
                                 isBusy = false,
+                                isInitialized = true,
                             )
                         }
                         return@withLock
@@ -1683,6 +1696,7 @@ class PaceViewModel(
                 clientNsActive = clientNsActive,
                 lastError = null,
                 isBusy = true,
+                isInitialized = true,
             )
         }
         var gen = -1L
